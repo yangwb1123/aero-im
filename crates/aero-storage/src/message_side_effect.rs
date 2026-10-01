@@ -1,4 +1,10 @@
 //! Durable post-commit work attached to message mutations.
+//!
+//! Shares one retry terminality definition with the message event outbox
+//! ([`crate::retry_cap`]): a job is dead when `dead_at` is set by `mark_failed`
+//! **or** when its lease-claim budget is spent, and a dead job is never claimed
+//! again. Like the outbox, re-parking stays unconditional — only eligibility is
+//! bounded.
 
 use aero_common::MessageId;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -7,6 +13,7 @@ use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::ai_job::{priority_for, AiJobKind};
+use crate::retry_cap;
 
 const MAX_CLAIM: i64 = 256;
 const MAX_LEASE_SECONDS: i64 = 86_400;
@@ -165,6 +172,7 @@ impl MessageSideEffectRepo {
                    WHERE completed_at IS NULL
                      AND available_at <= $1
                      AND (claimed_at IS NULL OR claimed_at <= $2)
+                     AND {CAP}
                      AND ($4::uuid IS NULL OR message_id = $4)
                    ORDER BY available_at, created_at, id
                    FOR UPDATE SKIP LOCKED
@@ -175,7 +183,8 @@ impl MessageSideEffectRepo {
                      attempts = job.attempts + 1
                 FROM claimable
                WHERE job.id = claimable.claimed_id
-           RETURNING {COLUMNS}"
+           RETURNING {COLUMNS}",
+            CAP = retry_cap::cap_claimable(),
         );
         let rows = sqlx::query_as::<_, DbRow>(&sql)
             .bind(now)
@@ -188,7 +197,9 @@ impl MessageSideEffectRepo {
     }
 
     /// Make every unfinished, currently-unowned job immediately due. Expired
-    /// claims are released; a live worker's lease is never stolen.
+    /// claims are released; a live worker's lease is never stolen, and a dead job
+    /// (terminal, or budget-exhausted) is left alone — re-dating it would only
+    /// churn `available_at` on a row `claim_matching` will refuse anyway.
     pub async fn nudge_message(
         &self,
         message_id: MessageId,
@@ -196,19 +207,22 @@ impl MessageSideEffectRepo {
         lease: Duration,
     ) -> Result<u64, sqlx::Error> {
         let stale_before = lease_stale_before(now, lease);
-        let result = sqlx::query(
+        let sql = format!(
             r"UPDATE message_side_effect_jobs
                   SET available_at = LEAST(available_at, $2),
                       claimed_at = NULL
                 WHERE message_id = $1
                   AND completed_at IS NULL
-                  AND (claimed_at IS NULL OR claimed_at <= $3)",
-        )
-        .bind(message_id.to_uuid())
-        .bind(now)
-        .bind(stale_before)
-        .execute(&self.pool)
-        .await?;
+                  AND (claimed_at IS NULL OR claimed_at <= $3)
+                  AND {CAP}",
+            CAP = retry_cap::cap_claimable(),
+        );
+        let result = sqlx::query(&sql)
+            .bind(message_id.to_uuid())
+            .bind(now)
+            .bind(stale_before)
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -317,7 +331,8 @@ impl MessageSideEffectRepo {
             r"UPDATE message_side_effect_jobs
                   SET available_at = $3,
                       claimed_at = NULL,
-                      last_error = $4
+                      last_error = $4,
+                      dead_at = CASE WHEN $2 >= $5 THEN NOW() ELSE NULL END
                 WHERE id = $1
                   AND attempts = $2
                   AND claimed_at IS NOT NULL
@@ -327,9 +342,45 @@ impl MessageSideEffectRepo {
         .bind(attempts)
         .bind(available_at)
         .bind(error)
+        // `$5` is the shared cap; `NOW()` (transaction time, i.e. this failure)
+        // rather than `$3` (the re-dated `available_at`, which is up to the
+        // backoff ceiling in the *future*) is what stamps the terminal marker, so
+        // the operator's `COALESCE(dead_at, created_at)` sweep age is real.
+        // `$5` is the shared cap; `NOW()` stamps the terminal marker at the real
+        // failure time (see `EventOutboxRepo::mark_failed` for the full note).
+        .bind(retry_cap::MAX_ATTEMPTS)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Clear the terminal marker on one dead job so the relay retries it.
+    ///
+    /// Its own statement, not a shared "un-complete" primitive: this queue and the
+    /// event outbox have separate `dead_at` columns that must be cleared
+    /// separately. In particular the in-repo test helper `rearm_side_effect_job`
+    /// (`crates/aero-im-core/src/db_tests.rs`) is **not** a substitute — it does
+    /// `attempts = attempts + 1` and never clears `dead_at`, so it leaves a dead
+    /// job *looking* re-armed while `claim_matching` still refuses it.
+    ///
+    /// `claimed_at IS NULL` prevents stealing a live lease and invalidating the
+    /// in-flight worker's `attempts = $2` fence.
+    pub async fn rearm_dead(&self, id: Uuid) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r"UPDATE message_side_effect_jobs
+                  SET dead_at = NULL,
+                      attempts = 0,
+                      claimed_at = NULL,
+                      available_at = NOW()
+                WHERE id = $1
+                  AND dead_at IS NOT NULL
+                  AND completed_at IS NULL
+                  AND claimed_at IS NULL",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Purge only completed ledger rows. Pending/failed work is never aged out.
@@ -339,6 +390,27 @@ impl MessageSideEffectRepo {
               WHERE completed_at IS NOT NULL AND completed_at < $1",
         )
         .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Delete dead jobs terminalised before `cutoff`.
+    ///
+    /// Mirrors [`crate::event_outbox::EventOutboxRepo::sweep_dead_before`] and
+    /// `AiJobRepo::sweep_terminal_before`, and exists for the same reason: without
+    /// it, a terminal row is retained and inert forever, and both legs of the
+    /// terminal predicate must be matched (a budget exhausted by abandoned leases
+    /// carries no `dead_at` but is still terminal).
+    pub async fn sweep_dead_before(&self, cutoff: OffsetDateTime) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            "DELETE FROM message_side_effect_jobs
+              WHERE completed_at IS NULL
+                AND (dead_at IS NOT NULL OR dead_at IS NULL AND attempts >= $2)
+                AND COALESCE(dead_at, created_at) < $1",
+        )
+        .bind(cutoff)
+        .bind(retry_cap::MAX_ATTEMPTS)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())

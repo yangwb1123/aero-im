@@ -1,5 +1,6 @@
 //! Transactional message mutations and their durable room events.
 
+use aero_common::wire_size::{self, DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES};
 use aero_common::{
     Block, Error, Message, MessageEditId, MessageId, ParticipantId, RoomEvent, RoomId, WorkspaceId,
     LOCAL_ACTION_MESSAGE_DELETED,
@@ -35,6 +36,42 @@ pub struct OutboxedMessageRecall {
 }
 
 impl MessageRepo {
+    /// Hold both room-event shapes a block mutation will produce to the bus budget.
+    ///
+    /// `existing` supplies the fields the estimator maximises anyway (its ids are
+    /// fixed-width ULIDs, so measuring with `nil()` is equivalent) plus the message's
+    /// own `metadata`, which the estimator measures **as supplied** — the property
+    /// that stops a 33 MiB HTTP body from smuggling an oversized event through
+    /// `metadata` rather than `blocks`.
+    ///
+    /// Returns `Error::Invalid` → HTTP 400 / `invalid`. Both bot callers
+    /// (`unfurl_bot`, `transcribe_bot`) already match `Err(e) => warn!(error = ?e)`
+    /// and fail open, so a rejection degrades the bot's addition rather than
+    /// dropping the user's message.
+    pub(super) fn validate_block_mutation_wire_size(
+        existing: &Message,
+        blocks: &[Block],
+    ) -> Result<(), Error> {
+        let create = wire_size::message_event_wire_size(
+            existing.sender_id,
+            existing.room_id,
+            blocks,
+            existing.reply_to,
+            &existing.metadata,
+            existing.expires_at,
+            None,
+        )?;
+        wire_size::validate_event_wire_size(create, DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES)?;
+
+        let mut edited = existing.clone();
+        edited.blocks = blocks.to_vec();
+        let edited = wire_size::edited_event_wire_size(&edited)?;
+        Ok(wire_size::validate_event_wire_size(
+            edited,
+            DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES,
+        )?)
+    }
+
     /// Apply a trusted system edit and append `RoomEvent::Edited` atomically.
     ///
     /// This deliberately bypasses user membership, authorship, and channel
@@ -76,6 +113,13 @@ impl MessageRepo {
         traceparent: Option<&str>,
     ) -> Result<Option<OutboxedMessageEdit>, Error> {
         let id = existing.id;
+        // Wire-guard choke point for block mutation, shared by `edit_outboxed_authorized`
+        // (users) and `edit_outboxed_system` (unfurl_bot). Both event shapes are
+        // held to the budget: the `Edited` row this appends, and the `Message` row
+        // that may still be in flight behind it — `materialize_outbox_payload`
+        // republishes the *current* row for `EventOutboxKind::Message`, so an
+        // in-flight creation event carries this post-edit content.
+        Self::validate_block_mutation_wire_size(&existing, &blocks)?;
         let blocks_json = serde_json::to_value(&blocks)?;
         let searchable = searchable_of(&blocks);
         let edited_at = time::OffsetDateTime::now_utc();
@@ -178,7 +222,7 @@ impl MessageRepo {
         id: MessageId,
         transcript: &str,
         traceparent: Option<&str>,
-    ) -> Result<Option<OutboxedMessageEdit>, sqlx::Error> {
+    ) -> Result<Option<OutboxedMessageEdit>, Error> {
         let mut tx = self.pool.begin().await?;
         let Some(mut message) = Self::lock_message_in_tx(&mut tx, id).await? else {
             tx.rollback().await?;
@@ -212,8 +256,11 @@ impl MessageRepo {
             return Ok(None);
         }
 
-        let blocks_json = serde_json::to_value(&message.blocks)
-            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        // Wire-guard choke point for the transcribe_bot patch path. Both shapes are
+        // held to the budget, for the same reason as `edit_locked_outboxed_in_tx`:
+        // an in-flight creation row republishes the grown message.
+        Self::validate_block_mutation_wire_size(&message, &message.blocks)?;
+        let blocks_json = serde_json::to_value(&message.blocks)?;
         let searchable = searchable_of(&message.blocks);
         let row = sqlx::query_as::<_, MessageRow>(
             r"UPDATE messages

@@ -40,7 +40,7 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **用户组 @-usergroups** | 工作区命名成员集，`@handle` 提及扇出到全组(Wave 10) | ✅ |
 | **个性化** | 自定义状态+presence / 资料字段(title·pronouns·tz·phone, Wave 10) / 自定义表情 / 收藏 / 通知偏好(频道静音+DND) / 关键词提醒(Wave 10) | ✅ |
 | **消息生命周期** | 定时发送 / 提醒(消息锚定) / 编辑历史(Wave 10) / 留存策略 / 链接预览(unfurl) / 撤回(作者限时,房主/管理员不受限) | ✅ |
-| **消息可靠性** | 创建/编辑/删除按消息聚合版本写入事务 outbox，严格顺序发布；通知/AI 等后置工作走 durable side-effect jobs；外发 consumer 以 `(consumer,event_id)` receipt 防重；回复及定时/草稿回复由数据库约束固定在同一房间 | ✅ |
+| **消息可靠性** | 创建/编辑/删除按消息聚合版本写入事务 outbox，严格顺序发布；提交前按 `AERO_OUTBOX_MAX_PAYLOAD_BYTES`（镜像 broker `max_payload`，默认 1 MiB）校验房间事件线上大小，超限直接 `400 invalid`、不落库；relay 重试有界（12 次租约声明 ≈ 24 min），耗尽后写入 `dead_at` 终态并计入 `aero_event_outbox_dead_total` / `aero_message_side_effect_dead_total`（**进程内计数，真正的 ground truth 是 `dead_at IS NOT NULL OR attempts >= 12` 谓词**）；死信行意味着该消息对已越过它的投递游标永久缺席于实时链路（REST 历史与游标回补仍可读）；通知/AI 等后置工作走 durable side-effect jobs；外发 consumer 以 `(consumer,event_id)` receipt 防重；回复及定时/草稿回复由数据库约束固定在同一房间 | ✅ |
 | **事务 / 资源围栏** | 定时与周期消息、MLS 不透明中继、关键词提醒、预测、置顶、直播治理、目标和预约直播均在数据库提交点复检 actor、租户/房间/stream 归属、生命周期与配额，raw SQL 不能绕过关键边界 | ✅ |
 | **离线投递** | 每房事务分配 `delivery_ordinal`；服务端按 `(participant,room)` 持久游标，完整分页回放后发 `delivery_ready` barrier，客户端应用成功后再单调 ACK | ✅ |
 | **搜索** | 房间内 + 跨房间成员边界 + 高级操作符；高级搜索签发短期 impression 作为点击反馈证明；保存搜索支持有界后台监控、首次启用基线、复合游标与幂等通知 | ✅ |
@@ -51,7 +51,7 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **企业数据治理** | workspace 区域 Blob 路由；S3 SSE-KMS；审计追加接口、legal-hold retention 豁免与 HMAC 签名导出 | ✅（本机 MinIO S3 已验；真实外部 S3/KMS 未验） |
 | **企业管理前台** | Web SPA 治理、安全、合规中心覆盖审计/Bot、会话/2FA/区域/IP allowlist/SCIM/AutoMod/IdP、留存/保全/隔离墙/成员生命周期/邀请/Webhook；后端始终复检当前角色与资源归属 | ✅ |
 | **生产力** | 消息模板/常用语(canned responses, Wave 14) | ✅ |
-| **可观测 / 治理** | Prometheus 指标 / OTLP 链路 / liveness·readiness / 限流 / 按租户 AI 预算 / 死信 | ✅ |
+| **可观测 / 治理** | Prometheus 指标 / OTLP 链路 / liveness·readiness / 限流 / 按租户 AI 预算 / 死信（含 `aero_event_outbox_dead_total`、`aero_message_side_effect_dead_total` 两个进程内计数器） | ✅ |
 | **频道画布 / 文档** | 每频道多文档 Canvas；不可变有序 op log、快照 `snapshot_op_seq` 基线、`client_op_id` 幂等重试、断线补齐与 Web 编辑器 | ✅ |
 | **频道书签** | 频道头部固定链接/资源(标题·URL·emoji·排序,区别于消息置顶与个人收藏, Wave 16) | ✅ |
 | **直播分类 / 发现** | 直播分类(Gaming/Music/…)+ 标签 + 按分类浏览在播流(创作者归类, Wave 16) | ✅ |
@@ -238,6 +238,7 @@ AERO__SERVER__WEB_DIR=./web/dist cargo run --bin aero-server
 | `VOYAGE_API_KEY` | 启用 Voyage embeddings(1024 维);否则用确定性 HashEmbedder |
 | `AERO_BLOCKED_WORDS` | 逗号分隔,关键词审核(同步预审) |
 | `AERO_RECALL_WINDOW_SECS` | 消息撤回时间窗(默认 86400=24h;`0` 不限,无效值回落默认);仅作者受窗口约束,房主/管理员撤回(审核路径)不受限 |
+| `AERO_OUTBOX_MAX_PAYLOAD_BYTES` | 房间事件总线载荷预算,**镜像 broker 的 `max_payload`**(默认 1048576);必须**严格小于** broker 上限(relay 的 `event_id`/`aggregate_version`/`seq`/`traceparent` 需要约 650 B,校验预留 1024 B)。单下划线 plain env,不读 `AERO__` 配置段。四档行为:未设置→`info!` 用默认;无法解析/为 0/负数→`warn!` 回落 1 MiB(fail-safe,只会多拒不会放行);低于 ≈1.5 KiB 可行下限→`error!` **拒绝启动**(否则 100% 发送返回 `400 invalid`,表象像校验 bug);可行但 < 64 KiB→`warn!` |
 | `AERO_AI_MODERATION` | 置位后启用 AI 异步内容审核(经有界预算化队列;需 `ANTHROPIC_API_KEY`) |
 | `AERO_AI_MODERATION_QUEUE` / `_CONCURRENCY` | 审核队列容量(默认 512)/ 工作者数(默认 2) |
 | `AERO_AI_MODERATION_MAX_PER_WINDOW` / `_PER_WS_WINDOW` / `_WINDOW_SECS` | 审核全局/单租户预算窗口(默认 300 / 60 / 60s;超额跳过并计数) |

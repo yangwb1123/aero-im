@@ -8,7 +8,6 @@
 use crate::moderator::Moderator;
 use crate::seq::{LocalSeqProvider, SeqProvider};
 use crate::service::BusSink;
-use aero_bus::EventBus;
 use aero_common::{Block, Message, NotificationKind, ParticipantId, RoomId, WorkspaceRole};
 use aero_storage::{
     AiJobRepo, AutoModRuleRepo, BlockRepo, CallRepo, DeactivationRepo, KeywordAlertRepo,
@@ -291,70 +290,14 @@ pub struct ImService {
     /// draws from one per-room sequence. Per-room monotonic; gaps are legal
     /// (consumers use seq only for dedup + relative order).
     pub(crate) seq: Arc<dyn SeqProvider>,
+    /// Bus payload budget for room events, in bytes. Resolved once in
+    /// [`ImService::new`](crate::ImService::new) from
+    /// [`aero_common::wire_size::OUTBOX_MAX_PAYLOAD_ENV`] through the same pure
+    /// resolver boot uses, so the two can never disagree. Overridden in tests via
+    /// [`ImService::with_outbox_max_payload_bytes`].
+    pub(crate) outbox_max_payload_bytes: usize,
 }
 impl ImService {
-    /// Construct from any [`EventBus`] implementation. Repositories are passed
-    /// in to keep this crate independent of `PgPool`/Redis types.
-    ///
-    /// Picks a default moderator from `AERO_BLOCKED_WORDS` env at construction
-    /// time, or `AllowAllModerator` if unset.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new<B: EventBus + 'static>(
-        rooms: RoomRepo,
-        messages: MessageRepo,
-        participants: ParticipantRepo,
-        receipts: ReceiptRepo,
-        reactions: ReactionRepo,
-        calls: CallRepo,
-        _ai_jobs: AiJobRepo,
-        bus: Arc<B>,
-    ) -> Self {
-        let moderator: Arc<dyn Moderator> = match crate::moderator::KeywordModerator::from_env() {
-            Some(m) => Arc::new(m),
-            None => Arc::new(crate::moderator::AllowAllModerator),
-        };
-        let recall_window = crate::service::messages::recall_window_from_env();
-        // Ops signal (security/db review F1): a typo'd AERO_RECALL_WINDOW_SECS
-        // silently falls back to the default, and `0` disables the window — log
-        // the effective value once so the two states are distinguishable.
-        tracing::info!(
-            recall_window_secs = recall_window.whole_seconds(),
-            recall_window_unlimited = recall_window.is_zero(),
-            "AERO_RECALL_WINDOW_SECS effective value (0 = unlimited)"
-        );
-        Self {
-            rooms,
-            workspaces: None,
-            messages,
-            participants,
-            receipts,
-            reactions,
-            calls,
-            notifications: None,
-            notification_bundles: None,
-            pins: None,
-            prefs: None,
-            user_groups: None,
-            message_edits: None,
-            keyword_alerts: None,
-            thread_subs: None,
-            thread_mutes: None,
-            deactivations: None,
-            totp: None,
-            thread_notification_prefs: None,
-            workspace_mutes: None,
-            block_repo: None,
-            auto_mod_rules: None,
-            workspace_notif_defaults: None,
-            presence: None,
-            bus: bus as Arc<dyn BusSink>,
-            moderator,
-            recall_window,
-            spam_guard: None,
-            pii_detector: None,
-            seq: Arc::new(LocalSeqProvider::new()),
-        }
-    }
     /// Inject a custom moderator (overrides env default).
     #[must_use]
     pub fn with_moderator(mut self, moderator: Arc<dyn Moderator>) -> Self {
@@ -660,6 +603,7 @@ impl ImService {
             spam_guard: None,
             pii_detector: None,
             seq: Arc::new(LocalSeqProvider::new()),
+            outbox_max_payload_bytes: aero_common::wire_size::DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES,
         }
     }
 

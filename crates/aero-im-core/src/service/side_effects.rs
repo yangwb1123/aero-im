@@ -1,10 +1,21 @@
 //! Durable message side-effect relay (notifications + AI jobs).
+//!
+//! Shares the retry terminality definition with the message event outbox
+//! ([`aero_storage::retry_cap`]): a job dead-letters after
+//! `aero_storage::retry_cap::MAX_ATTEMPTS` lease claims and is never claimed again.
+//! The asymmetric loss shape is worth knowing when reading the dead-letter log —
+//! `enqueue` uses `ON CONFLICT (message_id, mutation_version, kind) DO NOTHING`,
+//! so a job is created once per mutation version and nothing re-creates it.
 
-use aero_common::{MessageId, Result};
+use aero_common::{
+    metrics::{self, names},
+    MessageId, Result,
+};
+use aero_storage::retry_cap;
 use aero_storage::{AiJobKind, MessageSideEffectJob, MessageSideEffectKind, MessageSideEffectRepo};
 use anyhow::{anyhow, Context};
 use time::{Duration, OffsetDateTime};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::{moderation_text, service::ImService};
 
@@ -63,36 +74,69 @@ impl ImService {
             }
             Err(error) => {
                 let error_text = format!("{error:#}");
-                match repo
-                    .mark_failed(job.id, job.attempts, OffsetDateTime::now_utc(), &error_text)
+                self.repark_failed_side_effect(repo, &job, &error_text, error_text.clone())
                     .await
-                {
-                    Err(mark_error) => warn!(
-                        ?mark_error,
-                        %error,
-                        job_id = %job.id,
-                        message_id = %job.message_id,
-                        kind = job.kind.as_str(),
-                        "message side effect failed and could not be re-parked"
-                    ),
-                    Ok(true) => warn!(
-                        %error,
-                        job_id = %job.id,
-                        message_id = %job.message_id,
-                        kind = job.kind.as_str(),
-                        "message side effect failed; retry scheduled"
-                    ),
-                    Ok(false) => debug!(
-                        %error,
-                        job_id = %job.id,
-                        message_id = %job.message_id,
-                        kind = job.kind.as_str(),
-                        "message side-effect failure belongs to a superseded lease"
-                    ),
-                }
-                false
             }
         }
+    }
+
+    /// Re-park a failed job, and shout if this failure exhausted the retry budget.
+    ///
+    /// Mirror of [`crate::service::outbox`]: re-parking is unconditional
+    /// (`mark_failed` always re-dates, releases the lease and persists the cause),
+    /// and only eligibility is bounded. `last_error` is logged exactly as
+    /// persisted. The counter is a signal, not truth — see
+    /// [`names::SIDE_EFFECT_JOB_DEAD_TOTAL`].
+    async fn repark_failed_side_effect(
+        &self,
+        repo: &MessageSideEffectRepo,
+        job: &MessageSideEffectJob,
+        error_text: &str,
+        log_error: String,
+    ) -> bool {
+        match repo
+            .mark_failed(job.id, job.attempts, OffsetDateTime::now_utc(), error_text)
+            .await
+        {
+            Err(mark_error) => warn!(
+                ?mark_error,
+                %log_error,
+                job_id = %job.id,
+                message_id = %job.message_id,
+                kind = job.kind.as_str(),
+                "message side effect failed and could not be re-parked"
+            ),
+            Ok(true) if retry_cap::is_terminal_attempt(job.attempts) => {
+                metrics::inc_counter(names::SIDE_EFFECT_JOB_DEAD_TOTAL, 1);
+                error!(
+                    job_id = %job.id,
+                    message_id = %job.message_id,
+                    kind = job.kind.as_str(),
+                    attempts = job.attempts,
+                    last_error = %error_text,
+                    "message side-effect job is DEAD after exhausting its retry budget; \
+                     it will never be retried. Nothing re-enqueues this mutation version \
+                     (ON CONFLICT DO NOTHING), so its notifications/push are lost. \
+                     Diagnose with: SELECT * FROM message_side_effect_jobs WHERE \
+                     completed_at IS NULL AND (dead_at IS NOT NULL OR attempts >= 12)"
+                );
+            }
+            Ok(true) => warn!(
+                %log_error,
+                job_id = %job.id,
+                message_id = %job.message_id,
+                kind = job.kind.as_str(),
+                "message side effect failed; retry scheduled"
+            ),
+            Ok(false) => debug!(
+                %log_error,
+                job_id = %job.id,
+                message_id = %job.message_id,
+                kind = job.kind.as_str(),
+                "message side-effect failure belongs to a superseded lease"
+            ),
+        }
+        false
     }
 
     async fn process_message_side_effect(

@@ -94,6 +94,21 @@ pub(crate) fn build(deps: ServicesDeps<'_>) -> anyhow::Result<Services> {
     }
 
     // ---------- IM service ----------
+    // Resolve the bus payload budget mirror *before* `ImService::new` and fail the
+    // boot on the one tier that cannot produce a working service: a value below
+    // the viable floor rejects 100 % of sends with `400 invalid`, whose signature
+    // reads as a validation bug rather than a config error. Safe to refuse — the
+    // guard is pre-commit, so a server that refuses has written nothing.
+    //
+    // The fatal tier is unrepresentable downstream: `ImService::new` reads the same
+    // variable through the same pure resolver and logs the resulting tier's line.
+    let _outbox_budget = aero_common::wire_size::resolve_outbox_max_payload(
+        std::env::var(aero_common::wire_size::OUTBOX_MAX_PAYLOAD_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!(error))
+    .context("AERO_OUTBOX_MAX_PAYLOAD_BYTES")?;
     let mut im_svc = ImService::new(
         deps.rooms.clone(),
         deps.messages.clone(),

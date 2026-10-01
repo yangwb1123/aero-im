@@ -5,8 +5,7 @@
 //! canonical limit here: every immediate and deferred message write reuses
 //! [`validate_blocks`] before persistence.
 
-use std::io::{self, Write};
-
+use aero_common::wire_size::serialized_len;
 use aero_common::{Block, SpanStyle};
 use thiserror::Error;
 
@@ -99,26 +98,14 @@ impl From<ValidationError> for aero_common::Error {
     }
 }
 
-#[derive(Default)]
-struct ByteCounter {
-    bytes: usize,
-}
-
-impl Write for ByteCounter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(buf.len());
-        Ok(buf.len())
+/// The byte-measuring convention lives in [`aero_common::wire_size`] so the
+/// resource budgets here and the bus wire-size guard count bytes identically.
+/// `serialized_len` can only fail on a serialization error, which is exactly what
+/// [`ValidationError::SerializationFailed`] already means.
+impl From<aero_common::wire_size::WireSizeError> for ValidationError {
+    fn from(_: aero_common::wire_size::WireSizeError) -> Self {
+        ValidationError::SerializationFailed
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialized_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, ValidationError> {
-    let mut counter = ByteCounter::default();
-    serde_json::to_writer(&mut counter, value).map_err(|_| ValidationError::SerializationFailed)?;
-    Ok(counter.bytes)
 }
 
 fn check_field(

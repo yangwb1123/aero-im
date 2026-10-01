@@ -44,9 +44,11 @@ async fn notify_outbox_row_id(
 }
 
 /// Drain due rows left by earlier ignored tests so each failure assertion owns
-/// the batch. The dedicated acceptance DB and `BATCH_SERIAL` make this bounded
+/// the batch. `pub(super)` so the dead-letter sibling module can use the same seam:
+/// `dispatch_event_outbox_batch` claims *global* due state, so a fault armed across
+/// 12 rounds would otherwise dead-letter other tests' rows too. The dedicated acceptance DB and `BATCH_SERIAL` make this bounded
 /// loop deterministic; rows parked with backoff are intentionally left alone.
-async fn drain_due_outbox(svc: &ImService, pool: &sqlx::PgPool) {
+pub(super) async fn drain_due_outbox(svc: &ImService, pool: &sqlx::PgPool) {
     for _ in 0..20 {
         let due: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM event_outbox
@@ -65,7 +67,7 @@ async fn drain_due_outbox(svc: &ImService, pool: &sqlx::PgPool) {
     panic!("due event-outbox rows did not drain before failure injection");
 }
 
-async fn drain_due_side_effects(svc: &ImService, pool: &sqlx::PgPool) {
+pub(super) async fn drain_due_side_effects(svc: &ImService, pool: &sqlx::PgPool) {
     for _ in 0..20 {
         let due: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM message_side_effect_jobs

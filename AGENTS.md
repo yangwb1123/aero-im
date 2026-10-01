@@ -159,7 +159,7 @@ flowchart LR
 ### 4.3 运行期边界条件（本地起服务 / 活验证）
 
 - **server 只能前台跑**：后台长驻网络进程被 harness 回收（**exit 144 / SIGURG**）。活法：前台跑 / `setsid … &` 起 server，短命 smoke 跑完 `pkill aero-server`，输出重定向到文件再读。（bin 内有 `CancellationToken` 优雅 drain，是正常关停，与 harness 回收无关。）
-- **config 前缀双下划线 `AERO__SECTION__KEY`**（figment，`Env::prefixed("AERO__").split("__")`），如 `AERO__DATABASE__URL`、`AERO__SERVER__BLOB_DIR`。**例外：限流是单下划线 plain env** `AERO_RATE_LIMIT_PER_SEC`/`AERO_AUTH_RATE_LIMIT_PER_SEC`（冒烟前调高免 429）；同类单下划线还有 `AERO_TRACE_SAMPLE_RATE`、`AERO_S3_*`、`AERO_INTERNAL_BRIDGE_SECRET`、`AERO_TRUSTED_PROXY_CIDRS`。后者默认空：只有 transport peer 命中可信代理 CIDR 时才按代理链解析转发头，直连客户端伪造 `X-Forwarded-For` 不得参与 IP 授权或限流。
+- **config 前缀双下划线 `AERO__SECTION__KEY`**（figment，`Env::prefixed("AERO__").split("__")`），如 `AERO__DATABASE__URL`、`AERO__SERVER__BLOB_DIR`。**例外：限流是单下划线 plain env** `AERO_RATE_LIMIT_PER_SEC`/`AERO_AUTH_RATE_LIMIT_PER_SEC`（冒烟前调高免 429）；同类单下划线还有 `AERO_TRACE_SAMPLE_RATE`、`AERO_S3_*`、`AERO_INTERNAL_BRIDGE_SECRET`、`AERO_TRUSTED_PROXY_CIDRS`、`AERO_OUTBOX_MAX_PAYLOAD_BYTES`(镜像 broker `max_payload`、在 figment 外读取)。后者默认空：只有 transport peer 命中可信代理 CIDR 时才按代理链解析转发头，直连客户端伪造 `X-Forwarded-For` 不得参与 IP 授权或限流。
 - **端口 8080 vs 3030 对齐**：`config.example.toml` = `8080`，但仓库已存的 `config.toml` = `3030`，smoke 脚本默认 `AERO_HOST=http://localhost:3030`。实际端口取决于落地的 `config.toml`，对不齐就连不上。RTMP 固定 `:1935`。
 - **`data/` 由容器以 root 创建，默认写不进**：覆写 `AERO__SERVER__BLOB_DIR=/tmp/aero/blobs AERO__SERVER__HLS_DIR=/tmp/aero/hls`。
 - **活验证用全新一次性库**（`CREATE DATABASE` 再迁，别动共享 dev 库 / 别手改 `_sqlx_migrations` 账本）；用完 `DROP DATABASE`。`make migrate-smoke` 在 throwaway 库 replay 全链验 fresh-deploy。

@@ -3,8 +3,9 @@
 //!
 //! Extracted from `message.rs` as part of REFACTOR_PLAN.md Step 2.
 
+use aero_common::wire_size::{self, DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES};
 use aero_common::{
-    Block, Message, MessageId, ParticipantId, WorkspaceId, LOCAL_ACTION_MESSAGE_DELETED,
+    Block, Message, MessageId, ParticipantId, RoomId, WorkspaceId, LOCAL_ACTION_MESSAGE_DELETED,
 };
 use pgvector::Vector;
 use sqlx::{Postgres, Transaction};
@@ -30,10 +31,10 @@ const VISIBLE_ASSOCIATION_DELETE_QUERIES: &[&str] = &[
 ];
 
 impl MessageRepo {
-    pub async fn insert(&self, new: NewMessage) -> Result<Message, sqlx::Error> {
+    pub async fn insert(&self, new: NewMessage) -> Result<Message, aero_common::Error> {
         let mut tx = self.pool.begin().await?;
         if !Self::lock_reply_parent_in_tx(&mut tx, new.reply_to, new.room_id).await? {
-            return Err(sqlx::Error::Protocol(
+            return Err(aero_common::Error::Invalid(
                 "reply_to must reference an existing message in the same room".into(),
             ));
         }
@@ -67,14 +68,41 @@ impl MessageRepo {
         .unwrap_or(false))
     }
 
+    /// The only production `INSERT INTO messages` in the workspace, therefore the
+    /// choke point every message write passes through — `insert`,
+    /// `insert_idempotent_in_tx` and the integration inbound publish path.
+    ///
+    /// That makes it the backstop of the wire-size guard: a message whose
+    /// serialized room event could never be published must not be committed at
+    /// all, because an unpublishable `event_outbox` row freezes its room's whole
+    /// `delivery_ordinal` chain. It runs pre-commit, so a rejection writes nothing
+    /// and surfaces as the existing `Error::Invalid` → HTTP 400.
+    ///
+    /// `DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES` is the storage-layer ceiling; the
+    /// `AERO_OUTBOX_MAX_PAYLOAD_BYTES` knob can only *lower* it (see
+    /// `crates/aero-im-core/src/service/messages.rs`), so this backstop stays valid
+    /// however an operator configures the broker mirror. `crates/aero-server/tests/
+    /// wire_guard_lint.rs` fails CI if a second `INSERT INTO messages` or
+    /// `SET blocks` statement appears outside the four guarded functions.
     pub(crate) async fn insert_row_in_tx(
         tx: &mut Transaction<'_, Postgres>,
         new: NewMessage,
-    ) -> Result<Message, sqlx::Error> {
+    ) -> Result<Message, aero_common::Error> {
         let id = MessageId::new();
         let created_at = time::OffsetDateTime::now_utc();
-        let blocks_json =
-            serde_json::to_value(&new.blocks).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        wire_size::validate_event_wire_size(
+            wire_size::message_event_wire_size(
+                new.sender_id,
+                new.room_id,
+                &new.blocks,
+                new.reply_to,
+                &new.metadata,
+                new.expires_at,
+                None,
+            )?,
+            DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES,
+        )?;
+        let blocks_json = serde_json::to_value(&new.blocks)?;
         let searchable = searchable_of(&new.blocks);
 
         sqlx::query(
@@ -173,6 +201,20 @@ impl MessageRepo {
         blocks: Vec<Block>,
         expected_version: i32,
     ) -> Result<Option<Message>, aero_common::Error> {
+        wire_size::validate_event_wire_size(
+            wire_size::message_event_wire_size(
+                // Ids are fixed-width ULIDs, so the nil value is exactly as long
+                // as a real one: no envelope detail is lost by measuring with it.
+                ParticipantId::nil(),
+                RoomId::nil(),
+                &blocks,
+                None,
+                &serde_json::Value::Null,
+                None,
+                None,
+            )?,
+            DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES,
+        )?;
         let blocks_json = serde_json::to_value(&blocks)?;
         let searchable = searchable_of(&blocks);
         let edited_at = time::OffsetDateTime::now_utc();
@@ -441,8 +483,55 @@ impl MessageRepo {
     /// the `WHERE` fence also refuses `recalled_at` rows — a late transcript
     /// (bot read the message pre-recall) must never resurrect content into
     /// `searchable_text`/FTS after the recall cleared the index.
+    ///
+    /// Wire-guard governed (S3'): appending a transcript **grows** the blocks, and
+    /// an in-flight creation row republishes the grown message
+    /// (`materialize_outbox_payload` has no version check for
+    /// `EventOutboxKind::Message`), so a near-limit message could be grown past the
+    /// bus budget after its event had already passed the guard. This method has no
+    /// production caller today — `wire_guard_lint.rs` found it — so the lock is
+    /// taken here rather than at a call site. `update_voice_transcript_outboxed`
+    /// is the path that also emits the `Edited` event; this one does not.
     pub async fn update_voice_transcript(
         &self,
+        id: MessageId,
+        transcript: &str,
+    ) -> Result<Option<Message>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let Some(message) = Self::lock_message_in_tx(&mut tx, id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let mut blocks = message.blocks.clone();
+        let mut changed = false;
+        for block in &mut blocks {
+            if let Block::Voice {
+                transcript: current,
+                ..
+            } = block
+            {
+                if current.is_none() {
+                    *current = Some(transcript.to_owned());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        Self::validate_block_mutation_wire_size(&message, &blocks)
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let updated = Self::patch_voice_transcript_in_tx(&mut tx, id, transcript).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// The single transcript-patching `UPDATE`, shared by the outboxed and the
+    /// plain path. The caller holds the row lock and has already validated the
+    /// post-transcript wire size.
+    async fn patch_voice_transcript_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
         id: MessageId,
         transcript: &str,
     ) -> Result<Option<Message>, sqlx::Error> {
@@ -466,7 +555,7 @@ impl MessageRepo {
         )
         .bind(id.to_uuid())
         .bind(transcript)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await?;
         Ok(row.map(Message::from))
     }

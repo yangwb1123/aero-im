@@ -87,11 +87,13 @@ impl Fixture {
             .insert(new_message(self.room, self.actor, "over quota"))
             .await
             .expect_err("third cumulative message must exceed hard limit");
-        assert_eq!(
-            rejected
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::constraint),
-            Some("snaplink_quota_exceeded")
+        // `MessageRepo::insert` widens to `aero_common::Error`, so the database
+        // constraint is read through the `Database` variant's message rather than
+        // through sqlx's own `as_database_error`.
+        let rejected_text = rejected.to_string();
+        assert!(
+            rejected_text.contains("snaplink_quota_exceeded"),
+            "quota fence must name its constraint, got: {rejected_text}"
         );
         assert!(messages.get(self.historical).await.unwrap().is_some());
         assert!(messages.get(inserted.id).await.unwrap().is_some());

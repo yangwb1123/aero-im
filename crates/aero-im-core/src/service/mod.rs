@@ -42,6 +42,9 @@ pub(crate) mod channels;
 /// `notifications.rs` as each sub-module crosses 600 lines.
 pub(crate) mod orig;
 
+/// `ImService::new` — constructor split out of `orig` for file-size governance.
+pub(crate) mod orig_new;
+
 // Re-export everything so the crate-level `pub use service::{ImService, BusSink, ...}`
 // continues to work unchanged.  This delegates to `orig` for all methods that
 // haven't been extracted yet, and to the extracted sub-modules for the rest.

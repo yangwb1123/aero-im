@@ -54,6 +54,7 @@ pub mod receipt;
 pub mod region_blob_store;
 pub mod registration;
 pub mod relay_scope;
+pub mod retry_cap;
 pub mod room;
 pub mod s3_blob_store;
 pub mod saved_search;

@@ -6,8 +6,29 @@
 //! as the compatibility aggregate id. Relay workers claim committed rows with a
 //! renewable lease, stamp a per-subject sequence exactly once, then publish
 //! using the stable [`EventOutboxRow::event_id`] as the NATS message-id.
+//!
+//! # Bounded retry
+//!
+//! A publish failure re-parks the row unconditionally (`available_at`,
+//! `claimed_at = NULL`, `last_error`), so the at-least-once contract is unchanged.
+//! What is bounded is *eligibility*: after [`crate::retry_cap::MAX_ATTEMPTS`] lease
+//! claims a row is dead and is never claimed again.
+//!
+//! > dead ⟺ `published_at IS NULL AND (dead_at IS NOT NULL OR attempts >= MAX_ATTEMPTS)`
+//!
+//! `dead_at` is written only by [`EventOutboxRepo::mark_failed`] (in the same
+//! statement that re-parks, mirroring `AiJobRepo::fail`); `attempts` is a
+//! lease-claim counter, so the disjunct is the liveness backstop for rows whose
+//! budget went to abandoned leases rather than publish failures.
+//!
+//! The cap is inlined as a SQL **literal** below, not bound, so the partial indexes
+//! in `migrations/0250` stay usable (`PostgreSQL` cannot prove `attempts < $n`
+//! implies a partial-index predicate and loses them under a generic plan). The
+//! single source of truth is [`crate::retry_cap::MAX_ATTEMPTS`].
 
 use aero_common::{MessageId, RoomEvent, RoomId};
+
+use crate::retry_cap;
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -300,47 +321,7 @@ impl EventOutboxRepo {
     ) -> Result<Vec<EventOutboxRow>, sqlx::Error> {
         let stale_before = lease_stale_before(now, lease);
         let limit = limit.clamp(1, MAX_CLAIM);
-        let sql = format!(
-            r"WITH claimable AS (
-                  SELECT candidate.id AS claimed_id
-                    FROM event_outbox AS candidate
-                   WHERE candidate.published_at IS NULL
-                     AND candidate.available_at <= $1
-                     AND (candidate.claimed_at IS NULL OR candidate.claimed_at <= $2)
-                     AND NOT EXISTS (
-                           SELECT 1
-                             FROM event_outbox AS earlier
-                            WHERE earlier.message_id = candidate.message_id
-                              AND earlier.aggregate_version < candidate.aggregate_version
-                              AND earlier.published_at IS NULL
-                     )
-                     AND (
-                           candidate.event_kind <> 'message'
-                           OR candidate.delivery_ordinal IS NULL
-                           OR NOT EXISTS (
-                               SELECT 1
-                                 FROM event_outbox AS earlier_message
-                                WHERE earlier_message.subject = candidate.subject
-                                  AND earlier_message.event_kind = 'message'
-                                  AND earlier_message.delivery_ordinal <
-                                      candidate.delivery_ordinal
-                                  AND earlier_message.published_at IS NULL
-                           )
-                     )
-                   ORDER BY candidate.available_at ASC,
-                            candidate.created_at ASC,
-                            candidate.id ASC
-                   FOR UPDATE SKIP LOCKED
-                   LIMIT $3
-              )
-              UPDATE event_outbox AS outbox
-                SET claimed_at = $1,
-                     attempts = outbox.attempts + 1
-                FROM claimable
-               WHERE outbox.id = claimable.claimed_id
-           RETURNING {COLUMNS}"
-        );
-        let rows = sqlx::query_as::<_, DbRow>(&sql)
+        let rows = sqlx::query_as::<_, DbRow>(&Self::claim_due_sql())
             .bind(now)
             .bind(stale_before)
             .bind(limit)
@@ -360,43 +341,7 @@ impl EventOutboxRepo {
         lease: Duration,
     ) -> Result<Option<EventOutboxRow>, sqlx::Error> {
         let stale_before = lease_stale_before(now, lease);
-        let sql = format!(
-            r"WITH claimable AS (
-                  SELECT candidate.id AS claimed_id
-                    FROM event_outbox AS candidate
-                   WHERE candidate.id = $1
-                     AND candidate.published_at IS NULL
-                     AND candidate.available_at <= $2
-                     AND (candidate.claimed_at IS NULL OR candidate.claimed_at <= $3)
-                     AND NOT EXISTS (
-                           SELECT 1
-                             FROM event_outbox AS earlier
-                            WHERE earlier.message_id = candidate.message_id
-                              AND earlier.aggregate_version < candidate.aggregate_version
-                              AND earlier.published_at IS NULL
-                     )
-                     AND (
-                           candidate.event_kind <> 'message'
-                           OR candidate.delivery_ordinal IS NULL
-                           OR NOT EXISTS (
-                               SELECT 1
-                                 FROM event_outbox AS earlier_message
-                                WHERE earlier_message.subject = candidate.subject
-                                  AND earlier_message.event_kind = 'message'
-                                  AND earlier_message.delivery_ordinal <
-                                      candidate.delivery_ordinal
-                                  AND earlier_message.published_at IS NULL
-                           )
-                     )
-                   FOR UPDATE SKIP LOCKED
-              )
-              UPDATE event_outbox AS outbox
-                SET claimed_at = $2,
-                     attempts = outbox.attempts + 1
-                FROM claimable
-               WHERE outbox.id = claimable.claimed_id
-           RETURNING {COLUMNS}"
-        );
+        let sql = Self::claim_by_id_sql();
         let row = sqlx::query_as::<_, DbRow>(&sql)
             .bind(id)
             .bind(now)
@@ -415,6 +360,105 @@ impl EventOutboxRepo {
             .bind(message_id.to_uuid())
             .fetch_one(&self.pool)
             .await
+    }
+
+    /// The exact `claim_due` statement.
+    ///
+    /// A function rather than a `const` because the cap is interpolated as a SQL
+    /// literal (see [`crate::retry_cap::MAX_ATTEMPTS_SQL`]), which keeps the partial
+    /// indexes in `migrations/0250` usable. Exposed so the plan-shape test can
+    /// `EXPLAIN` the *shipped* statement instead of a hand-copied duplicate.
+    pub(crate) fn claim_due_sql() -> String {
+        format!(
+            r"WITH claimable AS (
+                  SELECT candidate.id AS claimed_id
+                    FROM event_outbox AS candidate
+                   WHERE candidate.published_at IS NULL
+                     AND candidate.available_at <= $1
+                     AND (candidate.claimed_at IS NULL OR candidate.claimed_at <= $2)
+                     AND {CAP}
+                     AND NOT EXISTS (
+                           SELECT 1
+                             FROM event_outbox AS earlier
+                            WHERE earlier.message_id = candidate.message_id
+                              AND earlier.aggregate_version < candidate.aggregate_version
+                              AND earlier.published_at IS NULL
+                              AND {CAP}
+                     )
+                     AND (
+                           candidate.event_kind <> 'message'
+                           OR candidate.delivery_ordinal IS NULL
+                           OR NOT EXISTS (
+                               SELECT 1
+                                 FROM event_outbox AS earlier_message
+                                WHERE earlier_message.subject = candidate.subject
+                                  AND earlier_message.event_kind = 'message'
+                                  AND earlier_message.delivery_ordinal <
+                                      candidate.delivery_ordinal
+                                  AND earlier_message.published_at IS NULL
+                                  AND {CAP}
+                           )
+                     )
+                   ORDER BY candidate.available_at ASC,
+                            candidate.created_at ASC,
+                            candidate.id ASC
+                   FOR UPDATE SKIP LOCKED
+                   LIMIT $3
+              )
+              UPDATE event_outbox AS outbox
+                SET claimed_at = $1,
+                     attempts = outbox.attempts + 1
+                FROM claimable
+               WHERE outbox.id = claimable.claimed_id
+           RETURNING {COLUMNS}",
+            CAP = crate::retry_cap::cap_claimable(),
+        )
+    }
+
+    /// The exact `claim_by_id` statement. Same bounds as [`Self::claim_due_sql`];
+    /// only the row selector and the bind numbering differ.
+    pub(crate) fn claim_by_id_sql() -> String {
+        format!(
+            r"WITH claimable AS (
+                  SELECT candidate.id AS claimed_id
+                    FROM event_outbox AS candidate
+                   WHERE candidate.id = $1
+                     AND candidate.published_at IS NULL
+                     AND candidate.available_at <= $2
+                     AND (candidate.claimed_at IS NULL OR candidate.claimed_at <= $3)
+                     AND {CAP}
+                     AND NOT EXISTS (
+                           SELECT 1
+                             FROM event_outbox AS earlier
+                            WHERE earlier.message_id = candidate.message_id
+                              AND earlier.aggregate_version < candidate.aggregate_version
+                              AND earlier.published_at IS NULL
+                              AND {CAP}
+                     )
+                     AND (
+                           candidate.event_kind <> 'message'
+                           OR candidate.delivery_ordinal IS NULL
+                           OR NOT EXISTS (
+                               SELECT 1
+                                 FROM event_outbox AS earlier_message
+                                WHERE earlier_message.subject = candidate.subject
+                                  AND earlier_message.event_kind = 'message'
+                                  AND earlier_message.delivery_ordinal <
+                                      candidate.delivery_ordinal
+                                  AND earlier_message.published_at IS NULL
+                                  AND {CAP}
+                           )
+                     )
+                   FOR UPDATE SKIP LOCKED
+              )
+              UPDATE event_outbox AS outbox
+                SET claimed_at = $2,
+                     attempts = outbox.attempts + 1
+                FROM claimable
+               WHERE outbox.id = claimable.claimed_id
+           RETURNING {COLUMNS}",
+            CAP = crate::retry_cap::cap_claimable(),
+        )
     }
 
     /// Store a per-subject sequence only when the row does not already have one.
@@ -473,6 +517,15 @@ impl EventOutboxRepo {
     /// `attempts` is a fencing value from the claimed row. If its lease expired
     /// and another worker reclaimed it in the meantime, this stale failure
     /// cannot release or overwrite the newer claim.
+    ///
+    /// **Re-parking is unconditional** — `available_at`, `claimed_at = NULL` and
+    /// `last_error` are written on every non-success path, which is what preserves
+    /// the at-least-once contract. What is *bounded* is eligibility: the statement
+    /// also writes the terminal marker `dead_at` when this failure exhausted the
+    /// budget, in the same statement, mirroring `AiJobRepo::fail`. Writing it here
+    /// (rather than deriving it from `attempts` alone) is what makes terminality
+    /// immune to `attempts` being a lease-claim counter: this runs exactly once per
+    /// *real* publish failure.
     pub async fn mark_failed(
         &self,
         id: Uuid,
@@ -486,7 +539,8 @@ impl EventOutboxRepo {
             r"UPDATE event_outbox
                   SET available_at = $3,
                       claimed_at = NULL,
-                      last_error = $4
+                      last_error = $4,
+                      dead_at = CASE WHEN $2 >= $5 THEN NOW() ELSE NULL END
                 WHERE id = $1
                   AND attempts = $2
                   AND claimed_at IS NOT NULL
@@ -496,9 +550,48 @@ impl EventOutboxRepo {
         .bind(attempts)
         .bind(available_at)
         .bind(error)
+        // `$5` is the shared cap; `NOW()` (transaction time, i.e. this failure)
+        // rather than `$3` (the re-dated `available_at`, which is up to the
+        // backoff ceiling in the *future*) is what stamps the terminal marker, so
+        // the operator's `COALESCE(dead_at, created_at)` sweep age is real.
+        .bind(retry_cap::MAX_ATTEMPTS)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Clear the terminal marker on one dead row so the relay retries it.
+    ///
+    /// Returns `rows_affected`, so callers can tell "no such dead row" from
+    /// "re-armed". Both predicates are load-bearing:
+    ///
+    /// * `dead_at IS NOT NULL` makes the re-arm unambiguous. Without it, the
+    ///   tempting operator SQL `WHERE id = $1 AND published_at IS NULL` matches
+    ///   *every* pending row once widened, resetting healthy in-flight work.
+    /// * `claimed_at IS NULL` prevents stealing a live lease. A claimed-but-
+    ///   unfinished row has its budget already spent by an in-flight worker;
+    ///   resetting `attempts` under it invalidates that worker's `attempts = $2`
+    ///   fence, so its `mark_published` matches 0 rows and the row stays
+    ///   unpublished *while the message is already on the bus*.
+    ///
+    /// Re-arming re-closes the room-wide `delivery_ordinal` fence until the row
+    /// publishes, so fix the cause first: the blast radius is one room, and every
+    /// new message row in it stalls meanwhile.
+    pub async fn rearm_dead(&self, id: Uuid) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r"UPDATE event_outbox
+                  SET dead_at = NULL,
+                      attempts = 0,
+                      claimed_at = NULL,
+                      available_at = NOW()
+                WHERE id = $1
+                  AND dead_at IS NOT NULL
+                  AND claimed_at IS NULL",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Delete published audit rows older than `cutoff`; pending rows are never
@@ -508,6 +601,28 @@ impl EventOutboxRepo {
             "DELETE FROM event_outbox WHERE published_at IS NOT NULL AND published_at < $1",
         )
         .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Delete dead rows terminalised before `cutoff`.
+    ///
+    /// Mirrors `AiJobRepo::sweep_terminal_before`. Before `migrations/0250` every
+    /// unpublished row was either progressing toward publication (→ swept) or
+    /// actively retrying, so there was no quiescent terminal state in this table
+    /// and nothing reclaimed it. Both legs of the terminal predicate are matched:
+    /// a row that exhausted its budget on abandoned leases carries no `dead_at`
+    /// but is still terminal, and retaining it forever would be the new leak.
+    pub async fn sweep_dead_before(&self, cutoff: OffsetDateTime) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            "DELETE FROM event_outbox
+              WHERE published_at IS NULL
+                AND (dead_at IS NOT NULL OR dead_at IS NULL AND attempts >= $2)
+                AND COALESCE(dead_at, created_at) < $1",
+        )
+        .bind(cutoff)
+        .bind(retry_cap::MAX_ATTEMPTS)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
@@ -533,346 +648,7 @@ fn truncate_error(error: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_backoff_is_exponential_and_bounded() {
-        assert_eq!(outbox_backoff_delay(-5), Duration::seconds(1));
-        assert_eq!(outbox_backoff_delay(0), Duration::seconds(1));
-        assert_eq!(outbox_backoff_delay(1), Duration::seconds(1));
-        assert_eq!(outbox_backoff_delay(2), Duration::seconds(2));
-        assert_eq!(outbox_backoff_delay(9), Duration::seconds(256));
-        assert_eq!(outbox_backoff_delay(10), Duration::seconds(300));
-        assert_eq!(outbox_backoff_delay(i32::MAX), Duration::seconds(300));
-    }
-
-    #[test]
-    fn error_truncation_is_utf8_safe_and_schema_bounded() {
-        let error = "故".repeat(MAX_ERROR_CHARS + 10);
-        let truncated = truncate_error(&error);
-        assert_eq!(truncated.chars().count(), MAX_ERROR_CHARS);
-        assert!(truncated.is_char_boundary(truncated.len()));
-    }
-
-    #[test]
-    fn lease_is_positive_and_bounded() {
-        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(2);
-        assert_eq!(
-            lease_stale_before(now, Duration::ZERO),
-            now - Duration::seconds(1)
-        );
-        assert_eq!(
-            lease_stale_before(now, Duration::days(30)),
-            now - Duration::seconds(MAX_LEASE_SECONDS)
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod db_tests {
-    use super::*;
-    use crate::message::{MessageRepo, NewMessage};
-    use crate::participant::NewHuman;
-    use crate::{ParticipantRepo, RoomRepo, WorkspaceRepo};
-    use aero_common::{Block, RoomKind, WorkspaceId, WorkspaceRole};
-
-    fn pool() -> PgPool {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://aero:aero_dev_pw@localhost:5432/aero".into());
-        sqlx::postgres::PgPoolOptions::new()
-            .max_connections(8)
-            .connect_lazy(&url)
-            .expect("connect_lazy never fails for a well-formed URL")
-    }
-
-    async fn enroll_default(pool: &PgPool, participant: aero_common::ParticipantId) {
-        WorkspaceRepo::new(pool.clone())
-            .add_member(
-                WorkspaceId::from_uuid(uuid::Uuid::nil()),
-                participant,
-                WorkspaceRole::Member,
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires live Postgres with migrations applied"]
-    async fn lease_retry_sequence_publish_and_retention_lifecycle() {
-        let pool = pool();
-        let unique = Uuid::new_v4();
-        let participant = ParticipantRepo::new(pool.clone())
-            .create_human(NewHuman {
-                email: format!("outbox-lifecycle-{unique}@example.test"),
-                display_name: format!("outbox-lifecycle-{unique}"),
-                password_hash: "test".into(),
-            })
-            .await
-            .unwrap();
-        enroll_default(&pool, participant.id).await;
-        let room = RoomRepo::new(pool.clone())
-            .create(
-                RoomKind::Group,
-                Some("outbox-lifecycle".into()),
-                participant.id,
-            )
-            .await
-            .unwrap();
-        let inserted = MessageRepo::new(pool.clone())
-            .insert_outboxed(
-                NewMessage {
-                    room_id: room.id,
-                    sender_id: participant.id,
-                    blocks: vec![Block::text("lease-safe")],
-                    reply_to: None,
-                    metadata: serde_json::Value::Null,
-                    expires_at: None,
-                },
-                None,
-                vec![participant.id],
-                None,
-            )
-            .await
-            .unwrap();
-        let repo = EventOutboxRepo::new(pool.clone());
-        let now = OffsetDateTime::now_utc();
-        let lease = Duration::seconds(30);
-
-        let first = repo
-            .claim_by_id(inserted.outbox_id, now, lease)
-            .await
-            .unwrap()
-            .expect("first claim");
-        assert_eq!(first.attempts, 1);
-        assert!(repo
-            .claim_by_id(inserted.outbox_id, now + Duration::seconds(1), lease)
-            .await
-            .unwrap()
-            .is_none());
-
-        let reclaimed = repo
-            .claim_by_id(inserted.outbox_id, now + Duration::seconds(31), lease)
-            .await
-            .unwrap()
-            .expect("expired lease is reclaimable");
-        assert_eq!(reclaimed.attempts, 2);
-        assert_eq!(
-            repo.assign_seq_if_absent(inserted.outbox_id, 41)
-                .await
-                .unwrap(),
-            Some(41)
-        );
-        assert_eq!(
-            repo.assign_seq_if_absent(inserted.outbox_id, 99)
-                .await
-                .unwrap(),
-            Some(41)
-        );
-
-        assert!(!repo
-            .mark_failed(
-                inserted.outbox_id,
-                first.attempts,
-                now + Duration::seconds(31),
-                "stale worker",
-            )
-            .await
-            .unwrap());
-        let failed_at = now + Duration::seconds(31);
-        assert!(repo
-            .mark_failed(
-                inserted.outbox_id,
-                reclaimed.attempts,
-                failed_at,
-                &"失".repeat(MAX_ERROR_CHARS + 10),
-            )
-            .await
-            .unwrap());
-        assert!(repo
-            .claim_by_id(inserted.outbox_id, failed_at, lease)
-            .await
-            .unwrap()
-            .is_none());
-
-        let retry_at = failed_at + outbox_backoff_delay(reclaimed.attempts);
-        let retried = repo
-            .claim_by_id(inserted.outbox_id, retry_at, lease)
-            .await
-            .unwrap()
-            .expect("backoff elapsed");
-        assert_eq!(retried.id, inserted.outbox_id);
-        assert_eq!(retried.attempts, 3);
-        assert_eq!(retried.seq, Some(41));
-        assert_eq!(
-            retried
-                .last_error
-                .as_deref()
-                .expect("failure retained")
-                .chars()
-                .count(),
-            MAX_ERROR_CHARS
-        );
-
-        let published_at = retry_at + Duration::seconds(1);
-        assert!(repo
-            .mark_published(inserted.outbox_id, retried.attempts, published_at)
-            .await
-            .unwrap());
-        assert!(repo
-            .pending_for_message(inserted.message().id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(repo
-            .claim_by_id(
-                inserted.outbox_id,
-                published_at + Duration::seconds(60),
-                lease,
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!repo
-            .mark_published(inserted.outbox_id, retried.attempts, published_at)
-            .await
-            .unwrap());
-        assert!(
-            repo.sweep_published_before(published_at + Duration::seconds(1))
-                .await
-                .unwrap()
-                >= 1
-        );
-        assert!(repo
-            .for_message(inserted.message().id)
-            .await
-            .unwrap()
-            .is_none());
-
-        sqlx::query("DELETE FROM messages WHERE room_id = $1")
-            .bind(room.id.to_uuid())
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM room_members WHERE room_id = $1")
-            .bind(room.id.to_uuid())
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM rooms WHERE id = $1")
-            .bind(room.id.to_uuid())
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM participants WHERE id = $1")
-            .bind(participant.id.to_uuid())
-            .execute(&pool)
-            .await
-            .ok();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires live Postgres with migrations applied"]
-    async fn later_room_message_waits_for_retrying_earlier_ordinal() {
-        let pool = pool();
-        let unique = Uuid::new_v4();
-        let participant = ParticipantRepo::new(pool.clone())
-            .create_human(NewHuman {
-                email: format!("outbox-order-{unique}@example.test"),
-                display_name: format!("outbox-order-{unique}"),
-                password_hash: "test".into(),
-            })
-            .await
-            .unwrap();
-        enroll_default(&pool, participant.id).await;
-        let room = RoomRepo::new(pool.clone())
-            .create(RoomKind::Group, Some("outbox-order".into()), participant.id)
-            .await
-            .unwrap();
-        let messages = MessageRepo::new(pool.clone());
-        let first = messages
-            .insert_outboxed(
-                NewMessage {
-                    room_id: room.id,
-                    sender_id: participant.id,
-                    blocks: vec![Block::text("first")],
-                    reply_to: None,
-                    metadata: serde_json::Value::Null,
-                    expires_at: None,
-                },
-                None,
-                vec![participant.id],
-                None,
-            )
-            .await
-            .unwrap();
-        let second = messages
-            .insert_outboxed(
-                NewMessage {
-                    room_id: room.id,
-                    sender_id: participant.id,
-                    blocks: vec![Block::text("second")],
-                    reply_to: None,
-                    metadata: serde_json::Value::Null,
-                    expires_at: None,
-                },
-                None,
-                vec![participant.id],
-                None,
-            )
-            .await
-            .unwrap();
-
-        let repo = EventOutboxRepo::new(pool);
-        let now = OffsetDateTime::now_utc();
-        let lease = Duration::seconds(30);
-        assert!(
-            repo.claim_by_id(second.outbox_id, now, lease)
-                .await
-                .unwrap()
-                .is_none(),
-            "a later ordinal cannot publish around an earlier pending message"
-        );
-        let first_claim = repo
-            .claim_by_id(first.outbox_id, now, lease)
-            .await
-            .unwrap()
-            .expect("earliest room ordinal is claimable");
-        let first_ordinal = first_claim.delivery_ordinal.expect("creation ordinal");
-        let second_row = repo
-            .for_message(second.message().id)
-            .await
-            .unwrap()
-            .expect("second outbox row");
-        assert!(first_ordinal < second_row.delivery_ordinal.expect("second ordinal"));
-
-        assert!(repo
-            .mark_failed(first_claim.id, first_claim.attempts, now, "transient")
-            .await
-            .unwrap());
-        let retry_at = now + outbox_backoff_delay(first_claim.attempts);
-        assert!(
-            repo.claim_by_id(second.outbox_id, retry_at, lease)
-                .await
-                .unwrap()
-                .is_none(),
-            "bounded retry has no terminal zombie state and keeps the prefix closed"
-        );
-        let retry = repo
-            .claim_by_id(first.outbox_id, retry_at, lease)
-            .await
-            .unwrap()
-            .expect("failed earliest row remains retryable");
-        assert!(repo
-            .mark_published(retry.id, retry.attempts, retry_at)
-            .await
-            .unwrap());
-        assert!(
-            repo.claim_by_id(second.outbox_id, retry_at + Duration::seconds(1), lease,)
-                .await
-                .unwrap()
-                .is_some(),
-            "publishing the earlier ordinal unblocks the next message"
-        );
-    }
-}
+mod db_tests;

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::test_util::MockBus;
+use aero_bus::EventBus;
 
 #[test]
 fn room_subject_is_well_formed() {

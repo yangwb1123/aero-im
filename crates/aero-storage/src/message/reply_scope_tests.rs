@@ -86,7 +86,10 @@ async fn reply_parent_is_database_contained_by_room() {
         .insert(message(room_b, sender, Some(parent.id)))
         .await
         .expect_err("repository rejects a cross-room parent");
-    assert!(matches!(rejected, sqlx::Error::Protocol(_)));
+    assert!(
+        matches!(rejected, Error::Invalid(_)),
+        "the cross-room reply fence reports the shared invalid-input surface"
+    );
 
     let outboxed_error = repo
         .insert_outboxed(

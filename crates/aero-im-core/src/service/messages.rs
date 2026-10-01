@@ -6,6 +6,7 @@
 
 use crate::service::orig::{per_tenant_metrics_enabled, spam_content_hash, WORKSPACE_NONE};
 use crate::{moderation_text, validate_blocks, ImService, ModerationVerdict};
+use aero_common::wire_size;
 use aero_common::{
     metrics::{self, names},
     recall_window_expired, Block, Error, Message, MessageId, ParticipantId, Result, RoomId,
@@ -56,6 +57,64 @@ pub(crate) fn recall_window_from_env() -> time::Duration {
     parse_recall_window(std::env::var("AERO_RECALL_WINDOW_SECS").ok().as_deref())
 }
 
+impl ImService {
+    /// Hold the room-event creation payload to this process's bus budget.
+    ///
+    /// Runs pre-commit, so a rejection writes nothing. The estimate is an upper
+    /// bound (`aero_common::wire_size`) and reserves
+    /// [`wire_size::RELAY_STAMP_HEADROOM_BYTES`] for the `event_id` /
+    /// `aggregate_version` / `seq` / `traceparent` stamps the relay adds after
+    /// materialization — so a guard can never admit something the broker rejects.
+    fn validate_message_event_wire_size(
+        &self,
+        sender: ParticipantId,
+        room: RoomId,
+        blocks: &[Block],
+        reply_to: Option<MessageId>,
+    ) -> Result<()> {
+        let actual = wire_size::message_event_wire_size(
+            sender,
+            room,
+            blocks,
+            reply_to,
+            &serde_json::Value::Null,
+            None,
+            None,
+        )?;
+        Ok(wire_size::validate_event_wire_size(
+            actual,
+            self.outbox_max_payload_bytes,
+        )?)
+    }
+
+    /// Hold **both** room-event shapes an edit produces to the budget.
+    ///
+    /// Same property the storage choke point enforces
+    /// (`MessageRepo::validate_block_mutation_wire_size`); duplicated here as an
+    /// early fail so a user-facing edit is rejected before the moderator and the
+    /// transaction.
+    fn validate_edit_event_wire_size(&self, existing: &Message, blocks: &[Block]) -> Result<()> {
+        let create = wire_size::message_event_wire_size(
+            existing.sender_id,
+            existing.room_id,
+            blocks,
+            existing.reply_to,
+            &existing.metadata,
+            existing.expires_at,
+            None,
+        )?;
+        wire_size::validate_event_wire_size(create, self.outbox_max_payload_bytes)?;
+
+        let mut edited = existing.clone();
+        edited.blocks = blocks.to_vec();
+        let edited = wire_size::edited_event_wire_size(&edited)?;
+        Ok(wire_size::validate_event_wire_size(
+            edited,
+            self.outbox_max_payload_bytes,
+        )?)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SendMessageOutcome {
     pub message: Message,
@@ -76,6 +135,9 @@ impl ImService {
         self.assert_room_access(sender, room).await?;
         self.assert_can_post(sender, room).await?;
         validate_blocks(blocks)?;
+        // Before the spam guard records anything, so an oversized payload cannot
+        // burn tenant rate capacity on its way to a 400.
+        self.validate_message_event_wire_size(sender, room, blocks, None)?;
         if let ModerationVerdict::Block(reason) = self.moderator.check(blocks) {
             return Err(Error::Invalid(reason));
         }
@@ -181,6 +243,13 @@ impl ImService {
         }
         self.assert_can_post(sender, room).await?;
         validate_blocks(&blocks)?;
+        // Early-fail the wire-size guard *before* the moderator, the spam guard's
+        // rate recording, the tenant transaction and `insert_outboxed`. The
+        // storage-side choke points in `message/{crud,events}.rs` are the coverage
+        // backstop (they also catch the bot + integration paths that never reach
+        // `ImService`); these three sites exist so a user gets the 400 without
+        // spending rate-limit budget or an AI moderation slot on the way there.
+        self.validate_message_event_wire_size(sender, room, &blocks, reply_to)?;
         if let ModerationVerdict::Block(reason) = self.moderator.check(&blocks) {
             return Err(Error::Invalid(reason));
         }
@@ -333,8 +402,18 @@ impl ImService {
         expected_version: Option<i32>,
     ) -> Result<Message> {
         let started = std::time::Instant::now();
+        // Already loaded, so both estimators run on data in hand: no extra read,
+        // no TOCTOU.
         let existing = self.editable_message(actor, id).await?;
         validate_blocks(&blocks)?;
+        // Dual and *unconditional*. The `Edited` row this appends, and the creation
+        // event that may still be in flight behind it: `materialize_outbox_payload`
+        // republishes the **current** row for `EventOutboxKind::Message`, so an
+        // in-flight `v1` row's eventual wire size is a function of this post-edit
+        // content. Gating the second leg on "a pending row exists" would pin the
+        // message to the tighter budget forever, because `pending_for_message` is
+        // cap-unaware and keeps returning a dead `v1`.
+        self.validate_edit_event_wire_size(&existing, &blocks)?;
         if let ModerationVerdict::Block(reason) = self.moderator.check(&blocks) {
             return Err(Error::Invalid(reason));
         }

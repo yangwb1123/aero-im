@@ -7,6 +7,7 @@
 //! - Configuration loading (`AppConfig`)
 //! - Tracing/OTel initialization
 //! - A lightweight metrics registry + Prometheus exposition (`metrics`)
+//! - The pre-commit room-event wire-size guard (`wire_size`)
 //!
 //! Other crates depend on this one and re-export domain-specific types as needed.
 
@@ -20,6 +21,7 @@ pub mod mls;
 pub mod model;
 pub mod telemetry;
 pub mod time;
+pub mod wire_size;
 pub mod workspace;
 
 pub use error::{Error, Result};

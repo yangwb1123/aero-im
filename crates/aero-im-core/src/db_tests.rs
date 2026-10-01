@@ -30,6 +30,7 @@ use crate::test_util::MockBus;
 mod auto_mod_tests;
 mod governance_drill_tests;
 mod notifications_tests;
+mod outbox_dead_letter_tests;
 mod recall_tests;
 mod relay_tests;
 mod room_kind_tests;
@@ -69,6 +70,11 @@ fn service(pool: PgPool) -> ImService {
     // so the shared fixture is env-independent. Window tests build their own
     // service with an explicit `with_recall_window(...)`.
     .with_recall_window(time::Duration::ZERO)
+    // Same hermeticity argument for the wire-size budget: `ImService::new` reads
+    // AERO_OUTBOX_MAX_PAYLOAD_BYTES from the process env, so the fixture pins the
+    // default explicitly and guard-boundary tests lower it with an explicit
+    // `with_outbox_max_payload_bytes(...)` rather than mutating env.
+    .with_outbox_max_payload_bytes(aero_common::wire_size::DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES)
 }
 
 /// Serializes the seed → dispatch → assert critical sections of the three tests
@@ -141,6 +147,10 @@ fn notification_service(pool: PgPool, bundles: bool) -> (ImService, Arc<MockBus>
     .with_thread_subs(ThreadSubscriptionRepo::new(pool.clone()))
     .with_thread_mutes(ThreadMuteRepo::new(pool.clone()))
     .with_thread_notification_prefs(ThreadNotificationPrefsRepo::new(pool.clone()));
+    // Same env-hermeticity pin as `service()` above — the fixture must not depend
+    // on whatever `AERO_OUTBOX_MAX_PAYLOAD_BYTES` the developer happens to export.
+    let svc =
+        svc.with_outbox_max_payload_bytes(aero_common::wire_size::DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES);
     let svc = if bundles {
         svc.with_notification_bundles(NotificationBundleRepo::new(pool))
     } else {

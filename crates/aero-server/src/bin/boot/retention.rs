@@ -535,6 +535,26 @@ async fn sweep_event_outbox(pool: &sqlx::PgPool, days: i64, now: time::OffsetDat
         Ok(n) => info!(swept = n, "published message outbox rows purged"),
         Err(e) => warn!(error = ?e, "message outbox retention sweep failed"),
     }
+    // Terminal rows are retained and inert forever otherwise. Both legs of the
+    // terminal predicate are matched, so a row whose budget went to abandoned
+    // leases (`dead_at IS NULL`, `attempts >= cap`) is reclaimed too — aged on
+    // `created_at` since that is the only timestamp it has.
+    match aero_storage::EventOutboxRepo::new(pool.clone())
+        .sweep_dead_before(cutoff)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => {
+            info!(swept = n, "dead message outbox rows purged");
+            warn!(
+                swept = n,
+                "dead message outbox rows purged — each one is a message event that was \
+                 never published. Investigate before treating the retention window as \
+                 routine cleanup."
+            );
+        }
+        Err(e) => warn!(error = ?e, "dead message outbox sweep failed"),
+    }
 }
 
 async fn sweep_message_side_effects(pool: &sqlx::PgPool, days: i64, now: time::OffsetDateTime) {
@@ -549,6 +569,21 @@ async fn sweep_message_side_effects(pool: &sqlx::PgPool, days: i64, now: time::O
         Ok(0) => {}
         Ok(n) => info!(swept = n, "completed message side-effect rows purged"),
         Err(e) => warn!(error = ?e, "message side-effect retention sweep failed"),
+    }
+    match aero_storage::MessageSideEffectRepo::new(pool.clone())
+        .sweep_dead_before(cutoff)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => {
+            info!(swept = n, "dead message side-effect rows purged");
+            warn!(
+                swept = n,
+                "dead message side-effect rows purged — each one is a mutation version \
+                 whose notifications/AI fan-out never ran. Nothing re-enqueues them."
+            );
+        }
+        Err(e) => warn!(error = ?e, "dead message side-effect sweep failed"),
     }
 }
 
