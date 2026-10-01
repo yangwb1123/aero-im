@@ -616,6 +616,11 @@ test('a reloaded account restores only its own cursor and keeps legacy since fal
       data: JSON.stringify({ type: 'delivery_ready', rooms: [] }),
     });
     assert.deepEqual(unauthorizedSocket.frames, [], 'saved cursors outside the barrier are not restored');
+    // An empty barrier closes the pre-ready window but authorizes nothing.
+    assert.equal(unauthorized._deliveryReady, true);
+    assert.equal(unauthorized._deliveryAuthorizedRooms.size, 0);
+    assert.equal(unauthorized._preReadyDeliveryAcks.size, 0,
+      'the buffered pre-barrier cursor is discarded, not merely un-ACKed');
     assert.equal(storage.values.get('aero_delivery_cursors_v1:participant-a') !== undefined, true,
       'the participant has a persisted cursor for the unauthorized room');
     let unauthorizedLedger = JSON.parse(
@@ -633,6 +638,8 @@ test('a reloaded account restores only its own cursor and keeps legacy since fal
     });
     unauthorized._flushDeliveryAcks();
     assert.deepEqual(unauthorizedSocket.frames, [], 'an empty barrier cannot restore or ACK that room');
+    assert.equal(unauthorized._pendingDeliveryAcks.has('room-a'), false,
+      'a later unauthorized-room frame queues no ACK');
     unauthorizedLedger = JSON.parse(
       storage.values.get('aero_delivery_cursors_v1:participant-a'),
     );

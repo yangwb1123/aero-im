@@ -138,23 +138,41 @@ export const sessionStorage = {
   },
 }
 
-async function request<T>(
+type RequestOptions = {
+  /**
+   * A static JSON payload, or a thunk resolved once per attempt. The thunk form
+   * exists for the single credential-bearing caller (`revokeOtherSessions`),
+   * whose body must carry the token that is *current* on the wire: a 401 replay
+   * happens after a rotation, and the pre-rotation copy is already blacklisted.
+   */
+  body?: unknown | (() => unknown)
+  authenticated?: boolean
+}
+
+/**
+ * Exactly one HTTP attempt. Deliberately free of recovery logic: nothing can
+ * re-enter the refresh path from this error branch, which is what structurally
+ * bounds a 401 to a single rotation plus a single replay.
+ */
+async function sendOnce<T>(
   method: string,
   path: string,
-  options: { body?: unknown; authenticated?: boolean } = {},
+  options: RequestOptions,
+  token: string | null,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (options.body !== undefined) headers['Content-Type'] = 'application/json'
-  if (options.authenticated !== false && sessionStorage.token) {
-    headers.Authorization = `Bearer ${sessionStorage.token}`
-  }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const payload = typeof options.body === 'function'
+    ? (options.body as () => unknown)()
+    : options.body
 
   let response: Response
   try {
     response = await fetch(path, {
       method,
       headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: payload === undefined ? undefined : JSON.stringify(payload),
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : '网络请求失败'
@@ -177,6 +195,105 @@ async function request<T>(
     throw new ApiError(response.status, body, message)
   }
   return body as T
+}
+
+/**
+ * A rotation is only usable when it is a complete session for this account.
+ * `POST /api/auth/refresh` always rotates the refresh token, so a response
+ * without one is malformed — persisting it would silently drop the ability to
+ * recover later.
+ */
+function isUsableRotation(
+  session: unknown,
+  expectedParticipantId: string | null,
+): session is SessionResponse {
+  if (!session || typeof session !== 'object') return false
+  const rotated = session as Partial<SessionResponse>
+  if (typeof rotated.access_token !== 'string' || !rotated.access_token) return false
+  if (typeof rotated.refresh_token !== 'string' || !rotated.refresh_token) return false
+  if (typeof rotated.participant?.id !== 'string' || !rotated.participant.id) return false
+  // Account-switch guard, same contract as the WebSocket rotation path
+  // (`web/ws_auth.js`): a late rotation response for a different account must
+  // never overwrite the session the user is now signed in to.
+  return expectedParticipantId === null || expectedParticipantId === rotated.participant.id
+}
+
+let inFlightRefresh: Promise<SessionResponse> | null = null
+
+/**
+ * Rotate the stored session once for the whole client, then persist it *before*
+ * resolving.
+ *
+ * The server blacklists the presented refresh token inside its rotation
+ * transaction and treats a later re-presentation as a stolen-credential replay
+ * (which, past a short grace window, revokes the whole session family). So: one
+ * in-flight rotation shared by all callers, and the rotated triple stored before
+ * anything else can issue a request. Any failure rejects with the caller's own
+ * 401 and writes nothing to storage.
+ *
+ * Exported (rather than module-private) so the boot path in `App.tsx` reuses the
+ * exact same single-flight, validation and persist-before-retry semantics.
+ */
+export async function rotateSessionInPlace(failure: ApiError): Promise<SessionResponse> {
+  const shared = inFlightRefresh
+  if (shared) {
+    // A follower must not surface the leader's error object to its own caller.
+    try {
+      return await shared
+    } catch {
+      throw failure
+    }
+  }
+  const expectedParticipantId = sessionStorage.participantId
+  const refreshToken = sessionStorage.refresh
+  const pending = (async (): Promise<SessionResponse> => {
+    if (!refreshToken) throw failure
+    const session = await api.refresh(refreshToken)
+    if (!isUsableRotation(session, expectedParticipantId)) throw failure
+    sessionStorage.set(session)
+    return session
+  })()
+  inFlightRefresh = pending
+  try {
+    return await pending
+  } finally {
+    if (inFlightRefresh === pending) inFlightRefresh = null
+  }
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  const authenticated = options.authenticated !== false
+  const attemptedToken = authenticated ? sessionStorage.token : null
+  let failure: ApiError
+  try {
+    return await sendOnce<T>(method, path, options, attemptedToken)
+  } catch (reason) {
+    // Only an expired *access* token is recoverable. An unauthenticated request
+    // has no bearer token to renew (so `refresh`/`logout` cannot recurse into
+    // recovery), and a 401 raised by a handler — not the auth extractor — is
+    // replayed at most once and then surfaced.
+    if (!(reason instanceof ApiError) || reason.status !== 401
+      || !authenticated || attemptedToken === null) throw reason
+    failure = reason
+  }
+
+  // A concurrent caller may already have rotated this session. Re-presenting the
+  // pre-rotation refresh token would be a credential replay, so adopt the stored
+  // token and skip the rotation entirely.
+  const rotated = sessionStorage.token
+  if (rotated !== null && rotated !== attemptedToken) {
+    return sendOnce<T>(method, path, options, rotated)
+  }
+  try {
+    await rotateSessionInPlace(failure)
+  } catch {
+    throw failure
+  }
+  return sendOnce<T>(method, path, options, sessionStorage.token)
 }
 
 /** Public OIDC parameters the server advertises for the Snaplink hand-off. */
@@ -238,7 +355,10 @@ export const api = {
 
   revokeOtherSessions(currentRefreshToken: string): Promise<RevokeOtherSessionsResponse> {
     return request<RevokeOtherSessionsResponse>('POST', '/api/auth/sessions/revoke-others', {
-      body: { current_refresh_token: currentRefreshToken },
+      // The server keeps the session matching this token and rejects a stale one
+      // with 401. Re-read it per attempt so a replay after rotation names the
+      // session that is still active.
+      body: () => ({ current_refresh_token: sessionStorage.refresh ?? currentRefreshToken }),
     })
   },
 

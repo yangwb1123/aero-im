@@ -17,7 +17,14 @@ import {
   lightSkin,
   localStorageSkinStorage,
 } from '@iris-ui-kit/solid'
-import { api, ApiError, sessionStorage, type Participant, type SessionResponse } from './api'
+import {
+  api,
+  ApiError,
+  rotateSessionInPlace,
+  sessionStorage,
+  type Participant,
+  type SessionResponse,
+} from './api'
 import { ChatShell } from './ChatShell'
 import './style.css'
 
@@ -202,34 +209,120 @@ function BootScreen(): JSX.Element {
   )
 }
 
+/**
+ * Boot failed for a reason that does not prove the session is gone (network
+ * blip, 5xx, a deleted profile). The stored refresh token is kept — dropping it
+ * would end a 7-day session over one unreachable request — and the user gets an
+ * explicit retry plus, if the account itself is unrecoverable, a way out.
+ */
+function BootErrorScreen(props: {
+  message: string
+  onRetry: () => void
+  onDiscard: () => void
+}): JSX.Element {
+  return (
+    <main class="boot-page">
+      <IrisCard padding="lg">
+        <IrisAlert tone="danger">{props.message}</IrisAlert>
+        <p style={{ color: 'var(--iris-text-muted)', 'margin-block': '0.75rem' }}>
+          本地登录凭据已保留。若曾有一次刷新响应丢失，请直接重新登录：旧刷新凭据已被服务端作废。
+        </p>
+        <div class="auth-tabs">
+          <IrisButton variant="solid" data-testid="boot-retry" onClick={props.onRetry}>
+            重试
+          </IrisButton>
+          <IrisButton variant="ghost" data-testid="boot-discard" onClick={props.onDiscard}>
+            退出并清除本地会话
+          </IrisButton>
+        </div>
+      </IrisCard>
+    </main>
+  )
+}
+
 export function App(): JSX.Element {
   const [participant, setParticipant] = createSignal<Participant | null>(null)
   const [booting, setBooting] = createSignal(true)
+  const [bootError, setBootError] = createSignal('')
   // null until /api/auth/config answers; 'local' keeps the password form.
   const [loginPage, setLoginPage] = createSignal<'snaplink' | 'local' | null>(null)
 
-  onMount(async () => {
-    if (sessionStorage.token) {
-      try {
-        setParticipant(await api.me())
-      } catch {
-        sessionStorage.clear()
+  const discardSession = (): void => {
+    sessionStorage.clear()
+    setParticipant(null)
+  }
+
+  const probeLoginPage = async (): Promise<void> => {
+    // Only ask which surface to render when there is no session: the answer is
+    // irrelevant once a participant is present, and this keeps the boot path to a
+    // single request.
+    try {
+      const config = await api.authConfig()
+      if (config.login_page === 'snaplink' && config.snaplink) {
+        setLoginPage('snaplink')
       }
-    } else {
-      // Only ask which surface to render when there is no session: the answer
-      // is irrelevant once a participant is present, and this keeps the boot
-      // path to a single request.
-      try {
-        const config = await api.authConfig()
-        if (config.login_page === 'snaplink' && config.snaplink) {
-          setLoginPage('snaplink')
-        }
-      } catch {
-        // A missing/unreachable auth config must not block the app; fall back
-        // to the local account form.
-      }
+    } catch {
+      // A missing/unreachable auth config must not block the app; fall back to
+      // the local account form.
     }
-    setBooting(false)
+  }
+
+  /**
+   * Resolve the stored session into a participant. A 401 from `GET /api/me` means
+   * the *access* token died, not the session: rotate the refresh token once and
+   * retry the identity probe. Anything else keeps the stored session and offers a
+   * retry instead of silently signing the user out.
+   */
+  const runBoot = async (): Promise<void> => {
+    setBooting(true)
+    setBootError('')
+    try {
+      if (!sessionStorage.token) {
+        await probeLoginPage()
+        return
+      }
+      let identity: Participant
+      try {
+        identity = await api.me()
+      } catch (reason) {
+        if (!(reason instanceof ApiError) || reason.status !== 401) throw reason
+        // No refresh token means there is nothing left to recover with.
+        if (!sessionStorage.refresh) {
+          discardSession()
+          return
+        }
+        try {
+          await rotateSessionInPlace(reason)
+        } catch {
+          // Rotation failed or answered with an unusable session: the honest
+          // state is the login surface.
+          discardSession()
+          return
+        }
+        try {
+          identity = await api.me()
+        } catch (retryReason) {
+          if (retryReason instanceof ApiError && retryReason.status === 401) {
+            discardSession()
+            return
+          }
+          // The session was just rotated and is valid; a transport failure here
+          // must not throw it away.
+          throw retryReason
+        }
+      }
+      setParticipant(identity)
+    } catch (reason) {
+      setBootError(reason instanceof ApiError
+        ? reason.message
+        : '会话恢复失败，请重试。')
+    } finally {
+      setBooting(false)
+    }
+  }
+
+  onMount(() => {
+    void runBoot()
   })
 
   const enter = (session: SessionResponse): void => {
@@ -265,8 +358,22 @@ export function App(): JSX.Element {
     <SkinProvider engine={skinEngine}>
       <IrisProvider>
         <Show when={!booting()} fallback={<BootScreen />}>
-          <Show when={participant()} fallback={authSurface()}>
-            {(current) => <ChatShell participant={current()} onLogout={logout} />}
+          <Show
+            when={!bootError()}
+            fallback={
+              <BootErrorScreen
+                message={bootError()}
+                onRetry={() => { void runBoot() }}
+                onDiscard={() => {
+                  discardSession()
+                  setBootError('')
+                }}
+              />
+            }
+          >
+            <Show when={participant()} fallback={authSurface()}>
+              {(current) => <ChatShell participant={current()} onLogout={logout} />}
+            </Show>
           </Show>
         </Show>
       </IrisProvider>

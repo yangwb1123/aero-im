@@ -155,6 +155,41 @@ function submit(selector: string, root = document): void {
   form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
 }
 
+/**
+ * `window.localStorage` is undefined under this vitest/jsdom setup, which would
+ * make every durable-cursor write silently return null. Each case installs its
+ * own store so a cursor can never leak from the previous one.
+ */
+function createMemoryStorage(): Storage {
+  const values = new Map<string, string>()
+  return {
+    get length() { return values.size },
+    clear() { values.clear() },
+    getItem(key: string) { return values.get(String(key)) ?? null },
+    key(index: number) { return [...values.keys()][index] ?? null },
+    removeItem(key: string) { values.delete(String(key)) },
+    setItem(key: string, value: string) { values.set(String(key), String(value)) },
+  }
+}
+
+function installCursorStorage(): { storage: Storage; restore: () => void } {
+  const previousLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const previousWindowLocalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage')
+  const storage = createMemoryStorage()
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage })
+  Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
+  return {
+    storage,
+    restore() {
+      if (previousLocalStorage) Object.defineProperty(globalThis, 'localStorage', previousLocalStorage)
+      else Reflect.deleteProperty(globalThis, 'localStorage')
+      if (previousWindowLocalStorage) {
+        Object.defineProperty(window, 'localStorage', previousWindowLocalStorage)
+      } else Reflect.deleteProperty(window, 'localStorage')
+    },
+  }
+}
+
 function mountChat(onLogout: () => Promise<void> = async () => {}): { container: HTMLElement; unmount: () => void } {
   const container = document.createElement('div')
   document.body.appendChild(container)
@@ -445,6 +480,85 @@ describe('ChatShell collaborative Canvas integration', () => {
     expect(mounted.container.textContent).toContain('Second live room A message')
     expect(mounted.container.textContent).not.toContain('Late room A history')
     expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it('merges a live message in a barrier-authorized room and ACKs its durable cursor', async () => {
+    vi.useFakeTimers()
+    const local = installCursorStorage()
+    try {
+      mounted = mountChat()
+      await waitFor(() => FakeWebSocket.instances.length === 1, 'the room WebSocket')
+      const socket = FakeWebSocket.instances[0]
+      socket.open()
+      await waitFor(() => mounted!.container.querySelector('.room-item') !== null, 'room list')
+      socket.message({
+        type: 'welcome', participant: participant.id, capabilities: ['delivery_cursor_v2'],
+      })
+      socket.message({
+        type: 'delivery_ready', rooms: [{ room_id: 'room-a', delivery_ordinal: 0 }],
+      })
+      socket.message({
+        type: 'message',
+        seq: 41,
+        delivery_ordinal: 1,
+        message: message('live-cursor', 'room-a', 'Cursor acknowledged message'),
+      })
+      await waitFor(
+        () => mounted!.container.textContent?.includes('Cursor acknowledged message') === true,
+        'the merged live message',
+      )
+      await vi.advanceTimersByTimeAsync(300)
+
+      expect(socket.sent.filter((frame) => frame.type === 'delivery_ack')).toEqual([{
+        type: 'delivery_ack',
+        room_id: 'room-a',
+        message_id: 'live-cursor',
+        delivery_ordinal: 1,
+        seq: 41,
+      }])
+      const ledger = JSON.parse(
+        local.storage.getItem('aero_delivery_cursors_v1:participant-1') ?? '{}',
+      ) as { rooms?: Record<string, { message_id: string }> }
+      expect(ledger.rooms?.['room-a']?.message_id).toBe('live-cursor')
+    } finally {
+      mounted?.unmount()
+      mounted = undefined
+      local.restore()
+    }
+  })
+
+  it('merges a live message in a room an empty barrier does not authorize, without ACKing it', async () => {
+    vi.useFakeTimers()
+    const local = installCursorStorage()
+    try {
+      mounted = mountChat()
+      await waitFor(() => FakeWebSocket.instances.length === 1, 'the room WebSocket')
+      const socket = FakeWebSocket.instances[0]
+      socket.open()
+      await waitFor(() => mounted!.container.querySelector('.room-item') !== null, 'room list')
+      socket.message({
+        type: 'welcome', participant: participant.id, capabilities: ['delivery_cursor_v2'],
+      })
+      socket.message({ type: 'delivery_ready', rooms: [] })
+      socket.message({
+        type: 'message',
+        seq: 42,
+        delivery_ordinal: 1,
+        message: message('live-unauthorized', 'room-a', 'Unapplied cursor message'),
+      })
+      await waitFor(
+        () => mounted!.container.textContent?.includes('Unapplied cursor message') === true,
+        'the merged live message',
+      )
+      await vi.advanceTimersByTimeAsync(300)
+
+      expect(socket.sent.filter((frame) => frame.type === 'delivery_ack')).toEqual([])
+      expect(local.storage.getItem('aero_delivery_cursors_v1:participant-1')).toBeNull()
+    } finally {
+      mounted?.unmount()
+      mounted = undefined
+      local.restore()
+    }
   })
 
   it('recalls an own message only after confirmation and applies the server placeholder', async () => {
