@@ -233,6 +233,392 @@ test('Solid session API preserves ApiError details for an unauthorized response'
   }
 });
 
+// --- REST 401 refresh-and-retry -------------------------------------------------
+//
+// The server rotates the refresh token on every use and expires access tokens
+// after an hour, so an idle tab must recover from a 401 exactly once: one
+// rotation, one replay, and the rotated triple persisted *before* the replay
+// (the presented token is already blacklisted server-side, and re-presenting it
+// is a stolen-credential replay that revokes the whole session family).
+
+/** Map-backed localStorage + fetch stub sharing one ordered event log. */
+function apiHarness(initial, respond) {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const previousFetch = globalThis.fetch;
+  const values = new Map(initial);
+  const attempts = new Map();
+  const events = [];
+  const requests = [];
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => {
+          values.set(key, String(value));
+          events.push(`setItem ${key}=${String(value)}`);
+        },
+        removeItem: (key) => {
+          values.delete(key);
+          events.push(`removeItem ${key}`);
+        },
+      },
+    },
+  });
+  globalThis.fetch = async (url, init) => {
+    const attempt = (attempts.get(String(url)) ?? 0) + 1;
+    attempts.set(String(url), attempt);
+    requests.push({ url: String(url), init, method: init?.method, attempt });
+    events.push(`${init?.method} ${String(url)}`);
+    return respond({ url: String(url), init, attempt }, attempt);
+  };
+  return {
+    requests,
+    events,
+    values,
+    /** How many times `url` was requested. */
+    count: (url) => requests.filter((request) => request.url === url).length,
+    paths: () => requests.map(({ method, url }) => [method, url]),
+    bodies: () => requests.map(({ init }) => init?.body),
+    restore() {
+      globalThis.fetch = previousFetch;
+      if (previousWindow === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, 'window', previousWindow);
+    },
+  };
+}
+
+const expired = (message = 'invalid, expired, or revoked token') => (
+  response({ code: 'unauthorized', msg: message }, { ok: false, status: 401 })
+);
+
+const storedSession = [
+  ['aero_token', 'expired-access'],
+  ['aero_refresh', 'refresh-v1'],
+  ['aero_pid', 'participant-1'],
+];
+
+const rotatedSession = {
+  access_token: 'access-v2',
+  refresh_token: 'refresh-v2',
+  participant: { id: 'participant-1' },
+};
+
+/** One rotation, then the retry succeeds with `body`. */
+const rotating = (body) => (request, attempt) => (
+  request.url === '/api/auth/refresh'
+    ? response(rotatedSession)
+    : (attempt > 1 ? response(body) : expired())
+);
+
+test('a 401 rotates the session once and replays the original request', async () => {
+  const harness = apiHarness(storedSession, rotating([{ id: 'room-1' }]));
+
+  try {
+    const { api } = await loadSolidApi();
+    assert.deepEqual(await api.listRooms(), [{ id: 'room-1' }]);
+    assert.deepEqual(harness.paths(), [
+      ['GET', '/api/rooms'],
+      ['POST', '/api/auth/refresh'],
+      ['GET', '/api/rooms'],
+    ]);
+    const [first, refresh, replay] = harness.requests;
+    assert.equal(first.init.headers.Authorization, 'Bearer expired-access');
+    assert.deepEqual(JSON.parse(refresh.init.body), { refresh_token: 'refresh-v1' });
+    assert.equal(refresh.init.headers.Authorization, undefined, 'refresh sends no bearer token');
+    assert.equal(replay.init.headers.Authorization, 'Bearer access-v2');
+    const wire = harness.requests
+      .map(({ url, init }) => `${url} ${init?.headers?.Authorization ?? ''}`).join(' ');
+    assert.ok(!wire.includes('refresh-v1') && !wire.includes('refresh-v2'),
+      'no refresh token ever reaches a URL or an Authorization header');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a replayed body-carrying request keeps its method, path and body', async () => {
+  const harness = apiHarness(
+    storedSession,
+    rotating({ message_id: 'message-1', emoji: '👍', op: 'add' }),
+  );
+
+  try {
+    const { api } = await loadSolidApi();
+    assert.deepEqual(await api.toggleReaction('message-1', '👍'), {
+      message_id: 'message-1',
+      emoji: '👍',
+      op: 'add',
+    });
+    assert.deepEqual(harness.paths(), [
+      ['POST', '/api/messages/message-1/reactions'],
+      ['POST', '/api/auth/refresh'],
+      ['POST', '/api/messages/message-1/reactions'],
+    ]);
+    assert.deepEqual(JSON.parse(harness.bodies()[0]), { emoji: '👍' });
+    assert.deepEqual(JSON.parse(harness.bodies()[2]), { emoji: '👍' });
+  } finally {
+    harness.restore();
+  }
+});
+
+test('concurrent 401s share a single in-flight rotation', async () => {
+  const firstAttempts = new Set();
+  const paths = ['/api/rooms', '/api/rooms/room-1/messages?limit=100', '/api/auth/sessions'];
+  let releaseRotation;
+  const rotationReady = new Promise((resolve) => { releaseRotation = resolve; });
+  const harness = apiHarness(storedSession, (request, attempt) => {
+    if (request.url === '/api/auth/refresh') {
+      // Latch the rotation until all three first attempts have 401'd, so the
+      // in-flight window provably covers every caller.
+      return rotationReady.then(() => response(rotatedSession));
+    }
+    if (attempt === 1) {
+      firstAttempts.add(request.url);
+      if (firstAttempts.size === paths.length) releaseRotation();
+      return expired();
+    }
+    return response([]);
+  });
+
+  try {
+    const { api } = await loadSolidApi();
+    assert.equal((await Promise.all([
+      api.listRooms(),
+      api.listMessages('room-1'),
+      api.listSessions(),
+    ])).length, 3);
+    assert.equal(harness.count('/api/auth/refresh'), 1, 'one rotation for three concurrent 401s');
+    for (const path of paths) {
+      assert.equal(harness.count(path), 2, `${path} is attempted once and replayed once`);
+    }
+    const replays = harness.requests.filter((r) => r.init?.headers?.Authorization === 'Bearer access-v2');
+    assert.equal(replays.length, 3, 'every replay carries the rotated access token');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('the rotated triple is persisted before the replay is issued', async () => {
+  const harness = apiHarness(storedSession, rotating([]));
+
+  try {
+    const { api } = await loadSolidApi();
+    await api.listRooms();
+    assert.deepEqual(harness.events, [
+      'GET /api/rooms',
+      'POST /api/auth/refresh',
+      'setItem aero_token=access-v2',
+      'setItem aero_refresh=refresh-v2',
+      'setItem aero_pid=participant-1',
+      'GET /api/rooms',
+    ]);
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a 401 without a stored refresh token never calls refresh', async () => {
+  const harness = apiHarness([['aero_token', 'expired-access']], () => expired());
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError
+      && error.status === 401
+      && error.message === 'invalid, expired, or revoked token'
+    ));
+    assert.deepEqual(harness.events, ['GET /api/rooms'], 'nothing is written to storage');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('only 401 recovers: 403, 404 and network failures propagate untouched', async () => {
+  for (const [label, respond, status] of [
+    ['403', () => response({ msg: 'forbidden' }, { ok: false, status: 403 }), 403],
+    ['404', () => response({ msg: 'not found' }, { ok: false, status: 404 }), 404],
+    ['network', () => { throw new Error('fetch failed'); }, 0],
+  ]) {
+    const harness = apiHarness(storedSession, respond);
+    try {
+      const { ApiError, api } = await loadSolidApi();
+      await assert.rejects(
+        api.listRooms(),
+        (error) => error instanceof ApiError && error.status === status,
+      );
+      assert.deepEqual(harness.events, ['GET /api/rooms'],
+        `${label} must neither refresh nor write storage`);
+    } finally {
+      harness.restore();
+    }
+  }
+});
+
+test('a failed rotation surfaces the original 401 and attempts rotation once', async () => {
+  const harness = apiHarness(storedSession, (request) => (
+    request.url === '/api/auth/refresh' ? expired('refresh token revoked') : expired()
+  ));
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError
+      && error.status === 401
+      && error.message === 'invalid, expired, or revoked token'
+    ));
+    assert.deepEqual(harness.events, [
+      'GET /api/rooms',
+      'POST /api/auth/refresh',
+    ], 'one rotation attempt, no loop, no storage write');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('an unusable rotation response is a rotation failure, not a partial write', async () => {
+  for (const body of [
+    { access_token: 'access-v2', participant: { id: 'participant-1' } },
+    { access_token: '', refresh_token: 'refresh-v2', participant: { id: 'participant-1' } },
+    { access_token: 'access-v2', refresh_token: 'refresh-v2', participant: { id: 'other-account' } },
+  ]) {
+    const harness = apiHarness(storedSession, (request) => (
+      request.url === '/api/auth/refresh' ? response(body) : expired()
+    ));
+    try {
+      const { ApiError, api } = await loadSolidApi();
+      await assert.rejects(
+        api.listRooms(),
+        (error) => error instanceof ApiError && error.status === 401,
+      );
+      assert.deepEqual(harness.events, ['GET /api/rooms', 'POST /api/auth/refresh'],
+        `rejected rotation: ${JSON.stringify(body)}`);
+    } finally {
+      harness.restore();
+    }
+  }
+});
+
+test('a replayed revoke-others names the still-active session', async () => {
+  const harness = apiHarness(storedSession, (request, attempt) => {
+    if (request.url === '/api/auth/refresh') return response(rotatedSession);
+    if (request.url !== '/api/auth/sessions/revoke-others') return response({});
+    return attempt > 1 ? response({ revoked_count: 2 }) : expired('current refresh session is not active');
+  });
+
+  try {
+    const { api } = await loadSolidApi();
+    assert.deepEqual(await api.revokeOtherSessions('refresh-v1'), { revoked_count: 2 });
+    assert.deepEqual(JSON.parse(harness.bodies()[0]), { current_refresh_token: 'refresh-v1' });
+    assert.deepEqual(JSON.parse(harness.bodies()[2]), { current_refresh_token: 'refresh-v2' },
+      'the replay must not re-present the blacklisted token');
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a rotation response for a switched account is discarded', async () => {
+  // Mirror of the WebSocket regression in `web/ws.test.js`: storage changes
+  // accounts while the rotation is in flight, so the late response — still
+  // carrying the previous account — must never be written back over it.
+  const harness = apiHarness(storedSession, (request) => {
+    if (request.url === '/api/auth/refresh') {
+      harness.values.set('aero_token', 'access-account-b');
+      harness.values.set('aero_refresh', 'refresh-account-b');
+      harness.values.set('aero_pid', 'participant-2');
+      return response(rotatedSession);
+    }
+    return expired();
+  });
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError
+      && error.status === 401
+      && error.message === 'invalid, expired, or revoked token'
+    ));
+    assert.deepEqual(harness.events, [
+      'GET /api/rooms',
+      'POST /api/auth/refresh',
+    ], 'no replay and no storage write once the account changed');
+    assert.deepEqual(
+      [harness.values.get('aero_token'), harness.values.get('aero_refresh'), harness.values.get('aero_pid')],
+      ['access-account-b', 'refresh-account-b', 'participant-2'],
+      "the new account's session survives the stale rotation",
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a logout during an in-flight rotation is honored', async () => {
+  const harness = apiHarness(storedSession, (request) => {
+    if (request.url === '/api/auth/refresh') {
+      // The user signed out (this tab or another one) while the rotation ran.
+      for (const key of ['aero_token', 'aero_refresh', 'aero_pid']) {
+        harness.values.delete(key);
+      }
+      return response(rotatedSession);
+    }
+    return expired();
+  });
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError && error.status === 401
+    ));
+    assert.deepEqual(harness.events, ['GET /api/rooms', 'POST /api/auth/refresh'],
+      'the logout is not reversed by a late rotation response');
+    assert.equal(harness.values.has('aero_token'), false, 'no credential is resurrected');
+    assert.equal(harness.values.has('aero_refresh'), false);
+    assert.equal(harness.values.has('aero_pid'), false);
+  } finally {
+    harness.restore();
+  }
+});
+
+test('rotation rewrites only the session keys, never the delivery-cursor ledger', async () => {
+  const cursorKey = 'aero_delivery_cursors_v1:participant-1';
+  const ledger = '{"version":2,"rooms":{}}';
+  const harness = apiHarness([...storedSession, [cursorKey, ledger]], rotating([]));
+
+  try {
+    const { api } = await loadSolidApi();
+    await api.listRooms();
+    assert.deepEqual(harness.events.filter((event) => event.startsWith('setItem')), [
+      'setItem aero_token=access-v2',
+      'setItem aero_refresh=refresh-v2',
+      'setItem aero_pid=participant-1',
+    ]);
+    assert.equal(harness.values.get(cursorKey), ledger);
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a handler-level 401 rotates once, replays once, then surfaces', async () => {
+  const harness = apiHarness(storedSession, (request) => (
+    request.url === '/api/auth/refresh' ? response(rotatedSession) : expired('interactive session required')
+  ));
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.createRoom('group', 'Ops'), (error) => (
+      error instanceof ApiError
+      && error.status === 401
+      && error.message === 'interactive session required'
+    ));
+    assert.deepEqual(harness.paths(), [
+      ['POST', '/api/rooms'],
+      ['POST', '/api/auth/refresh'],
+      ['POST', '/api/rooms'],
+    ], 'a second 401 after the replay is surfaced, never retried again');
+  } finally {
+    harness.restore();
+  }
+});
+
 test('uncertain Solid Canvas append retries the same logical operation id', async () => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const previousFetch = globalThis.fetch;
