@@ -256,15 +256,32 @@ async fn idle_closed_gate_retries_pli_without_another_rtp_packet() {
         RecordingForwarder::default(),
     );
     let task = tokio::spawn(bridge.run());
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    // Wait for the observed effect instead of asserting right after a fixed
+    // sleep. `run()` drives its retry from a `tokio::time::interval` *inside the
+    // spawned task*, and with `MissedTickBehavior::Skip` a delayed tick is
+    // skipped rather than fired late. When the whole-workspace test run
+    // schedules dozens of test binaries at once, the bridge task can miss a
+    // fixed 25 ms margin and this test fails on scheduler contention alone
+    // (reproduced: passes alone, fails under `cargo test --workspace --lib`).
+    // The bounds stay far below any plausible regression: the first PLI is
+    // queued while handling the first packet, and the retry can only come from
+    // a 1 s interval tick, so "no immediate PLI" or "no timer-driven retry at
+    // all" still fails inside these windows.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while sink.requests.lock().is_empty() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("the first delta queues an immediate PLI");
 
-    tokio::time::sleep(KEYFRAME_RETRY_INTERVAL + std::time::Duration::from_millis(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sink.requests.lock().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the timer retries even while upstream RTP is silent");
     assert!(
         sink.requests.lock().len() >= 2,
         "the timer retries even while upstream RTP is silent"
