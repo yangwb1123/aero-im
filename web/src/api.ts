@@ -249,6 +249,15 @@ export async function rotateSessionInPlace(failure: ApiError): Promise<SessionRe
   const pending = (async (): Promise<SessionResponse> => {
     if (!refreshToken) throw failure
     const session = await api.refresh(refreshToken)
+    // Account-switch guard, second gate. The comparison above only holds until
+    // the rotation returns: a logout or a cross-account sign-in (another tab,
+    // the boot path re-reading storage) clears or replaces the stored
+    // credentials while the request is in flight. Writing the late response
+    // then resurrects the old account's session and silently reverses the
+    // switch, so re-read both values after the await — the same post-await
+    // guard the WebSocket rotation path applies (`web/ws_auth.js`).
+    if (sessionStorage.refresh !== refreshToken
+      || sessionStorage.participantId !== expectedParticipantId) throw failure
     if (!isUsableRotation(session, expectedParticipantId)) throw failure
     sessionStorage.set(session)
     return session

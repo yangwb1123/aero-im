@@ -516,6 +516,68 @@ test('a replayed revoke-others names the still-active session', async () => {
   }
 });
 
+test('a rotation response for a switched account is discarded', async () => {
+  // Mirror of the WebSocket regression in `web/ws.test.js`: storage changes
+  // accounts while the rotation is in flight, so the late response — still
+  // carrying the previous account — must never be written back over it.
+  const harness = apiHarness(storedSession, (request) => {
+    if (request.url === '/api/auth/refresh') {
+      harness.values.set('aero_token', 'access-account-b');
+      harness.values.set('aero_refresh', 'refresh-account-b');
+      harness.values.set('aero_pid', 'participant-2');
+      return response(rotatedSession);
+    }
+    return expired();
+  });
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError
+      && error.status === 401
+      && error.message === 'invalid, expired, or revoked token'
+    ));
+    assert.deepEqual(harness.events, [
+      'GET /api/rooms',
+      'POST /api/auth/refresh',
+    ], 'no replay and no storage write once the account changed');
+    assert.deepEqual(
+      [harness.values.get('aero_token'), harness.values.get('aero_refresh'), harness.values.get('aero_pid')],
+      ['access-account-b', 'refresh-account-b', 'participant-2'],
+      "the new account's session survives the stale rotation",
+    );
+  } finally {
+    harness.restore();
+  }
+});
+
+test('a logout during an in-flight rotation is honored', async () => {
+  const harness = apiHarness(storedSession, (request) => {
+    if (request.url === '/api/auth/refresh') {
+      // The user signed out (this tab or another one) while the rotation ran.
+      for (const key of ['aero_token', 'aero_refresh', 'aero_pid']) {
+        harness.values.delete(key);
+      }
+      return response(rotatedSession);
+    }
+    return expired();
+  });
+
+  try {
+    const { ApiError, api } = await loadSolidApi();
+    await assert.rejects(api.listRooms(), (error) => (
+      error instanceof ApiError && error.status === 401
+    ));
+    assert.deepEqual(harness.events, ['GET /api/rooms', 'POST /api/auth/refresh'],
+      'the logout is not reversed by a late rotation response');
+    assert.equal(harness.values.has('aero_token'), false, 'no credential is resurrected');
+    assert.equal(harness.values.has('aero_refresh'), false);
+    assert.equal(harness.values.has('aero_pid'), false);
+  } finally {
+    harness.restore();
+  }
+});
+
 test('rotation rewrites only the session keys, never the delivery-cursor ledger', async () => {
   const cursorKey = 'aero_delivery_cursors_v1:participant-1';
   const ledger = '{"version":2,"rooms":{}}';
