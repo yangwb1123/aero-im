@@ -25,6 +25,7 @@ import {
 } from '@iris-ui-kit/solid'
 import {
   api,
+  rotatedAccessTokenForReconnect,
   sessionStorage,
   type AuthSession,
   type Message,
@@ -828,10 +829,13 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     }
     setSocketStatus('connecting')
     wsClient.connect(token, props.participant.id, {
+      // Share the REST client's single-flight rotation: a reconnect that raced
+      // a 401 replay must not re-present the refresh token the server already
+      // blacklisted, which past the grace window revokes the whole family.
       refreshAccessToken: () => refreshWsAccessToken(
         api,
         auth,
-        { me: props.participant },
+        { me: props.participant, rotateShared: rotatedAccessTokenForReconnect },
       ),
     })
   }

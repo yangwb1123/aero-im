@@ -270,6 +270,20 @@ export async function rotateSessionInPlace(failure: ApiError): Promise<SessionRe
   }
 }
 
+/**
+ * Rotation entry point for callers that are not replaying a REST request — the
+ * WebSocket reconnect path. It rides the same single in-flight rotation, so a
+ * reconnect racing a REST 401 replay cannot re-present the token the server has
+ * already blacklisted, and it inherits every validation rule above.
+ */
+export async function rotatedAccessTokenForReconnect(): Promise<string> {
+  const failure = new ApiError(401, null, 'websocket reconnect requires a fresh access token')
+  await rotateSessionInPlace(failure)
+  const token = sessionStorage.token
+  if (!token) throw failure
+  return token
+}
+
 async function request<T>(
   method: string,
   path: string,
