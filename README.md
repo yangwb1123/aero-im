@@ -49,7 +49,7 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **投票 / 公告** | 房间内投票(实时计票) / 工作区公告横幅(Wave 10) | ✅ |
 | **企业接入** | 多租户·RBAC / 审计 / SSO(OIDC) / SCIM 2.0（仅存 token hash、每租户 100 条并发安全总记录配额、有界 inventory）/ 外部身份别名迁移与退役 tombstone / Snaplink 机器安装和幂等通知 / PAT / **2FA·TOTP(Wave 14)** / Webhook(入·出) / 邀请 / 数据导出·删除 / 访客账号 / **成员停用(Wave 14)** | ✅ |
 | **企业数据治理** | workspace 区域 Blob 路由；S3 SSE-KMS；审计追加接口、legal-hold retention 豁免与 HMAC 签名导出 | ✅（本机 MinIO S3 已验；真实外部 S3/KMS 未验） |
-| **企业管理前台** | Web SPA 治理、安全、合规中心覆盖审计/Bot、会话/2FA/区域/IP allowlist/SCIM/AutoMod/IdP、留存/保全/隔离墙/成员生命周期/邀请/Webhook；后端始终复检当前角色与资源归属 | ✅ |
+| **企业管理前台** | 当前 SolidJS 已接成员角色/移除、邀请、审计筛选/当前页 CSV、房间 Webhook 及会话/2FA；其余安全/合规/治理面仍待迁入当前入口，保留 JS 仅迁移参考。后端始终复检当前角色与归属；阶段证据见 [交付台账](docs/sprint/FRONTEND_DELIVERY.md) | ⚠️ 首批本机通过，非全部前台交付 |
 | **生产力** | 消息模板/常用语(canned responses, Wave 14) | ✅ |
 | **可观测 / 治理** | Prometheus 指标 / OTLP 链路 / liveness·readiness / 限流 / 按租户 AI 预算 / 死信（含 `aero_event_outbox_dead_total`、`aero_message_side_effect_dead_total` 两个进程内计数器） | ✅ |
 | **频道画布 / 文档** | 每频道多文档 Canvas；不可变有序 op log、快照 `snapshot_op_seq` 基线、`client_op_id` 幂等重试、断线补齐与 Web 编辑器 | ✅ |

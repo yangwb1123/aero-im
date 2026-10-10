@@ -112,18 +112,26 @@ fn map_create_error(e: CreatePollError) -> AeroError {
         CreatePollError::Forbidden => {
             AeroError::Forbidden("cannot create a poll after room access is revoked".into())
         }
+        CreatePollError::IdempotencyConflict => {
+            AeroError::Conflict("poll creation key input changed".into())
+        }
         CreatePollError::Db(db) => AeroError::from(db),
     }
 }
 
-fn poll_detail_response(poll: &Poll, counts: &[u32], voted: bool) -> serde_json::Value {
+fn poll_detail_response(
+    poll: &Poll,
+    counts: &[u32],
+    my_option_idxs: &[usize],
+) -> serde_json::Value {
     let total = counts.iter().copied().fold(0u32, u32::saturating_add);
     let anonymous = poll.anonymous;
     serde_json::json!({
         "poll": poll,
         "counts": counts,
         "total": total,
-        "voted": voted,
+        "voted": !my_option_idxs.is_empty(),
+        "my_option_idxs": my_option_idxs,
         "anonymous": anonymous,
     })
 }
@@ -131,7 +139,11 @@ fn poll_detail_response(poll: &Poll, counts: &[u32], voted: bool) -> serde_json:
 // --------------------------------------------------------------- Create
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePollReq {
+    /// Stable UUID for one logical create, replayed after an unknown result.
+    #[serde(default)]
+    client_create_id: Option<uuid::Uuid>,
     question: String,
     options: Vec<String>,
     #[serde(default)]
@@ -156,8 +168,13 @@ async fn create_poll(
     s.im.assert_room_access(auth.participant_id, room).await?;
 
     let question = req.question.trim();
-    if question.is_empty() {
-        return Err(AeroError::Invalid("question is empty".into()).into());
+    if question.is_empty() || question.len() > 512 {
+        return Err(AeroError::Invalid("question must be 1..=512 UTF-8 bytes".into()).into());
+    }
+    if req.options.len() > MAX_OPTIONS || req.options.iter().any(|o| o.trim().len() > 256) {
+        return Err(
+            AeroError::Invalid("at most 10 options, each at most 256 UTF-8 bytes".into()).into(),
+        );
     }
     // Trim option labels and drop blanks before counting, so " " never pads a
     // poll to the minimum.
@@ -176,31 +193,35 @@ async fn create_poll(
 
     let anonymous = req.anonymous.unwrap_or(false);
     let repo = poll_repo(&s);
-    let id = repo
-        .create_with_opts(
-            room,
-            auth.participant_id,
-            question,
-            &options,
-            req.multi,
-            anonymous,
+    let (id, created) = repo
+        .create_idempotent(
+            aero_storage::poll::NewPoll {
+                room,
+                created_by: auth.participant_id,
+                question,
+                options: &options,
+                multi: req.multi,
+                anonymous,
+            },
+            req.client_create_id,
         )
         .await
         .map_err(map_create_error)?;
-    s.im.broadcast_room_event(
-        room,
-        RoomEvent::Poll {
-            room_id: room,
-            poll_id: id,
-            op: PollOp::Created,
-        },
-    )
-    .await;
+    if created {
+        s.im.broadcast_room_event(
+            room,
+            RoomEvent::Poll {
+                room_id: room,
+                poll_id: id,
+                op: PollOp::Created,
+            },
+        )
+        .await;
+    }
 
-    let poll = repo
-        .get(id)
-        .await?
-        .ok_or_else(|| AeroError::Internal(anyhow::anyhow!("poll vanished after create")))?;
+    let poll = repo.get(id).await?.ok_or_else(|| {
+        AeroError::NotFound("poll was deleted after its original creation".into())
+    })?;
     Ok(Json(serde_json::to_value(poll).map_err(AeroError::from)?))
 }
 
@@ -223,11 +244,11 @@ async fn get_poll(
         .await?;
 
     let counts = repo.tally(poll_id).await?;
-    let voted = repo.has_voted(poll_id, auth.participant_id).await?;
+    let choices = repo.choices_for(poll_id, auth.participant_id).await?;
     // Anonymous polls suppress voter identity: `voted` is still returned so the
     // caller knows whether they participated, but `anonymous: true` signals that
     // no voter lists will ever be returned.
-    Ok(Json(poll_detail_response(&poll, &counts, voted)))
+    Ok(Json(poll_detail_response(&poll, &counts, &choices)))
 }
 
 // ----------------------------------------------------------------- Vote
@@ -420,7 +441,8 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
         };
 
-        let detail = poll_detail_response(&poll, &[1, 0], true);
+        let detail = poll_detail_response(&poll, &[1, 0], &[0]);
+        assert_eq!(detail["my_option_idxs"], serde_json::json!([0]));
         assert_eq!(detail["anonymous"], true);
         assert_eq!(detail["voted"], true);
         assert!(detail.get("voters").is_none());

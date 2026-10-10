@@ -47,6 +47,7 @@ mod tests {
     fn room_created_roundtrip() {
         let ev = ImEvent::RoomCreated(Room {
             id: RoomId::new(),
+            workspace_id: aero_common::WorkspaceId::new(),
             kind: RoomKind::Group,
             name: Some("dev".into()),
             created_by: ParticipantId::new(),

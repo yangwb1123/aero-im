@@ -442,6 +442,7 @@ impl ParticipantRepo {
             "DELETE FROM channel_notification_prefs WHERE participant_id = $1",
             "DELETE FROM channel_sections WHERE participant_id = $1",
             "DELETE FROM thread_mutes WHERE participant_id = $1",
+            "DELETE FROM collaboration_create_receipts WHERE participant_id = $1",
             "DELETE FROM thread_notification_prefs WHERE participant_id = $1",
             "DELETE FROM thread_subscriptions WHERE participant_id = $1",
             "DELETE FROM workspace_mutes WHERE participant_id = $1",

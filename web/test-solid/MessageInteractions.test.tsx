@@ -4,12 +4,15 @@ import { render } from 'solid-js/web'
 import { ChatShell } from '../src/ChatShell'
 
 const mockApi = vi.hoisted(() => ({
+  listWorkspaces: vi.fn(),
+  unreadSummary: vi.fn(),
   listRooms: vi.fn(),
   listSessions: vi.fn(),
   revokeOtherSessions: vi.fn(),
   createRoom: vi.fn(),
   listMessages: vi.fn(),
   getMessage: vi.fn(),
+  searchRoom: vi.fn(),
   recallMessage: vi.fn(),
   deleteMessage: vi.fn(),
   toggleReaction: vi.fn(),
@@ -23,7 +26,8 @@ const mockApi = vi.hoisted(() => ({
   refresh: vi.fn(),
 }))
 
-vi.mock('../src/api', () => ({
+vi.mock('../src/api', async () => ({
+  ...(await vi.importActual<typeof import('../src/api')>('../src/api')),
   api: mockApi,
   messageText: (message: { blocks?: Array<{ type?: string; content?: string }> }) => (
     (message.blocks ?? []).filter((block) => block.type === 'text' || !block.type)
@@ -180,6 +184,8 @@ describe('Solid message actions', () => {
     Object.defineProperty(window, 'localStorage', { configurable: true, value: testLocalStorage })
     FakeWebSocket.instances = []
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    mockApi.listWorkspaces.mockResolvedValue([])
+    mockApi.unreadSummary.mockResolvedValue({ rooms: [] })
     mockApi.listRooms.mockResolvedValue([roomA])
     mockApi.listSessions.mockResolvedValue([])
     mockApi.revokeOtherSessions.mockResolvedValue({ revoked_count: 0 })
@@ -220,6 +226,29 @@ describe('Solid message actions', () => {
     else Reflect.deleteProperty(window, 'localStorage')
   })
 
+  it('keeps authorized source location highlighted across a newer WS object replacement', async () => {
+    const id = '00000000000000000000000003'
+    const original = message(id, roomA.id, 'Located source', 1)
+    mockApi.listMessages.mockResolvedValue([original]); mockApi.getMessage.mockResolvedValue(original)
+    mockApi.searchRoom.mockResolvedValue({ results: [{ score: 1, message: original }] })
+    const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    try {
+      mounted = mountChat(); await waitFor(() => !!mounted!.container.querySelector('[data-message-id]'), 'loaded source')
+      const socket = FakeWebSocket.instances[0]; socket.open()
+      const click = (label: string): void => {
+        const node = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === label)
+        if (!node) throw new Error(label); node.click()
+      }
+      click('搜索与 AI')
+      const input = document.querySelector<HTMLInputElement>('[aria-label="搜索当前房间"]')!
+      input.value = 'source'; input.dispatchEvent(new Event('input', { bubbles: true })); click('搜索当前房间')
+      await flushPromises(); click('定位原消息')
+      await waitFor(() => !!mounted!.container.querySelector('.located-message'), 'located row')
+      socket.message({ type: 'edited', event: message(id, roomA.id, 'Newer located source', 2) })
+      await waitFor(() => !!mounted!.container.querySelector('.located-message')?.textContent?.includes('Newer located source'), 'location survived revision merge')
+    } finally { if (previous) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previous); else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView') }
+  })
   it('shows an optimistic outgoing message and settles it by the exact ACK id', async () => {
     mockApi.listMessages.mockResolvedValue([])
     mounted = mountChat()

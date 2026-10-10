@@ -38,7 +38,7 @@ use aero_common::{
 use aero_storage::invitation::{generate_token, hash_token};
 use aero_storage::{InvitationAcceptError, InvitationRepo};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::post,
     Json, Router,
@@ -164,6 +164,7 @@ fn validate_max_uses(max_uses: Option<i32>) -> AeroResult<()> {
 // ---------- Handlers ----------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateInvitationReq {
     /// Optional target address. Absent / null ⇒ an open shareable link.
     #[serde(default)]
@@ -177,6 +178,15 @@ struct CreateInvitationReq {
     /// Optional lifetime in seconds. Absent ⇒ never expires.
     #[serde(default)]
     expires_in_secs: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct CreatedInvitation {
+    id: InvitationId,
+    token: String,
+    invite_url: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<time::OffsetDateTime>,
 }
 
 /// `POST /api/workspaces/:id/invitations` — **admin/owner**: mint an invitation.
@@ -240,26 +250,51 @@ async fn create_invitation(
             .send_invitation(invite_email, &invite_url, &ws_name)
             .await;
     }
-    Ok(Json(serde_json::json!({
-        "id": id,
-        // Shown exactly once — only the hash is persisted server-side.
-        "token": token,
-        "invite_url": invite_url,
-    })))
+    // Shown exactly once — only the hash is persisted server-side. Return the
+    // canonical expiry, not a client-inferred timestamp or default-time tuple.
+    Ok(Json(
+        serde_json::to_value(CreatedInvitation {
+            id,
+            token,
+            invite_url,
+            expires_at,
+        })
+        .map_err(AeroError::from)?,
+    ))
 }
 
-/// `GET /api/workspaces/:id/invitations` — **admin/owner**: list the workspace's
-/// invitations (tokens omitted — only hashes are stored).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvitationPageQuery {
+    before: Option<String>,
+    limit: Option<i64>,
+}
+
+fn invitation_page_limit(limit: Option<i64>) -> AeroResult<i64> {
+    match limit {
+        None => Ok(50),
+        Some(value @ 1..=100) => Ok(value),
+        Some(_) => Err(AeroError::Invalid(
+            "invitation limit must be 1..=100".into(),
+        )),
+    }
+}
+
+/// `GET /api/workspaces/:id/invitations?before=<id>&limit=50` — **admin/owner**:
+/// bounded newest-first pages; tokens and token hashes are never returned.
 async fn list_invitations(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(id_str): Path<String>,
+    Query(q): Query<InvitationPageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ws = parse_workspace_id(&id_str)?;
     let caller = caller_role(&s, ws, auth.participant_id).await?;
     authorize_manage_invites(caller)?;
+    let before = q.before.as_deref().map(parse_invitation_id).transpose()?;
+    let limit = invitation_page_limit(q.limit)?;
     let list = repo(&s)
-        .list_for_workspace_authorized(ws, auth.participant_id)
+        .list_page_authorized(ws, auth.participant_id, before, limit)
         .await
         .map_err(map_invitation_write_error)?;
     Ok(Json(serde_json::to_value(list).map_err(AeroError::from)?))
@@ -374,6 +409,41 @@ mod tests {
         WorkspaceRole::Admin,
         WorkspaceRole::Owner,
     ];
+
+    #[test]
+    fn invitation_list_pages_are_bounded() {
+        assert_eq!(invitation_page_limit(None).unwrap(), 50);
+        assert_eq!(invitation_page_limit(Some(100)).unwrap(), 100);
+        assert!(invitation_page_limit(Some(0)).is_err());
+        assert!(invitation_page_limit(Some(101)).is_err());
+    }
+
+    #[test]
+    fn invitation_request_cannot_silently_ignore_a_misspelled_expiry() {
+        let valid: CreateInvitationReq = serde_json::from_value(serde_json::json!({
+            "role": "member", "max_uses": 1, "expires_in_secs": 259_200
+        }))
+        .unwrap();
+        assert_eq!(valid.expires_in_secs, Some(259_200));
+        assert!(
+            serde_json::from_value::<CreateInvitationReq>(serde_json::json!({
+                "role": "member", "max_uses": 1, "expires_in_hours": 72
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn created_invitation_returns_the_canonical_rfc3339_expiry() {
+        let value = serde_json::to_value(CreatedInvitation {
+            id: InvitationId::new(),
+            token: "shown-once".into(),
+            invite_url: "/invite/shown-once".into(),
+            expires_at: Some(t(259_200)),
+        })
+        .unwrap();
+        assert_eq!(value["expires_at"], "1970-01-04T00:00:00Z");
+    }
 
     fn status_of(r: &AeroResult<()>) -> u16 {
         r.as_ref().err().map_or(200, AeroError::status_code)

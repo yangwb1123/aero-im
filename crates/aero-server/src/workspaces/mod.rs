@@ -23,15 +23,14 @@
 use std::str::FromStr;
 
 use aero_common::{
-    AuditId, Error as AeroError, ParticipantId, Result as AeroResult, WorkspaceId, WorkspaceRole,
+    Error as AeroError, ParticipantId, Result as AeroResult, WorkspaceId, WorkspaceRole,
 };
 use aero_storage::{
     role_can_assign, role_can_invite, role_can_manage_member, role_can_remove,
-    validate_retention_days, WorkspaceMemberWriteError, WorkspaceMuteRepo,
-    WorkspaceNotifDefaultsRepo, WorkspaceRepo,
+    validate_retention_days, WorkspaceMemberWriteError, WorkspaceNotifDefaultsRepo, WorkspaceRepo,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -42,6 +41,10 @@ use aero_auth::AuthUser;
 
 use crate::error::ApiResult;
 use crate::state::AppState;
+
+mod audit_log;
+mod members;
+mod mute;
 
 // ---------- Router ----------
 
@@ -68,22 +71,32 @@ pub fn routes() -> Router<AppState> {
             axum::routing::put(set_retention),
         )
         .route(
+            "/api/workspaces/:id/membership",
+            get(members::get_membership),
+        )
+        .route(
             "/api/workspaces/:id/members",
-            get(list_members).post(add_member),
+            get(members::list_members).post(members::add_member),
         )
         .route(
             "/api/workspaces/:id/members/:pid",
-            axum::routing::patch(change_member_role).delete(remove_member),
+            axum::routing::patch(members::change_member_role).delete(members::remove_member),
         )
-        .route("/api/workspaces/:id/audit", get(list_audit))
+        .route("/api/workspaces/:id/audit", get(audit_log::list_audit))
         // Filtered audit search (admin) + CSV export (operability).
-        .route("/api/workspaces/:id/audit/export", get(export_audit_csv))
+        .route(
+            "/api/workspaces/:id/audit/export",
+            get(audit_log::export_audit_csv),
+        )
         // Workspace-wide mute (ROADMAP6 Lane A): suppress ALL notifications from a workspace.
         .route(
             "/api/workspaces/:id/mute",
-            post(mute_workspace).delete(unmute_workspace),
+            post(mute::mute_workspace).delete(mute::unmute_workspace),
         )
-        .route("/api/workspaces/:id/muted", get(workspace_mute_status))
+        .route(
+            "/api/workspaces/:id/muted",
+            get(mute::workspace_mute_status),
+        )
         // Workspace branding (ROADMAP7 Lane C): logo, color scheme, custom domain, description.
         .route(
             "/api/workspaces/:id/branding",
@@ -206,10 +219,6 @@ fn parse_participant_id(s: &str) -> AeroResult<ParticipantId> {
     ParticipantId::from_str(s).map_err(|e| AeroError::Invalid(format!("participant id: {e}")))
 }
 
-fn parse_audit_id(s: &str) -> AeroResult<AuditId> {
-    AuditId::from_str(s).map_err(|e| AeroError::Invalid(format!("audit cursor: {e}")))
-}
-
 fn map_member_write_error(error: WorkspaceMemberWriteError) -> AeroError {
     match error {
         WorkspaceMemberWriteError::MemberNotFound => AeroError::NotFound("workspace member".into()),
@@ -224,6 +233,9 @@ fn map_member_write_error(error: WorkspaceMemberWriteError) -> AeroError {
         ),
         WorkspaceMemberWriteError::LastOwner => {
             AeroError::Conflict("transfer ownership before demoting the final owner".into())
+        }
+        WorkspaceMemberWriteError::RoleChanged => {
+            AeroError::Conflict("workspace member role changed; reload before confirming".into())
         }
         WorkspaceMemberWriteError::ChannelOwnerProtected => AeroError::Conflict(
             "transfer channel ownership before removing this workspace member".into(),
@@ -380,161 +392,6 @@ async fn list_workspaces(
     Ok(Json(serde_json::to_value(list).map_err(AeroError::from)?))
 }
 
-/// `GET /api/workspaces/:id/members` — list members; caller must be a member.
-async fn list_members(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let ws = parse_workspace_id(&id_str)?;
-    // Membership gate: resolving the caller's role rejects non-members with 403.
-    caller_role(&s.workspaces, ws, auth.participant_id).await?;
-    let members = s
-        .workspaces
-        .list_members(ws)
-        .await
-        .map_err(AeroError::from)?;
-    Ok(Json(
-        serde_json::to_value(members).map_err(AeroError::from)?,
-    ))
-}
-
-#[derive(Deserialize)]
-struct AuditQuery {
-    /// Keyset cursor: return events strictly older than this audit id (only used
-    /// when no filter criteria are supplied).
-    before: Option<String>,
-    /// Page size (clamped server-side).
-    limit: Option<i64>,
-    /// Filter: exact action token (e.g. `member.add`).
-    #[serde(default)]
-    action: Option<String>,
-    /// Filter: exact actor participant id.
-    #[serde(default)]
-    actor: Option<String>,
-    /// Filter: exact target string.
-    #[serde(default)]
-    target: Option<String>,
-    /// Filter: inclusive lower time bound (RFC 3339).
-    #[serde(default)]
-    after: Option<String>,
-    /// Filter: inclusive upper time bound (RFC 3339).
-    #[serde(default)]
-    until: Option<String>,
-}
-
-impl AuditQuery {
-    /// Whether any filter criterion was supplied (so the handler picks the
-    /// AND-composed filtered query over the plain keyset walk).
-    fn has_filters(&self) -> bool {
-        self.action.is_some()
-            || self.actor.is_some()
-            || self.target.is_some()
-            || self.after.is_some()
-            || self.until.is_some()
-    }
-}
-
-/// Parse an RFC 3339 timestamp from a query param, mapping a malformed value to a
-/// `400`.
-fn parse_rfc3339(s: &str) -> AeroResult<time::OffsetDateTime> {
-    time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339)
-        .map_err(|e| AeroError::Invalid(format!("timestamp: {e}")))
-}
-
-/// Resolve the filtered audit events for a query: the AND-composed filtered query
-/// when any criterion is set, else the plain keyset walk. Shared by the JSON
-/// listing and the CSV export so they apply identical filtering.
-async fn resolve_audit_events(
-    s: &AppState,
-    ws: WorkspaceId,
-    q: &AuditQuery,
-) -> AeroResult<Vec<aero_storage::AuditEvent>> {
-    if q.has_filters() {
-        let actor = q.actor.as_deref().map(parse_participant_id).transpose()?;
-        let since = q.after.as_deref().map(parse_rfc3339).transpose()?;
-        let until = q.until.as_deref().map(parse_rfc3339).transpose()?;
-        s.audit
-            .list_for_workspace_filtered(
-                ws,
-                q.action.as_deref(),
-                actor,
-                q.target.as_deref(),
-                since,
-                until,
-                q.limit,
-            )
-            .await
-            .map_err(AeroError::from)
-    } else {
-        let before = q.before.as_deref().map(parse_audit_id).transpose()?;
-        s.audit
-            .list_for_workspace(ws, before, q.limit)
-            .await
-            .map_err(AeroError::from)
-    }
-}
-
-/// `GET /api/workspaces/:id/audit` — admin/owner only: the workspace's audit
-/// trail, newest first. Without filter params it is keyset-paginated via
-/// `?before=<audit_id>&limit=<n>`. With any of `?action=&actor=&target=&after=&until=`
-/// it switches to an AND-composed filtered search (operability — audit
-/// search/filter).
-async fn list_audit(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-    Query(q): Query<AuditQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let ws = parse_workspace_id(&id_str)?;
-    let caller = caller_role(&s.workspaces, ws, auth.participant_id).await?;
-    authorize_view_audit(caller)?;
-    let events = resolve_audit_events(&s, ws, &q).await?;
-    Ok(Json(serde_json::to_value(events).map_err(AeroError::from)?))
-}
-
-/// `GET /api/workspaces/:id/audit/export` — admin/owner only: the workspace's
-/// audit trail as a CSV download (`timestamp,actor,action,target,details`),
-/// honoring the same `?action=&actor=&target=&after=&until=&limit=` filters as the
-/// JSON listing (operability — audit export). Emits `text/csv` with a
-/// `Content-Disposition: attachment` so a browser downloads it.
-async fn export_audit_csv(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-    Query(q): Query<AuditQuery>,
-) -> ApiResult<axum::response::Response> {
-    use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
-    use axum::response::IntoResponse;
-    let ws = parse_workspace_id(&id_str)?;
-    let caller = caller_role(&s.workspaces, ws, auth.participant_id).await?;
-    authorize_view_audit(caller)?;
-    let events = resolve_audit_events(&s, ws, &q).await?;
-    let csv = aero_storage::events_to_csv(&events);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"audit.csv\""),
-    );
-    // Tamper-evident signature (ROADMAP 方向五, opt-in via AERO_AUDIT_SIGNING_KEY):
-    // an offline verifier recomputes HMAC-SHA256 over the downloaded CSV with the
-    // same key to prove the export was not altered. Unset key ⇒ no header (current
-    // behaviour). The CSV body is left pure so spreadsheet tools parse it unchanged.
-    if let Ok(key) = std::env::var("AERO_AUDIT_SIGNING_KEY") {
-        if !key.is_empty() {
-            let sig = aero_storage::audit::sign_csv(&csv, key.as_bytes());
-            if let Ok(v) = HeaderValue::from_str(&format!("sha256={sig}")) {
-                headers.insert(HeaderName::from_static("x-audit-signature"), v);
-            }
-        }
-    }
-    Ok((headers, csv).into_response())
-}
-
 /// `GET /api/workspaces/:id/export` — **owner-only**: a complete data snapshot
 /// of the tenant (workspace row, members, channels with their messages, audit
 /// trail), for GDPR-style data portability (ROADMAP 方向一 合规). Per-room
@@ -688,100 +545,6 @@ async fn set_retention(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct AddMemberReq {
-    participant_id: String,
-    role: WorkspaceRole,
-}
-
-/// `POST /api/workspaces/:id/members` — invite / add a member with a role.
-async fn add_member(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-    Json(req): Json<AddMemberReq>,
-) -> ApiResult<StatusCode> {
-    let ws = parse_workspace_id(&id_str)?;
-    let target = parse_participant_id(&req.participant_id)?;
-    let inserted = s
-        .workspaces
-        .add_member_authorized(ws, auth.participant_id, target, req.role)
-        .await
-        .map_err(map_member_write_error)?;
-    audit(
-        &s,
-        ws,
-        auth.participant_id,
-        "member.add",
-        Some(&target.to_string()),
-        serde_json::json!({ "role": req.role }),
-    )
-    .await;
-    // Only a newly-created ordinary membership receives onboarding defaults.
-    // Replays and single-channel guests must never expand room access.
-    if inserted && req.role != WorkspaceRole::Guest {
-        crate::default_channels::auto_join_defaults(&s, ws, target).await;
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct ChangeRoleReq {
-    role: WorkspaceRole,
-}
-
-/// `PATCH /api/workspaces/:id/members/:pid` — change a member's role.
-async fn change_member_role(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path((id_str, pid_str)): Path<(String, String)>,
-    Json(req): Json<ChangeRoleReq>,
-) -> ApiResult<StatusCode> {
-    let ws = parse_workspace_id(&id_str)?;
-    let subject_id = parse_participant_id(&pid_str)?;
-    let subject_role = s
-        .workspaces
-        .change_member_role_authorized(ws, auth.participant_id, subject_id, req.role)
-        .await
-        .map_err(map_member_write_error)?;
-    audit(
-        &s,
-        ws,
-        auth.participant_id,
-        "member.role_change",
-        Some(&subject_id.to_string()),
-        serde_json::json!({ "from": subject_role, "to": req.role }),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `DELETE /api/workspaces/:id/members/:pid` — remove (or self-leave) a member.
-async fn remove_member(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path((id_str, pid_str)): Path<(String, String)>,
-) -> ApiResult<StatusCode> {
-    let ws = parse_workspace_id(&id_str)?;
-    let subject_id = parse_participant_id(&pid_str)?;
-    let subject_role = s
-        .workspaces
-        .remove_member_authorized(ws, auth.participant_id, subject_id)
-        .await
-        .map_err(map_member_write_error)?;
-    let is_self = subject_id == auth.participant_id;
-    audit(
-        &s,
-        ws,
-        auth.participant_id,
-        "member.remove",
-        Some(&subject_id.to_string()),
-        serde_json::json!({ "was": subject_role, "self": is_self }),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// A slug is 1-64 chars of lowercase ASCII letters, digits, or `-`.
 fn is_valid_slug(slug: &str) -> bool {
     !slug.is_empty()
@@ -789,80 +552,6 @@ fn is_valid_slug(slug: &str) -> bool {
         && slug
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-// ---------- Workspace mute (ROADMAP6 Lane A) ----------
-
-fn workspace_mute_repo(s: &AppState) -> WorkspaceMuteRepo {
-    WorkspaceMuteRepo::new(s.pg.clone())
-}
-
-fn parse_workspace_for_mute(s: &str) -> Result<WorkspaceId, AeroError> {
-    WorkspaceId::from_str(s).map_err(|e| AeroError::Invalid(format!("workspace id: {e}")))
-}
-
-/// `POST /api/workspaces/:id/mute` — suppress ALL notifications from every channel
-/// in the workspace. The caller must be a workspace member. Idempotent.
-async fn mute_workspace(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let workspace = parse_workspace_for_mute(&id_str)?;
-    // Verify caller is a workspace member.
-    let ws_repo = WorkspaceRepo::new(s.pg.clone());
-    if ws_repo
-        .effective_member_role(workspace, auth.participant_id)
-        .await
-        .map_err(AeroError::from)?
-        .is_none()
-    {
-        return Err(AeroError::Forbidden(format!(
-            "{} is not a member of workspace {}",
-            auth.participant_id, workspace
-        ))
-        .into());
-    }
-    workspace_mute_repo(&s)
-        .mute(auth.participant_id, workspace)
-        .await?;
-    Ok(Json(serde_json::json!({
-        "workspace_id": workspace,
-        "muted": true,
-    })))
-}
-
-/// `DELETE /api/workspaces/:id/mute` — re-enable notifications from a previously
-/// muted workspace. Idempotent: unmuting an un-muted workspace is a no-op.
-async fn unmute_workspace(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let workspace = parse_workspace_for_mute(&id_str)?;
-    workspace_mute_repo(&s)
-        .unmute(auth.participant_id, workspace)
-        .await?;
-    Ok(Json(serde_json::json!({
-        "workspace_id": workspace,
-        "muted": false,
-    })))
-}
-
-/// `GET /api/workspaces/:id/muted` — whether the caller has muted the workspace.
-async fn workspace_mute_status(
-    State(s): State<AppState>,
-    auth: AuthUser,
-    Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let workspace = parse_workspace_for_mute(&id_str)?;
-    let muted = workspace_mute_repo(&s)
-        .is_muted(auth.participant_id, workspace)
-        .await?;
-    Ok(Json(serde_json::json!({
-        "workspace_id": workspace,
-        "muted": muted,
-    })))
 }
 
 // ---------- Workspace branding (ROADMAP7 Lane C) ----------

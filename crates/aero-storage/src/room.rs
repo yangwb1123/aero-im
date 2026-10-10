@@ -88,6 +88,7 @@ impl RoomRepo {
 
         Ok(Room {
             id,
+            workspace_id: WorkspaceId::from_uuid(uuid::Uuid::nil()),
             kind,
             name,
             created_by,
@@ -212,9 +213,10 @@ impl RoomRepo {
                 Option<String>,
                 uuid::Uuid,
                 time::OffsetDateTime,
+                uuid::Uuid,
             ),
         >(
-            r"SELECT r.id, r.kind, r.name, r.created_by, r.created_at
+            r"SELECT r.id, r.kind, r.name, r.created_by, r.created_at, r.workspace_id
                FROM rooms r
                JOIN room_members m
                  ON m.room_id = r.id
@@ -246,8 +248,9 @@ impl RoomRepo {
 
         Ok(rows
             .into_iter()
-            .map(|(id, kind, name, by, at)| Room {
+            .map(|(id, kind, name, by, at, workspace)| Room {
                 id: RoomId::from_uuid(id),
+                workspace_id: WorkspaceId::from_uuid(workspace),
                 kind: room_kind_from_str(&kind),
                 name,
                 created_by: ParticipantId::from_uuid(by),
@@ -307,6 +310,7 @@ impl RoomRepo {
 
         Ok(Room {
             id,
+            workspace_id: workspace,
             kind,
             name,
             created_by,
@@ -368,6 +372,7 @@ impl RoomRepo {
             .into_iter()
             .map(|(id, kind, name, by, at)| Room {
                 id: RoomId::from_uuid(id),
+                workspace_id: workspace,
                 kind: room_kind_from_str(&kind),
                 name,
                 created_by: ParticipantId::from_uuid(by),
@@ -576,6 +581,7 @@ impl RoomRepo {
             .into_iter()
             .map(|(id, kind, name, by, at)| Room {
                 id: RoomId::from_uuid(id),
+                workspace_id: workspace,
                 kind: room_kind_from_str(&kind),
                 name,
                 created_by: ParticipantId::from_uuid(by),
@@ -727,6 +733,7 @@ impl RoomRepo {
                 (
                     Room {
                         id: RoomId::from_uuid(id),
+                        workspace_id: workspace,
                         kind: room_kind_from_str(&kind),
                         name,
                         created_by: ParticipantId::from_uuid(by),

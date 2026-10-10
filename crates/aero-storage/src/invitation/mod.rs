@@ -275,26 +275,6 @@ impl InvitationRepo {
         }))
     }
 
-    /// All invitations for a workspace, newest first. Tokens are never selected
-    /// (only their hash is stored), so this is safe for an admin listing.
-    pub async fn list_for_workspace_authorized(
-        &self,
-        workspace: WorkspaceId,
-        actor: ParticipantId,
-    ) -> Result<Vec<Invitation>, Error> {
-        let mut tx = self.pool.begin().await?;
-        crate::workspace::authz::assert_effective_admin_in_tx(&mut tx, workspace, actor).await?;
-        let rows = sqlx::query_as::<_, InvitationRow>(&format!(
-            "SELECT {SELECT_COLS} FROM invitations \
-             WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC",
-        ))
-        .bind(workspace.to_uuid())
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(rows.into_iter().map(row_into_invitation).collect())
-    }
-
     /// Atomically record one redemption of an active invite, returning `true` if a
     /// row was updated. The `WHERE` re-checks redeemability so two concurrent
     /// accepts cannot push `use_count` past `max_uses` (the loser updates nothing
@@ -785,86 +765,10 @@ pub fn invitation_is_redeemable(
     true
 }
 
+mod listing;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn t(secs: i64) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp")
-    }
-
-    #[test]
-    fn hash_is_deterministic_and_differs_per_token() {
-        assert_eq!(hash_token("abc"), hash_token("abc"));
-        assert_ne!(hash_token("abc"), hash_token("abd"));
-        // SHA-256 hex is 64 chars.
-        assert_eq!(hash_token("anything").len(), 64);
-    }
-
-    #[test]
-    fn generated_tokens_are_unique_hex() {
-        let a = generate_token();
-        let b = generate_token();
-        assert_ne!(a, b, "two tokens must not collide");
-        // 32 random bytes => 64 hex chars, all hex digits.
-        assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn redeemable_when_fresh_unlimited_and_active() {
-        // Not revoked, no expiry, no cap → always redeemable.
-        assert!(invitation_is_redeemable(false, None, 0, None, t(1_000)));
-        assert!(invitation_is_redeemable(false, None, 9_999, None, t(1_000)));
-    }
-
-    #[test]
-    fn not_redeemable_when_revoked() {
-        // Revoked dominates even an otherwise-perfectly-valid invite.
-        assert!(!invitation_is_redeemable(true, None, 0, None, t(1_000)));
-        assert!(!invitation_is_redeemable(
-            true,
-            Some(t(2_000)),
-            0,
-            Some(10),
-            t(1_000)
-        ));
-    }
-
-    #[test]
-    fn not_redeemable_when_expired_boundary_inclusive() {
-        let exp = t(2_000);
-        // Strictly before expiry → ok.
-        assert!(invitation_is_redeemable(
-            false,
-            Some(exp),
-            0,
-            None,
-            t(1_999)
-        ));
-        // Exactly at expiry → NOT redeemable (`now >= exp`).
-        assert!(!invitation_is_redeemable(false, Some(exp), 0, None, exp));
-        // After expiry → not redeemable.
-        assert!(!invitation_is_redeemable(
-            false,
-            Some(exp),
-            0,
-            None,
-            t(2_001)
-        ));
-    }
-
-    #[test]
-    fn not_redeemable_when_exhausted() {
-        // max_uses = 3: counts 0..=2 are fine, 3 (and beyond) are exhausted.
-        assert!(invitation_is_redeemable(false, None, 2, Some(3), t(1_000)));
-        assert!(!invitation_is_redeemable(false, None, 3, Some(3), t(1_000)));
-        assert!(!invitation_is_redeemable(false, None, 4, Some(3), t(1_000)));
-        // A single-use invite: usable at 0, exhausted at 1.
-        assert!(invitation_is_redeemable(false, None, 0, Some(1), t(1_000)));
-        assert!(!invitation_is_redeemable(false, None, 1, Some(1), t(1_000)));
-    }
-}
+mod tests;
 
 /// PG-gated integration tests (run with a live Postgres + applied migrations):
 ///
@@ -876,5 +780,4 @@ mod tests {
 /// They are `#[ignore]` so the default `cargo test` stays hermetic (no DB in CI);
 /// the orchestrator runs them against a live database.
 #[cfg(test)]
-#[path = "invitation/db_tests.rs"]
 mod db_tests;

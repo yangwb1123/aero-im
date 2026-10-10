@@ -67,6 +67,9 @@ async fn fixture(pool: &PgPool) -> Fixture {
         .unwrap();
     let workspace = WorkspaceId::new();
     let mut tx = pool.begin().await.unwrap();
+    crate::ownership::lock_membership_governance(&mut tx)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO workspaces (id, name, slug, created_by)
          VALUES ($1, 'Webhook Management Test', $2, $3)",
@@ -222,6 +225,9 @@ async fn concurrent_access_removal_blocks_incoming_revoke_and_outgoing_writes() 
     assert!(preflight_access, "the simulated route preflight passed");
 
     let mut governance = pool.begin().await.unwrap();
+    crate::ownership::lock_membership_governance(&mut governance)
+        .await
+        .unwrap();
     sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(fixture.workspace.to_uuid())
         .execute(&mut *governance)
@@ -401,6 +407,9 @@ async fn outgoing_revoke_locks_workspace_before_global_hook_id() {
     let repo = WebhookRepo::new(tagged_pool(&application_name).await);
 
     let mut governance = pool.begin().await.unwrap();
+    crate::ownership::lock_membership_governance(&mut governance)
+        .await
+        .unwrap();
     sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(fixture.workspace.to_uuid())
         .execute(&mut *governance)

@@ -1,0 +1,20 @@
+.audit-filter fieldset { border: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .6rem; }
+.audit-filter label { display: grid; gap: .3rem; min-width: 0; }
+.audit-filter input { min-width: 0; width: 100%; padding: .4rem; border: 1px solid var(--iris-border); background: var(--iris-surface); color: inherit; }
+.audit-list { display: grid; gap: .6rem; list-style: none; padding: 0; }
+.audit-list li { display: grid; gap: .4rem; border: 1px solid var(--iris-border); padding: .6rem; min-width: 0; overflow-wrap: anywhere; }
+.audit-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; margin: .5rem 0; }
+.audit-applied { overflow-wrap: anywhere; font-size: .85rem; }
+.audit-list time, .audit-list small { color: var(--iris-muted); }
+.webhook-dialog { width: min(760px, calc(100vw - 2rem)); max-height: min(85dvh, 900px); overflow: auto; }
+.webhook-dialog section, .webhook-form fieldset { display: grid; gap: .6rem; min-width: 0; }
+.webhook-form fieldset { border: 0; padding: .5rem 0; }
+.webhook-form label, .webhook-secret label { display: grid; gap: .3rem; min-width: 0; }
+.webhook-events { display: flex; gap: .5rem; flex-wrap: wrap; }
+.webhook-events label { display: inline-flex; align-items: center; }
+.webhook-secret { border: 1px solid var(--iris-border); padding: .6rem; }
+.webhook-secret textarea { width: 100%; min-height: 4rem; background: var(--iris-surface); color: inherit; overflow-wrap: anywhere; }
+.webhook-list { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.webhook-list li { display: grid; gap: .4rem; border: 1px solid var(--iris-border); padding: .6rem; overflow-wrap: anywhere; min-width: 0; }
+.webhook-dialog p, .webhook-list span { overflow-wrap: anywhere; }
+.webhook-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow: auto; }

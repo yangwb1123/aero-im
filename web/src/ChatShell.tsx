@@ -12,22 +12,16 @@ import {
   IrisAvatar,
   IrisBadge,
   IrisButton,
-  IrisCard,
-  IrisDialog,
-  IrisDialogClose,
-  IrisDialogContent,
-  IrisDialogDescription,
-  IrisDialogTitle,
-  IrisDialogTrigger,
   IrisIcon,
   IrisInput,
   IrisSpinner,
 } from '@iris-ui-kit/solid'
 import {
   api,
+  ApiError,
   rotatedAccessTokenForReconnect,
   sessionStorage,
-  type AuthSession,
+  type DirectoryEntry,
   type Message,
   type MessageBlock,
   type Participant,
@@ -37,15 +31,26 @@ import {
 import { recallErrorToast } from './recall_errors.js'
 import type { RecallErrorNotice } from './recall_errors.js'
 import { CanvasPanel } from './CanvasPanel'
+import { SessionPanel } from './features/settings/SessionPanel'
+import { SecurityPanel } from './features/settings/SecurityPanel'
+import { ProfilePanel } from './features/settings/ProfilePanel'
+import { MessageComposer } from './features/messaging/MessageComposer'
+import { readScopePreference, saveScopePreference } from './core/cache/scope_preference'
+import { ConversationHeader } from './features/messaging/ConversationHeader'
+import { ThreadPanel } from './features/threads/ThreadPanel'
+import { NotificationPanel } from './features/notifications/NotificationPanel'
+import { createNotificationNavigation } from './features/notifications/navigation'
+import { bindAccountScope } from './core/auth/account_scope'
+import { WorkspacePanel } from './features/workspace/WorkspacePanel'
 import { mergeRoomMessages, newestRoomMessage } from './room_state'
 import { MessageRow } from './MessageRow'
-import {
-  editableMessageText,
-  isPlainTextMessage,
-  messageVersion,
-  participantLabel,
-  replyPreview,
-} from './message_format'
+import { participantLabel } from './message_format'
+import { createMessageEditing } from './features/messaging/createMessageEditing'
+import { createRoomHistory } from './features/messaging/createRoomHistory'
+import { preserveHistoryAnchor, revealLocatedMessage } from './features/messaging/history_scroll'
+import { createAttachmentQueue } from './features/messaging/createAttachmentQueue'
+import { AttachmentQueueView } from './features/messaging/AttachmentQueueView'
+import { createUnread } from './features/messaging/createUnread'
 import { WsClient } from '../ws.js'
 import { refreshWsAccessToken } from '../ws_auth.js'
 import type { PendingDelivery } from '../delivery.js'
@@ -62,6 +67,8 @@ import {
 interface ChatShellProps {
   participant: Participant
   onLogout: () => Promise<void>
+  onToggleTheme?: () => void
+  onIdentityChanged?: (participant: Participant) => void
 }
 
 type SocketStatus = 'connecting' | 'online' | 'offline'
@@ -119,31 +126,21 @@ function normalizeReactionSummaries(value: unknown): ReactionSummary[] {
   })
 }
 
-function isUnknownEditOutcome(reason: unknown): boolean {
-  if (!reason || typeof reason !== 'object' || !('status' in reason)) return true
-  const status = Number((reason as { status?: unknown }).status)
-  return status === 0 || status >= 500
-}
-
-function isAuthSession(value: unknown): value is AuthSession {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const session = value as Record<string, unknown>
-  return typeof session.id === 'string'
-    && typeof session.participant_id === 'string'
-    && typeof session.token_prefix === 'string'
-    && (session.user_agent === undefined || session.user_agent === null
-      || typeof session.user_agent === 'string')
-    && typeof session.created_at === 'string'
-    && typeof session.last_seen_at === 'string'
-    && (session.revoked_at === undefined || session.revoked_at === null
-      || typeof session.revoked_at === 'string')
-}
-
 export function ChatShell(props: ChatShellProps): JSX.Element {
+  onCleanup(bindAccountScope(props.participant.id))
+  const [workspaceRevision, setWorkspaceRevision] = createSignal(0)
   const [rooms, setRooms] = createSignal<Room[]>([])
+  const [workspaceId, setWorkspaceId] = createSignal('')
+  const [participantNames, setParticipantNames] = createSignal<Record<string, string>>({})
+  const [draftsByRoom, setDraftsByRoom] = createSignal<Record<string, string>>({})
+  const [creatingRoom, setCreatingRoom] = createSignal(false)
   const [currentRoomId, setCurrentRoomId] = createSignal('')
+  const attachmentQueue = createAttachmentQueue({ currentRoomId, workspaceId })
   const [messagesByRoom, setMessagesByRoom] = createSignal<Record<string, Message[]>>({})
   const [replyToId, setReplyToId] = createSignal('')
+  const [threadId, setThreadId] = createSignal('')
+  const [locatedMessageId, setLocatedMessageId] = createSignal('')
+  const [threadDraftDirty, setThreadDraftDirty] = createSignal(false)
   const pendingByTempId = new Map<string, PendingDelivery>()
   const [pendingRevision, setPendingRevision] = createSignal(0)
   const messages = (): Message[] => {
@@ -157,18 +154,11 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const [newRoomName, setNewRoomName] = createSignal('')
   const [newRoomKind, setNewRoomKind] = createSignal<'group' | 'channel'>('group')
   const [loadingRooms, setLoadingRooms] = createSignal(true)
-  const [loadingMessages, setLoadingMessages] = createSignal(false)
   const [sending, setSending] = createSignal(false)
   const [socketStatus, setSocketStatus] = createSignal<SocketStatus>('connecting')
   const [error, setError] = createSignal('')
   const [showNewRoom, setShowNewRoom] = createSignal(false)
   const [canvasDraftDirty, setCanvasDraftDirty] = createSignal(false)
-  const [sessionPanelOpen, setSessionPanelOpen] = createSignal(false)
-  const [sessionRows, setSessionRows] = createSignal<AuthSession[] | null>(null)
-  const [sessionLoadState, setSessionLoadState] = createSignal<'idle' | 'loading' | 'loaded' | 'error'>('idle')
-  const [sessionLoadError, setSessionLoadError] = createSignal('')
-  const [sessionRevokeError, setSessionRevokeError] = createSignal('')
-  const [revokingOthers, setRevokingOthers] = createSignal(false)
   const [recallingMessages, setRecallingMessages] = createSignal<Record<string, boolean>>({})
   const [recallFeedback, setRecallFeedback] = createSignal<Record<string, RecallErrorNotice>>({})
   const [deletingMessages, setDeletingMessages] = createSignal<Record<string, boolean>>({})
@@ -176,18 +166,34 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const [reactionsByMessage, setReactionsByMessage] = createSignal<Record<string, ReactionSummary[]>>({})
   const [reacting, setReacting] = createSignal<Record<string, boolean>>({})
   const [reactionFeedback, setReactionFeedback] = createSignal<Record<string, string>>({})
-  const [editingMessageId, setEditingMessageId] = createSignal('')
-  const [editDraft, setEditDraft] = createSignal('')
-  const [editOriginal, setEditOriginal] = createSignal('')
-  const [editBaseVersion, setEditBaseVersion] = createSignal<number>()
-  const [editSaving, setEditSaving] = createSignal(false)
-  const [editError, setEditError] = createSignal('')
-  const [editConflict, setEditConflict] = createSignal<Message | null>(null)
+  const {
+    editingMessageId, editDraft, setEditDraft, editOriginal, editSaving, editError, editConflict,
+    hasUnsavedMessageEdit, clearMessageEdit, beginMessageEdit, loadLatestEditVersion,
+    rebaseEditOnLatestVersion, saveMessageEdit,
+  } = createMessageEditing({
+    participantId: props.participant.id,
+    currentRoomId,
+    mergeRoomMessage: (roomId, message) => mergeRoomMessage(roomId, message),
+    onLogout: () => props.onLogout(),
+  })
   const wsClient = new WsClient()
+  const unread = createUnread({
+    participantId: props.participant.id, currentRoomId,
+    messages: () => messagesByRoom()[currentRoomId()] ?? [],
+    subscribe: (event, callback) => wsClient.on(event === 'message' || event === 'open' ? event : `msg:${event}`, callback),
+  })
+  let messageScroll: HTMLElement | undefined
+  const {
+    loadingMessages, loadingOlder, canLoadOlder, olderError, loadMessages, loadOlder, reset: resetHistory,
+  } = createRoomHistory({
+    currentRoomId,
+    joinRoom: (roomId) => { setError(''); wsClient.joinRoom(roomId) },
+    ingest: (roomId, history) => ingestHistory(roomId, history),
+    beforePrepend: () => preserveHistoryAnchor(messageScroll, currentRoomId(), currentRoomId),
+    onError: (roomId, reason) => handleRoomReadError(roomId, reason),
+  })
   const unsubscribe: Array<() => void> = []
-  let messageLoadGeneration = 0
-  let sessionLoadGeneration = 0
-  let editGeneration = 0
+  let roomLoadGeneration = 0
   const reactionGenerations = new Map<string, number>()
   let disposeReliableDelivery: (() => void) | undefined
   let sendResetTimer: number | undefined
@@ -220,114 +226,103 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     if (roomId) wsClient.joinRoom(roomId)
   }
 
-  const loadRooms = async (): Promise<void> => {
+  const nameForParticipant = (id: string): string => id === props.participant.id
+    ? participantLabel(id, props.participant)
+    : participantNames()[id]?.trim() || participantLabel(id, props.participant)
+
+  const rememberMembers = (entries: DirectoryEntry[]): void => {
+    setParticipantNames((current) => ({
+      ...current,
+      ...Object.fromEntries(entries.map((entry) => [entry.participant_id, entry.display_name])),
+    }))
+  }
+
+  const activateRoom = (roomId: string): void => {
+    const previous = currentRoomId()
+    if (previous === roomId) return
+    if (previous) setDraftsByRoom((current) => ({ ...current, [previous]: draft() }))
+    setDraft(draftsByRoom()[roomId] ?? '')
+    setCurrentRoomId(roomId)
+    if (workspaceId()) saveScopePreference(props.participant.id, workspaceId(), roomId || undefined)
+  }
+
+  const loadRooms = async (preferredRoomId?: string): Promise<boolean> => {
+    const scope = workspaceId()
+    const generation = ++roomLoadGeneration
     setLoadingRooms(true)
-    try {
-      const result = await api.listRooms()
-      if (disposed) return
-      setRooms(Array.isArray(result) ? result : [])
-      if (!currentRoomId() && result[0]?.id) setCurrentRoomId(result[0].id)
-    } catch (reason) {
-      if (!disposed) setError(reason instanceof Error ? reason.message : '房间加载失败')
-    } finally {
-      if (!disposed) setLoadingRooms(false)
-    }
-  }
-
-  const loadSessions = async (): Promise<void> => {
-    if (disposed || !sessionPanelOpen()) return
-    const generation = ++sessionLoadGeneration
-    setSessionRows(null)
-    setSessionLoadError('')
-    setSessionRevokeError('')
-    setSessionLoadState('loading')
-    try {
-      const result: unknown = await api.listSessions()
-      if (disposed || !sessionPanelOpen() || generation !== sessionLoadGeneration) return
-      if (!Array.isArray(result) || !result.every(isAuthSession)) {
-        throw new Error('invalid session response')
-      }
-      setSessionRows(result)
-      setSessionLoadState('loaded')
-    } catch {
-      if (disposed || !sessionPanelOpen() || generation !== sessionLoadGeneration) return
-      setSessionRows(null)
-      setSessionLoadError('登录会话加载失败，请检查网络后重试。')
-      setSessionLoadState('error')
-    }
-  }
-
-  const setSessionPanelVisibility = (open: boolean): void => {
-    setSessionPanelOpen(open)
-    if (open) {
-      void loadSessions()
-      return
-    }
-    sessionLoadGeneration += 1
-    setSessionRows(null)
-    setSessionLoadError('')
-    setSessionRevokeError('')
-    setSessionLoadState('idle')
-  }
-
-  const canRevokeOthers = (): boolean => sessionLoadState() === 'loaded'
-    && (sessionRows()?.length ?? 0) >= 2
-    && Boolean(sessionStorage.refresh)
-    && !revokingOthers()
-    && sessionLoadState() !== 'loading'
-
-  const revokeOtherSessions = async (): Promise<void> => {
-    if (!canRevokeOthers() || !sessionPanelOpen()) return
-    if (!window.confirm('确定退出除当前设备外的所有登录会话吗？当前设备将保持登录。')) return
-    const refreshToken = sessionStorage.refresh
-    if (!refreshToken) {
-      setSessionRevokeError('无法读取当前登录凭据，请重新打开会话面板后重试。')
-      return
-    }
-    setSessionRevokeError('')
-    setRevokingOthers(true)
-    try {
-      await api.revokeOtherSessions(refreshToken)
-      if (!disposed && sessionPanelOpen()) await loadSessions()
-    } catch {
-      if (!disposed) setSessionRevokeError('退出其他设备失败，请稍后重试。')
-    } finally {
-      if (!disposed) setRevokingOthers(false)
-    }
-  }
-
-  const loadMessages = async (roomId: string): Promise<void> => {
-    const generation = ++messageLoadGeneration
-    setLoadingMessages(true)
     setError('')
-    wsClient.joinRoom(roomId)
     try {
-      const result = await api.listMessages(roomId)
-      if (generation !== messageLoadGeneration || roomId !== currentRoomId()) return
-      const history = Array.isArray(result) ? result.slice() : []
-      history.sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''))
-      for (const message of history) {
-        if (message.client_message_id) {
-          settlePendingMessage(message, message.client_message_id)
-        }
+      const result = scope ? await api.listRooms(scope) : await api.listRooms()
+      if (disposed || generation !== roomLoadGeneration || workspaceId() !== scope) return false
+      if (!Array.isArray(result) || !result.every((room) => room && typeof room.id === 'string'
+        && (!scope || room.workspace_id === scope))) throw new Error('房间响应格式或工作区归属无效')
+      const accessible = new Set(result.map((room) => room.id))
+      setMessagesByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => accessible.has(id))))
+      setDraftsByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => accessible.has(id))))
+      if (currentRoomId() && !accessible.has(currentRoomId())) {
+        resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
+        setCurrentRoomId(''); setDraft(''); setOnline([])
       }
-      setMessagesByRoom((current) => ({
-        ...current,
-        [roomId]: mergeRoomMessages(history, current[roomId] ?? []),
-      }))
-      if (history.length > 0) void refreshReactions(history.map((message) => message.id))
-      setOnline([])
+      setRooms(result)
+      const saved = readScopePreference(props.participant.id)
+      const desired = preferredRoomId ?? (currentRoomId() || (saved?.workspace_id === scope ? saved.room_id : undefined)) ?? ''
+      activateRoom(result.some((room) => room.id === desired) ? desired : result[0]?.id ?? '')
+      if (scope) saveScopePreference(props.participant.id, scope, currentRoomId() || undefined)
+      return !preferredRoomId || currentRoomId() === preferredRoomId
     } catch (reason) {
-      if (generation !== messageLoadGeneration || roomId !== currentRoomId()) return
-      setError(reason instanceof Error ? reason.message : '消息加载失败')
-    } finally {
-      if (generation === messageLoadGeneration && roomId === currentRoomId()) {
-        setLoadingMessages(false)
+      if (!disposed && generation === roomLoadGeneration && workspaceId() === scope) {
+        if (reason instanceof ApiError && (reason.status === 403 || reason.status === 404)) {
+          resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
+          setCurrentRoomId(''); setDraft(''); setDraftsByRoom({}); setRooms([])
+          setMessagesByRoom({}); setParticipantNames({}); setOnline([])
+        }
+        setError(reason instanceof Error ? reason.message : '房间加载失败')
       }
+      return false
+    } finally {
+      if (!disposed && generation === roomLoadGeneration) setLoadingRooms(false)
     }
+  }
+
+  const selectWorkspace = async (id: string, targetRoom?: Room, force = false): Promise<boolean> => {
+    if (disposed) return false
+    if (id === workspaceId() && (!targetRoom || targetRoom.id === currentRoomId())) return true
+    if (!force && (hasUnsavedChanges() || Boolean(draft().trim()))
+      && !window.confirm('切换工作区或私聊会离开未保存的 Canvas、编辑或发送草稿（含附件），是否继续？')) return false
+    clearMessageEdit()
+    cancelReply()
+    if (id !== workspaceId()) {
+      resetHistory()
+      setCurrentRoomId('')
+      setDraft('')
+      setDraftsByRoom({})
+      setMessagesByRoom({})
+      setParticipantNames({})
+      setRooms([])
+      setOnline([])
+      setWorkspaceId(id)
+    }
+    return loadRooms(targetRoom?.id)
+  }
+
+  const openDirectRoom = (room: Room): Promise<boolean> => {
+    if (!room.workspace_id) return Promise.resolve(false)
+    return selectWorkspace(room.workspace_id, room)
+  }
+
+  const ingestHistory = (roomId: string, history: Message[]): void => {
+    for (const message of history) {
+      if (message.client_message_id) settlePendingMessage(message, message.client_message_id)
+    }
+    setMessagesByRoom((current) => ({
+      ...current,
+      [roomId]: mergeRoomMessages(history, current[roomId] ?? []),
+    }))
+    if (history.length > 0) void refreshReactions(history.map((message) => message.id))
   }
 
   const mergeRoomMessage = (roomId: string, incoming: Message): void => {
+    if (incoming.room_id !== roomId || (workspaceId() && !rooms().some((room) => room.id === roomId))) return
     setMessagesByRoom((current) => {
       const roomMessages = current[roomId] ?? []
       const existing = roomMessages.find((message) => message.id === incoming.id)
@@ -646,142 +641,24 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     }
   }
 
-  const hasUnsavedMessageEdit = (): boolean => Boolean(
-    editingMessageId() && editDraft() !== editOriginal(),
-  )
-
+  const handleRoomReadError = (roomId: string, reason: unknown): void => {
+    setError(reason instanceof Error ? reason.message : '消息加载失败')
+    const status = Number((reason as { status?: unknown } | null)?.status)
+    if (![401, 403, 404].includes(status)) return
+    setMessagesByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
+    setDraftsByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
+    setRooms((current) => current.filter((room) => room.id !== roomId))
+    if (currentRoomId() === roomId) { resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear(); setCurrentRoomId(''); setDraft(''); setThreadId(''); setOnline([]) }
+    if (status === 401) void props.onLogout()
+  }
   const hasUnsavedChanges = (): boolean => canvasDraftDirty()
-    || hasUnsavedMessageEdit() || Boolean(replyToId())
+    || threadDraftDirty() || hasUnsavedMessageEdit() || Boolean(replyToId()) || attachmentQueue.items().length > 0
 
-  const clearMessageEdit = (): void => {
-    editGeneration += 1
-    setEditingMessageId('')
-    setEditDraft('')
-    setEditOriginal('')
-    setEditBaseVersion(undefined)
-    setEditSaving(false)
-    setEditError('')
-    setEditConflict(null)
-  }
-
-  const beginMessageEdit = (message: Message): void => {
-    if (message.room_id !== currentRoomId() || message.sender_id !== props.participant.id
-      || message.deleted_at || message.recalled_at || !isPlainTextMessage(message)
-      || editSaving()) return
-    if (editingMessageId() && editingMessageId() !== message.id) {
-      if (hasUnsavedMessageEdit()
-        && !window.confirm('放弃另一条消息尚未保存的编辑草稿吗？')) return
-      clearMessageEdit()
-    }
-    editGeneration += 1
-    const text = editableMessageText(message)
-    setEditingMessageId(message.id)
-    setEditDraft(text)
-    setEditOriginal(text)
-    setEditBaseVersion(messageVersion(message))
-    setEditSaving(false)
-    setEditError('')
-    setEditConflict(null)
-  }
-
-  const loadLatestEditVersion = (latest: Message): void => {
-    if (latest.id !== editingMessageId()
-      || !window.confirm('载入服务器最新版本会放弃当前编辑草稿，继续吗？')) return
-    const text = editableMessageText(latest)
-    setEditDraft(text)
-    setEditOriginal(text)
-    setEditBaseVersion(messageVersion(latest))
-    setEditConflict(null)
-    setEditError('')
-  }
-
-  const rebaseEditOnLatestVersion = (latest: Message): void => {
-    if (latest.id !== editingMessageId()
-      || !window.confirm('将用当前草稿覆盖其他设备的最新修改，继续吗？')) return
-    setEditOriginal(editableMessageText(latest))
-    setEditBaseVersion(messageVersion(latest))
-    setEditConflict(null)
-    setEditError('')
-  }
-
-  const saveMessageEdit = async (event: Event, message: Message): Promise<void> => {
-    event.preventDefault()
-    if (editSaving() || editingMessageId() !== message.id) return
-    const roomId = message.room_id
-    const text = editDraft()
-    if (!text.trim()) {
-      setEditError('消息内容不能为空。')
-      return
-    }
-    if (text === editOriginal()) {
-      clearMessageEdit()
-      return
-    }
-    if (message.deleted_at || message.recalled_at) {
-      setEditError('这条消息已删除或撤回，不能继续编辑；草稿仍保留。')
-      return
-    }
-    const baseVersion = editBaseVersion()
-    const editToken = editGeneration
-    const blocks = [{ type: 'text', content: text }]
-    const isCurrentEdit = (): boolean => editGeneration === editToken
-      && editingMessageId() === message.id
-    setEditSaving(true)
-    setEditError('')
-    try {
-      const updated = await api.editMessage(message.id, blocks, baseVersion)
-      if (disposed) return
-      if (updated.id !== message.id || updated.room_id !== roomId
-        || (baseVersion !== undefined && messageVersion(updated) !== undefined
-          && messageVersion(updated)! <= baseVersion)) {
-        throw new Error('服务器返回了无效的编辑结果')
-      }
-      mergeRoomMessage(roomId, updated)
-      if (isCurrentEdit()) clearMessageEdit()
-    } catch (reason) {
-      if (disposed) return
-      if ((reason as { status?: unknown } | null)?.status === 401) {
-        await props.onLogout()
-        return
-      }
-      const status = Number((reason as { status?: unknown } | null)?.status)
-      if (status === 409 || isUnknownEditOutcome(reason)) {
-        try {
-          const latest = await api.getMessage(message.id)
-          if (disposed || latest.id !== message.id || latest.room_id !== roomId) return
-          mergeRoomMessage(roomId, latest)
-          if (!isCurrentEdit()) return
-          const latestVersion = messageVersion(latest)
-          const advanced = baseVersion === undefined
-            ? editableMessageText(latest) === text
-            : latestVersion !== undefined && latestVersion > baseVersion
-          if (advanced && editableMessageText(latest) === text) {
-            clearMessageEdit()
-            return
-          }
-          if ((latest.deleted_at || latest.recalled_at)
-            || (baseVersion !== undefined && latestVersion !== undefined
-              && latestVersion > baseVersion)) {
-            setEditConflict(latest)
-            setEditError(latest.deleted_at || latest.recalled_at
-              ? '这条消息已删除或撤回；本地草稿仍保留，无法提交。'
-              : '消息已在其他设备修改；本地草稿仍保留，请选择如何处理。')
-            return
-          }
-        } catch (refreshReason) {
-          if (isCurrentEdit()) {
-            const detail = refreshReason instanceof Error ? refreshReason.message : '无法加载最新消息'
-            setEditError(`编辑结果无法确认，草稿已保留。${detail}`)
-          }
-          return
-        }
-      }
-      if (isCurrentEdit()) {
-        setEditError(reason instanceof Error ? reason.message : '消息编辑失败，请重试。')
-      }
-    } finally {
-      if (isCurrentEdit()) setEditSaving(false)
-    }
+  createEffect(() => { void currentRoomId(); setThreadId(''); setLocatedMessageId('') })
+  const openThread = (message: Message): void => {
+    if (message.room_id !== currentRoomId() || message.delivery_status || message.deleted_at || message.recalled_at) return
+    if (threadDraftDirty() && !window.confirm('切换线程会丢弃尚未发送的线程草稿，是否继续？')) return
+    setThreadId(message.id)
   }
 
   const handleFrame = (frame: ServerFrame): void => {
@@ -843,29 +720,50 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const selectRoom = (roomId: string): void => {
     if (roomId === currentRoomId()) return
     if (hasUnsavedChanges()
-      && !window.confirm('切换房间会离开未保存的 Canvas、消息编辑草稿或回复上下文，是否继续？')) return
+      && !window.confirm('切换房间会离开未保存的 Canvas、消息编辑草稿、附件或回复上下文，是否继续？')) return
     clearMessageEdit()
     cancelReply()
-    setCurrentRoomId(roomId)
+    activateRoom(roomId)
+  }
+
+  const locateMessage = async (messageId: string, stillActive: () => boolean = () => true): Promise<boolean> => {
+    const roomId = currentRoomId()
+    const message = await api.getMessage(messageId)
+    if (disposed || !stillActive() || currentRoomId() !== roomId || message?.room_id !== roomId
+      || message.id !== messageId || message.deleted_at || message.recalled_at || !Array.isArray(message.blocks)) return false
+    mergeRoomMessage(roomId, message)
+    setLocatedMessageId(messageId)
+    return revealLocatedMessage(() => messageScroll, messageId, () => !disposed && stillActive() && currentRoomId() === roomId)
   }
 
   const createRoom = async (event: Event): Promise<void> => {
     event.preventDefault()
+    const scope = workspaceId()
+    const name = newRoomName().trim()
+    if (creatingRoom()) return
+    if (!scope || !name || new TextEncoder().encode(name).length > 128) {
+      setError('请先选择工作区，并输入不超过 128 UTF-8 字节的房间名称。')
+      return
+    }
+    setCreatingRoom(true)
     try {
-      const room = await api.createRoom(newRoomKind(), newRoomName())
-      if (disposed) return
+      const room = await api.createRoom(newRoomKind(), name, scope)
+      if (disposed || scope !== workspaceId()) return
+      if (!room || typeof room.id !== 'string' || room.workspace_id !== scope) throw new Error('新房间工作区归属无效')
       const shouldSelect = !hasUnsavedChanges()
         || window.confirm('新房间已创建。切换过去会离开未保存的 Canvas、消息编辑草稿或回复上下文，是否继续？')
-      setRooms((current) => [...current, room])
+      setRooms((current) => [...current.filter((item) => item.id !== room.id), room])
       setNewRoomName('')
       setShowNewRoom(false)
       if (shouldSelect) {
         clearMessageEdit()
         cancelReply()
-        setCurrentRoomId(room.id)
+        activateRoom(room.id)
       }
     } catch (reason) {
-      if (!disposed) setError(reason instanceof Error ? reason.message : '创建房间失败')
+      if (!disposed && scope === workspaceId()) setError(reason instanceof Error ? reason.message : '创建房间失败')
+    } finally {
+      if (!disposed) setCreatingRoom(false)
     }
   }
 
@@ -879,17 +777,16 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     await props.onLogout()
   }
 
-  const sendMessage = (event: Event): void => {
-    event.preventDefault()
-    const roomId = currentRoomId()
-    const text = draft().trim()
-    if (!roomId || !text || sending()) return
+  const queueMessage = (roomId: string, blocks: MessageBlock[], replyTo: string | null): boolean => {
+    if (disposed || roomId !== currentRoomId()) return false
+    if (blocks.some((block) => block.type === 'text' && typeof block.content === 'string' && new TextEncoder().encode(block.content).length > 8192)) {
+      setError('每段消息文本不能超过 8192 UTF-8 字节；尚未发送，请缩短内容。')
+      return false
+    }
     if (pendingByTempId.size >= 50) {
       setError('待发送消息队列已满；请检查连接并处理失败消息后重试。')
-      return
+      return false
     }
-    const blocks: MessageBlock[] = [{ type: 'text', content: text }]
-    const replyTo = replyToId() || null
     const accepted = sendOptimistically(
       (clientMessageId) => wsClient.sendMessage(roomId, blocks, replyTo, clientMessageId),
       (delivery) => {
@@ -899,13 +796,33 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       },
       { kind: 'blocks', roomId, blocks, replyTo },
     )
-    if (!accepted) {
-      setError('实时连接尚未建立，消息未发送。')
-      return
-    }
-    setError('')
+    if (!accepted) setError('实时连接尚未建立，消息未发送。')
+    else setError('')
+    return !!accepted
+  }
+  const sendThreadReply = (text: string, rootId: string): boolean => {
+    const root = messages().find((message) => message.id === rootId)
+    if (!root || root.reply_to || root.deleted_at || root.recalled_at || !text.trim() || text.length > 8000) return false
+    return queueMessage(currentRoomId(), [{ type: 'text', content: text.trim() }], rootId)
+  }
+  const openNotificationMessage = createNotificationNavigation({
+    roomId: currentRoomId, workspaceId, disposed: () => disposed,
+    select: (workspace, room) => selectWorkspace(workspace, { id: room, workspace_id: workspace }),
+    selected: () => setWorkspaceRevision((revision) => revision + 1), locate: locateMessage,
+  })
+
+  const sendMessage = (event: Event): void => {
+    event.preventDefault()
+    const roomId = currentRoomId()
+    const text = draft().trim()
+    if (!roomId || (!text && attachmentQueue.items().length === 0) || sending() || !attachmentQueue.allReady()) return
+    const blocks: MessageBlock[] = [
+      ...(text ? [{ type: 'text', content: text }] : []), ...attachmentQueue.blocks(),
+    ]
+    if (!queueMessage(roomId, blocks, replyToId() || null)) return
     setSending(true)
     setDraft('')
+    attachmentQueue.clear()
     cancelReply()
     if (sendResetTimer !== undefined) window.clearTimeout(sendResetTimer)
     sendResetTimer = window.setTimeout(() => {
@@ -943,8 +860,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
 
   onCleanup(() => {
     disposed = true
-    messageLoadGeneration += 1
-    sessionLoadGeneration += 1
+    roomLoadGeneration += 1
     if (sendResetTimer !== undefined) window.clearTimeout(sendResetTimer)
     for (const off of unsubscribe) off()
     disposeReliableDelivery?.()
@@ -974,51 +890,12 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
             {socketStatus() === 'online' ? '实时在线' : socketStatus() === 'connecting' ? '连接中' : '重连中'}
           </IrisBadge>
           <IrisAvatar name={props.participant.display_name ?? props.participant.email ?? 'A'} size={30} />
-          <IrisDialog open={sessionPanelOpen()} onOpenChange={setSessionPanelVisibility}>
-            <IrisDialogTrigger class="session-trigger">登录会话</IrisDialogTrigger>
-            <IrisDialogContent class="session-dialog">
-              <IrisDialogTitle>登录会话</IrisDialogTitle>
-              <IrisDialogDescription>查看当前账户的活跃登录设备。退出其他设备不会结束当前会话。</IrisDialogDescription>
-              <Show when={sessionRevokeError()}>
-                <div class="session-error" role="alert">{sessionRevokeError()}</div>
-              </Show>
-              <Show when={sessionLoadState() === 'loading'}>
-                <div class="session-state" role="status"><IrisSpinner size="sm" />正在加载登录会话…</div>
-              </Show>
-              <Show when={sessionLoadState() === 'error'}>
-                <div class="session-error" role="alert">
-                  <span>{sessionLoadError()}</span>
-                  <IrisButton class="session-retry" variant="outline" size="sm" onClick={() => void loadSessions()}>
-                    重试
-                  </IrisButton>
-                </div>
-              </Show>
-              <Show when={sessionLoadState() === 'loaded'}>
-                <Show when={(sessionRows()?.length ?? 0) > 0} fallback={<p class="session-state">当前没有活跃登录会话。</p>}>
-                  <ul class="session-list">
-                    <For each={sessionRows() ?? []}>
-                      {(session) => (
-                        <li class="session-row">
-                          <strong>{session.user_agent?.trim() || '未记录设备信息'}</strong>
-                          <span>最近活动：<time datetime={session.last_seen_at}>{session.last_seen_at}</time></span>
-                        </li>
-                      )}
-                    </For>
-                  </ul>
-                </Show>
-              </Show>
-              <div class="session-actions">
-                <IrisButton
-                  variant="outline"
-                  disabled={!canRevokeOthers() || sessionLoadState() === 'loading' || revokingOthers()}
-                  onClick={() => void revokeOtherSessions()}
-                >
-                  {revokingOthers() ? '正在退出其他设备…' : '退出其他设备'}
-                </IrisButton>
-                <IrisDialogClose class="session-close">关闭</IrisDialogClose>
-              </div>
-            </IrisDialogContent>
-          </IrisDialog>
+          <SessionPanel />
+          <NotificationPanel participantId={props.participant.id} onOpenMessage={openNotificationMessage}
+            subscribe={(event, callback) => wsClient.on(event === 'notify' ? 'msg:notify' : event, callback)} />
+          <SecurityPanel onChanged={() => setWorkspaceRevision((value) => value + 1)} />
+          <ProfilePanel participant={props.participant} onIdentityChanged={(identity) => props.onIdentityChanged?.(identity)} />
+          <Show when={props.onToggleTheme}><IrisButton variant="ghost" size="sm" onClick={() => props.onToggleTheme?.()}>切换明暗主题</IrisButton></Show>
           <IrisButton variant="ghost" size="sm" onClick={() => void logoutManually()}>
             退出
           </IrisButton>
@@ -1027,14 +904,20 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
 
       <div class="chat-layout">
         <aside class="room-sidebar">
+          <WorkspacePanel participantId={props.participant.id} workspaceId={workspaceId} refreshRevision={workspaceRevision()}
+            currentRoom={selectedRoom()} onSelectWorkspace={(id, force) => selectWorkspace(id, undefined, force)}
+            onOpenRoom={openDirectRoom} onMembers={rememberMembers} />
           <div class="sidebar-heading">
             <div>
               <span class="eyebrow">WORKSPACE</span>
               <h2>房间</h2>
             </div>
-            <IrisButton variant="outline" size="sm" aria-label="新建房间" onClick={() => setShowNewRoom(!showNewRoom())}>
-              <IrisIcon name="plus" size={16} />
-            </IrisButton>
+            <div class="feature-actions">
+              <IrisButton variant="ghost" size="sm" disabled={loadingRooms()} onClick={() => void loadRooms()}>刷新房间</IrisButton>
+              <IrisButton variant="outline" size="sm" aria-label="新建房间" onClick={() => setShowNewRoom(!showNewRoom())}>
+                <IrisIcon name="plus" size={16} />
+              </IrisButton>
+            </div>
           </div>
 
           <Show when={showNewRoom()}>
@@ -1049,7 +932,9 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                 <option value="group">群组</option>
                 <option value="channel">频道</option>
               </select>
-              <IrisButton type="submit" size="sm" variant="solid">创建</IrisButton>
+              <IrisButton type="submit" size="sm" variant="solid" disabled={creatingRoom() || !workspaceId() || !newRoomName().trim()}>
+                {creatingRoom() ? '创建中…' : '创建'}
+              </IrisButton>
             </form>
           </Show>
 
@@ -1069,6 +954,9 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                         <strong>{roomLabel(room)}</strong>
                         <small>{room.kind ?? 'group'}</small>
                       </span>
+                      <Show when={(unread.counts().get(room.id) ?? 0) > 0}>
+                        <IrisBadge tone="primary" variant="subtle">{unread.counts().get(room.id)}</IrisBadge>
+                      </Show>
                     </button>
                   )}
                 </For>
@@ -1078,17 +966,14 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
         </aside>
 
         <main class="conversation">
+          <Show when={error() && !selectedRoom()}><IrisAlert tone="danger" class="inline-alert">{error()}</IrisAlert></Show>
           <Show when={selectedRoom()} fallback={<div class="empty-state">选择一个房间开始聊天</div>}>
             {(room) => (
               <>
-                <header class="conversation-header">
-                  <div>
-                    <span class="eyebrow">{room().kind ?? 'ROOM'}</span>
-                    <h1>{roomLabel(room())}</h1>
-                    <p>{room().topic ?? '与团队实时交流'}</p>
-                  </div>
-                  <span class="room-id">{room().id.slice(0, 12)}…</span>
-                </header>
+                <ConversationHeader room={room()} participantId={props.participant.id} onLocate={locateMessage} onAccessLost={handleRoomReadError}
+                  subscribe={(event, callback) => wsClient.on(event === 'open' ? event : `msg:${event}`, callback)}
+                  readDisabled={unread.reading() || !unread.latestServerMessage()} onRead={() => void unread.markRead()}
+                  readNotice={unread.notice()} readError={unread.error()} />
 
                 <Show when={error()}>
                   <IrisAlert tone="danger" class="inline-alert">{error()}</IrisAlert>
@@ -1110,7 +995,12 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                   onDraftStateChange={setCanvasDraftDirty}
                 />
 
-                <section class="message-scroll" aria-live="polite">
+                <section ref={messageScroll} class="message-scroll" aria-live="polite">
+                  <Show when={canLoadOlder()}>
+                    <IrisButton type="button" size="sm" variant="outline" disabled={loadingOlder()}
+                      onClick={() => void loadOlder()}>{loadingOlder() ? '正在加载历史…' : '加载更早消息'}</IrisButton>
+                  </Show>
+                  <Show when={olderError()}><p class="feature-error" role="alert">{olderError()}</p></Show>
                   <Show when={!loadingMessages()} fallback={<div class="empty-state"><IrisSpinner /></div>}>
                     <Show when={messages().length > 0} fallback={<div class="empty-state">暂无消息，发起第一条消息吧。</div>}>
                       <For each={messages()}>
@@ -1118,6 +1008,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                           <MessageRow
                             message={message}
                             participant={props.participant}
+                            participantName={nameForParticipant}
                             isEditing={() => editingMessageId() === message.id}
                             editDraft={editDraft}
                             editOriginal={editOriginal}
@@ -1148,6 +1039,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                             onRecall={(target) => void recallMessage(target)}
                             onDelete={(target) => void deleteMessage(target)}
                             onBeginReply={beginReply}
+                            onOpenThread={openThread}
+                            located={message.id === locatedMessageId()}
                             onToggleReaction={(target, emoji) => void toggleReaction(target, emoji)}
                             onRetryDelivery={(clientMessageId) => { retryPendingMessage(clientMessageId) }}
                             onEditDraftChange={setEditDraft}
@@ -1162,43 +1055,10 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                   </Show>
                 </section>
 
-                <form class="composer" onSubmit={sendMessage}>
-                  <Show when={replyToId()}>
-                    <div class="composer-reply-context" role="status">
-                      <div>
-                        <strong>
-                          {replyTarget()
-                            ? `回复 ${participantLabel(replyTarget()!.sender_id, props.participant)}`
-                            : '回复消息'}:
-                        </strong>
-                        <span>{replyPreview(replyTarget(), replyToId())}</span>
-                      </div>
-                      <IrisButton
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        aria-label="取消回复"
-                        onClick={cancelReply}
-                      >取消</IrisButton>
-                    </div>
-                  </Show>
-                  <textarea
-                    value={draft()}
-                    rows="2"
-                    maxlength="8000"
-                    placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-                    onInput={(event) => setDraft(event.currentTarget.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey) {
-                        event.preventDefault()
-                        event.currentTarget.form?.requestSubmit()
-                      }
-                    }}
-                  />
-                  <IrisButton type="submit" variant="solid" disabled={!draft().trim() || sending()}>
-                    发送
-                  </IrisButton>
-                </form>
+                <AttachmentQueueView queue={attachmentQueue} disabled={!workspaceId() || !currentRoomId()} />
+                <MessageComposer draft={draft} replyId={replyToId} replyTarget={replyTarget} participantName={nameForParticipant}
+                  disabled={(!draft().trim() && attachmentQueue.items().length === 0) || sending() || !attachmentQueue.allReady()}
+                  onChange={setDraft} onSubmit={sendMessage} onCancelReply={cancelReply} />
               </>
             )}
           </Show>
@@ -1215,11 +1075,17 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
           <Show when={online().length > 0} fallback={<p class="muted">加入房间后显示在线成员</p>}>
             <ul class="presence-list">
               <For each={online()}>
-                {(id) => <li><span class="online-dot" />{participantLabel(id, props.participant)}</li>}
+                {(id) => <li><span class="online-dot" />{nameForParticipant(id)}</li>}
               </For>
             </ul>
           </Show>
         </aside>
+        <ThreadPanel roomId={currentRoomId} selectedId={threadId} messages={messages} ingest={(room, rows) => {
+          if (room === currentRoomId()) ingestHistory(room, rows)
+        }} participantName={nameForParticipant} onClose={() => setThreadId('')} onSend={sendThreadReply}
+          onRetry={retryPendingMessage} onDraftChange={setThreadDraftDirty}
+          onAccessLost={(status) => handleRoomReadError(currentRoomId(), new ApiError(status, null, '房间访问权限已变化，已清理显示缓存。'))}
+          subscribe={(event, callback) => wsClient.on(event, callback)} />
       </div>
     </div>
   )

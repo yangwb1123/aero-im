@@ -2,9 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'solid-js/web'
 import { ChatShell } from '../src/ChatShell'
+import { ApiError } from '../src/api'
 import { canvasCreateIntentStorageKey } from '../src/canvas_create_intents.js'
 
 const mockApi = vi.hoisted(() => ({
+  listWorkspaces: vi.fn(),
+  unreadSummary: vi.fn(),
   listRooms: vi.fn(),
   listSessions: vi.fn(),
   revokeOtherSessions: vi.fn(),
@@ -26,7 +29,8 @@ const mockApi = vi.hoisted(() => ({
 
 const mockSession = vi.hoisted(() => ({ refresh: null as string | null, clear: vi.fn() }))
 
-vi.mock('../src/api', () => ({
+vi.mock('../src/api', async () => ({
+  ...(await vi.importActual<typeof import('../src/api')>('../src/api')),
   api: mockApi,
   messageText: (message: { blocks?: Array<{ type?: string; content?: string }> }) => (
     (message.blocks ?? []).map((block) => block.content ?? '').join('')
@@ -219,6 +223,8 @@ describe('ChatShell collaborative Canvas integration', () => {
     }
     FakeWebSocket.instances = []
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    mockApi.listWorkspaces.mockResolvedValue([])
+    mockApi.unreadSummary.mockResolvedValue({ rooms: [] })
     mockApi.listRooms.mockResolvedValue([roomA])
     mockApi.listSessions.mockResolvedValue([])
     mockApi.revokeOtherSessions.mockResolvedValue({ revoked_count: 1 })
@@ -1391,5 +1397,28 @@ describe('ChatShell collaborative Canvas integration', () => {
     expect(mounted.container.querySelector<HTMLTextAreaElement>('[aria-label="Canvas 正文"]')?.value)
       .toBe('Second Canvas saved')
     expect(mounted.container.querySelector('.canvas-save-status')?.textContent).toContain('已保存')
+  })
+
+  it('clears displayed private history when an authoritative room refresh loses workspace access', async () => {
+    mockApi.listMessages.mockResolvedValue([message('private-id', roomA.id, 'Private refresh fixture')])
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.textContent?.includes('Private refresh fixture') === true, 'private history')
+    mockApi.listRooms.mockRejectedValue(new ApiError(403, null, 'workspace access revoked'))
+    const refresh = [...mounted.container.querySelectorAll<HTMLButtonElement>('button')].find((value) => value.textContent?.trim() === '刷新房间')!
+    refresh.click()
+    await waitFor(() => mounted!.container.querySelector('.conversation-header') === null, 'lost-access cache cleanup')
+    expect(mounted.container.textContent).not.toContain('Private refresh fixture')
+    expect(mounted.container.textContent).toContain('workspace access revoked')
+  })
+
+  it('drops a removed room and its history when the refreshed accessible list is empty', async () => {
+    mockApi.listMessages.mockResolvedValue([message('private-id', roomA.id, 'Removed room fixture')])
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.textContent?.includes('Removed room fixture') === true, 'private room')
+    mockApi.listRooms.mockResolvedValue([])
+    const refresh = [...mounted.container.querySelectorAll<HTMLButtonElement>('button')].find((value) => value.textContent?.trim() === '刷新房间')!
+    refresh.click()
+    await waitFor(() => mounted!.container.querySelector('.conversation-header') === null, 'removed-room cleanup')
+    expect(mounted.container.textContent).not.toContain('Removed room fixture')
   })
 })

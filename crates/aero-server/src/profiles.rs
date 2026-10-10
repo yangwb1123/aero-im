@@ -80,6 +80,8 @@ fn empty_profile(participant: ParticipantId) -> serde_json::Value {
         "timezone": serde_json::Value::Null,
         "phone": serde_json::Value::Null,
         "status_text": serde_json::Value::Null,
+        "status_emoji": serde_json::Value::Null,
+        "status_expires_at": serde_json::Value::Null,
         "updated_at": serde_json::Value::Null,
     })
 }
@@ -243,6 +245,28 @@ async fn patch_profile_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_profile_has_the_complete_nullable_status_contract() {
+        let participant = ParticipantId::new();
+        let value = empty_profile(participant);
+        assert_eq!(
+            value["participant_id"],
+            serde_json::to_value(participant).unwrap()
+        );
+        for field in [
+            "title",
+            "pronouns",
+            "timezone",
+            "phone",
+            "status_text",
+            "status_emoji",
+            "status_expires_at",
+            "updated_at",
+        ] {
+            assert!(value.get(field).is_some_and(serde_json::Value::is_null));
+        }
+    }
 
     #[test]
     fn normalize_field_trims_blanks_and_caps_length() {

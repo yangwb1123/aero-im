@@ -17,9 +17,11 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 
 mod action_item_batch;
+mod create;
 pub use action_item_batch::{
     ActionItemBatchError, MAX_ACTION_ITEM_BATCH_KEY_LEN, MAX_ACTION_ITEM_BATCH_SIZE,
 };
+pub use create::NewTask;
 
 /// Task status: a freshly created, not-yet-started task.
 pub const STATUS_OPEN: &str = "open";
@@ -93,6 +95,8 @@ pub enum TaskWriteError {
     AssigneeNotMember,
     #[error("source message does not belong to the task room")]
     SourceMessageNotInRoom,
+    #[error("creation key was reused with different task input")]
+    IdempotencyConflict,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -183,6 +187,7 @@ async fn source_message_is_visible_in_room(
            WHERE id = $1
              AND room_id = $2
              AND deleted_at IS NULL
+             AND recalled_at IS NULL
              AND (expires_at IS NULL OR expires_at > now())
            FOR SHARE",
     )
@@ -228,38 +233,19 @@ impl TaskRepo {
         source_message: Option<MessageId>,
         due_at: Option<time::OffsetDateTime>,
     ) -> Result<TaskId, TaskWriteError> {
-        let mut tx = self.pool.begin().await?;
-        if !is_effective_room_member(&mut tx, room, creator).await? {
-            return Err(TaskWriteError::ActorNotMember);
-        }
-        if let Some(assignee) = assignee {
-            if !is_effective_room_member(&mut tx, room, assignee).await? {
-                return Err(TaskWriteError::AssigneeNotMember);
-            }
-        }
-        if let Some(source_message) = source_message {
-            if !source_message_is_visible_in_room(&mut tx, room, source_message).await? {
-                return Err(TaskWriteError::SourceMessageNotInRoom);
-            }
-        }
-
-        let id = TaskId::new();
-        sqlx::query(
-            r"INSERT INTO tasks
-                  (id, room_id, creator_id, assignee_id, title, source_message_id, due_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        self.create_idempotent(
+            NewTask {
+                room,
+                creator,
+                title,
+                assignee,
+                source_message,
+                due_at,
+            },
+            None,
         )
-        .bind(id.to_uuid())
-        .bind(room.to_uuid())
-        .bind(creator.to_uuid())
-        .bind(assignee.map(|a| a.to_uuid()))
-        .bind(title)
-        .bind(source_message.map(|m| m.to_uuid()))
-        .bind(due_at)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(id)
+        .await
+        .map(|(id, _)| id)
     }
 
     /// Fetch one task by id, or `None` if no such row exists. Not scoped — the
@@ -291,7 +277,8 @@ impl TaskRepo {
                FROM tasks
               WHERE room_id = $1
                 AND ($2::text IS NULL OR status = $2)
-              ORDER BY created_at DESC, id DESC"
+              ORDER BY created_at DESC, id DESC
+              LIMIT 100"
         );
         let rows = sqlx::query_as::<_, Row>(&sql)
             .bind(room.to_uuid())
@@ -347,7 +334,8 @@ impl TaskRepo {
               ORDER BY (task.status = 'done') ASC,
                        task.due_at ASC NULLS LAST,
                        task.created_at DESC,
-                       task.id DESC"
+                       task.id DESC
+              LIMIT 200"
         );
         let rows = sqlx::query_as::<_, Row>(&sql)
             .bind(assignee.to_uuid())

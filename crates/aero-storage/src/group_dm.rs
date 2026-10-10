@@ -138,6 +138,7 @@ impl GroupDmRepo {
             .into_iter()
             .map(|(id, name, created_by, created_at)| Room {
                 id: RoomId::from_uuid(id),
+                workspace_id: workspace,
                 kind: RoomKind::Group,
                 name,
                 created_by: ParticipantId::from_uuid(created_by),
@@ -259,6 +260,7 @@ impl GroupDmRepo {
 
         let room = Room {
             id: RoomId::new(),
+            workspace_id: workspace,
             kind: RoomKind::Group,
             name: None,
             created_by: creator,
@@ -533,6 +535,7 @@ async fn claim_exact_room_in_tx(
 
         return Ok(Some(Room {
             id: RoomId::from_uuid(candidate_id),
+            workspace_id: workspace,
             kind: RoomKind::Group,
             name,
             created_by: ParticipantId::from_uuid(created_by),

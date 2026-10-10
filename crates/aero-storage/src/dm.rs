@@ -222,6 +222,7 @@ impl DmRepo {
             tx.commit().await?;
             return Ok(Room {
                 id: RoomId::from_uuid(id),
+                workspace_id: workspace,
                 kind: RoomKind::Direct,
                 name,
                 created_by: ParticipantId::from_uuid(created_by),
@@ -231,6 +232,7 @@ impl DmRepo {
 
         let room = Room {
             id: RoomId::new(),
+            workspace_id: workspace,
             kind: RoomKind::Direct,
             name: None,
             created_by: a,

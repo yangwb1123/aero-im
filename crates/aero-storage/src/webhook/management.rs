@@ -9,6 +9,8 @@ pub enum WebhookWriteError {
     NotFound,
     #[error("direct and group-DM membership is fixed")]
     FixedMembership,
+    #[error("webhook creation key input changed")]
+    IdempotencyConflict,
     #[error("webhook actor no longer has room or workspace access")]
     Forbidden,
     #[error(transparent)]
@@ -36,6 +38,9 @@ pub(super) async fn lock_actor_room_access(
     actor: ParticipantId,
     expected_workspace: Option<uuid::Uuid>,
 ) -> Result<LockedWebhookRoom, WebhookWriteError> {
+    // Membership-changing hooks must enter the global governance order BEFORE
+    // any explicit workspace/room/member locks, not via a later statement trigger.
+    crate::ownership::lock_membership_governance(tx).await?;
     // Resolve the immutable tenant edge without a row lock so the transaction
     // can acquire the workspace fence before any room lock.
     let resolved = sqlx::query_as::<_, (String, bool, uuid::Uuid)>(
@@ -121,10 +126,30 @@ impl WebhookRepo {
         label: Option<&str>,
         created_by: ParticipantId,
     ) -> Result<WebhookId, WebhookWriteError> {
+        self.create_outgoing_idempotent(room, url, secret, events, label, created_by, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_outgoing_idempotent(
+        &self,
+        room: RoomId,
+        url: &str,
+        secret: &str,
+        events: &[String],
+        label: Option<&str>,
+        created_by: ParticipantId,
+        key: Option<uuid::Uuid>,
+    ) -> Result<(WebhookId, bool), WebhookWriteError> {
+        let receipt = super::creation_receipt::outgoing(room, created_by, url, events, label, key)?;
         let id = WebhookId::new();
         let mut tx = self.pool.begin().await?;
-        lock_actor_room_access(&mut tx, room, created_by, None).await?;
-
+        let locked = lock_actor_room_access(&mut tx, room, created_by, None).await?;
+        if let Some(id) = super::creation_receipt::replay(receipt.as_ref(), &mut tx).await? {
+            tx.commit().await?;
+            return Ok((id, false));
+        }
         sqlx::query(
             r"INSERT INTO outgoing_webhooks (id, room_id, url, secret, events, label, created_by)
                VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -138,6 +163,36 @@ impl WebhookRepo {
         .bind(created_by.to_uuid())
         .execute(&mut *tx)
         .await?;
+        super::creation_receipt::remember(receipt.as_ref(), &mut tx, id).await?;
+        crate::AuditRepo::append_in_tx(
+            &mut tx,
+            aero_common::WorkspaceId::from_uuid(locked.workspace_id),
+            Some(created_by),
+            "webhook.outgoing.created",
+            Some(&id.to_string()),
+            serde_json::json!({"room_id": room, "events": events}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok((id, true))
+    }
+
+    /// Recheck authority and an existing intent before doing registration DNS
+    /// again. No signing secret is read or exposed on this path.
+    pub async fn existing_outgoing_creation(
+        &self,
+        room: RoomId,
+        url: &str,
+        events: &[String],
+        label: Option<&str>,
+        actor: ParticipantId,
+        key: uuid::Uuid,
+    ) -> Result<Option<WebhookId>, WebhookWriteError> {
+        let receipt =
+            super::creation_receipt::outgoing(room, actor, url, events, label, Some(key))?;
+        let mut tx = self.pool.begin().await?;
+        lock_actor_room_access(&mut tx, room, actor, None).await?;
+        let id = super::creation_receipt::replay(receipt.as_ref(), &mut tx).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -167,8 +222,8 @@ impl WebhookRepo {
         let room = RoomId::from_uuid(resolved.0);
         lock_actor_room_access(&mut tx, room, actor, Some(resolved.1)).await?;
 
-        let locked_room = sqlx::query_scalar::<_, uuid::Uuid>(
-            "SELECT room_id
+        let (locked_room, was_revoked) = sqlx::query_as::<_, (uuid::Uuid, bool)>(
+            "SELECT room_id, revoked_at IS NOT NULL
                FROM outgoing_webhooks
               WHERE id = $1
               FOR UPDATE",
@@ -189,6 +244,17 @@ impl WebhookRepo {
         .bind(id.to_uuid())
         .execute(&mut *tx)
         .await?;
+        if !was_revoked {
+            crate::AuditRepo::append_in_tx(
+                &mut tx,
+                aero_common::WorkspaceId::from_uuid(resolved.1),
+                Some(actor),
+                "webhook.outgoing.revoked",
+                Some(&id.to_string()),
+                serde_json::json!({"room_id": room}),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(room)
     }

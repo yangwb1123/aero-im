@@ -20,7 +20,7 @@
 use std::str::FromStr;
 
 use aero_auth::AuthUser;
-use aero_common::{Error as AeroError, Message, MessageId};
+use aero_common::{Error as AeroError, Message, MessageId, WorkspaceId};
 use aero_storage::MessageRepo;
 use axum::{
     extract::{Path, Query, State},
@@ -76,9 +76,11 @@ fn context_response_value(
     target: &Message,
     messages: &[Message],
     has_more: bool,
+    workspace_id: WorkspaceId,
 ) -> serde_json::Value {
     serde_json::json!({
         "target": target,
+        "workspace_id": workspace_id,
         "messages": messages,
         "has_more": has_more,
     })
@@ -111,6 +113,13 @@ async fn message_context(
     // Workspace + room membership guard (read-only; `ImService` is not mutated).
     s.im.assert_room_access(auth.participant_id, target.room_id)
         .await?;
+    // Tenant context for cross-workspace navigation is authoritative room data.
+    // It must not be inferred from the current page or notification payload.
+    let workspace = s
+        .rooms
+        .room_workspace(target.room_id)
+        .await?
+        .ok_or_else(|| AeroError::NotFound("room".into()))?;
     let half_window = q.window.unwrap_or(DEFAULT_WINDOW);
     let consistency = context_consistency(q.consistency.as_deref())?;
     let read_repo = MessageRepo::new(s.query_router.repo_pool(consistency));
@@ -135,7 +144,9 @@ async fn message_context(
         }
         Err(error) => return Err(AeroError::from(error).into()),
     };
-    Ok(Json(context_response_value(&target, &messages, has_more)))
+    Ok(Json(context_response_value(
+        &target, &messages, has_more, workspace,
+    )))
 }
 
 #[cfg(test)]
@@ -208,7 +219,13 @@ mod tests {
     fn context_response_keeps_messages_as_an_array_and_exposes_has_more() {
         let target = message(None, None);
         let context = message(None, None);
-        let value = context_response_value(&target, std::slice::from_ref(&context), true);
+        let workspace = WorkspaceId::new();
+        let value =
+            context_response_value(&target, std::slice::from_ref(&context), true, workspace);
+        assert_eq!(
+            value["workspace_id"],
+            serde_json::to_value(workspace).unwrap()
+        );
 
         assert!(value["messages"].is_array());
         assert_eq!(value["messages"].as_array().map(Vec::len), Some(1));

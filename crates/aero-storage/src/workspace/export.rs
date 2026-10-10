@@ -108,6 +108,7 @@ impl WorkspaceRepo {
         for (rid, kind, rname, by, at) in room_rows {
             let room = Room {
                 id: RoomId::from_uuid(rid),
+                workspace_id: workspace,
                 kind: room_kind_of(&kind),
                 name: rname,
                 created_by: ParticipantId::from_uuid(by),

@@ -180,6 +180,7 @@ impl RoomRepo {
 
         Ok(Room {
             id,
+            workspace_id: workspace,
             kind,
             name,
             created_by: creator,

@@ -1,0 +1,12 @@
+.collaboration-dialog { width: min(760px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; }
+.collaboration-dialog section { border-top: 1px solid var(--iris-border); margin-top: 1rem; padding-top: .75rem; }
+.collaboration-dialog p, .collaboration-dialog strong { overflow-wrap: anywhere; }
+.collaboration-form { display: grid; gap: .6rem; }
+.collaboration-dialog label { display: grid; gap: .3rem; }
+.collaboration-dialog label:has(input[type="checkbox"]), .collaboration-dialog .poll-option { display: flex; gap: .6rem; align-items: center; }
+.collaboration-dialog input[type="datetime-local"], .collaboration-dialog select { max-width: 100%; padding: .4rem; background: var(--iris-surface); color: var(--iris-foreground); border: 1px solid var(--iris-border); }
+.collaboration-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .6rem; }
+.collaboration-list { list-style: none; padding: 0; display: grid; gap: .6rem; }
+.collaboration-list li { border: 1px solid var(--iris-border); border-radius: .4rem; padding: .6rem; display: grid; gap: .4rem; }
+.collaboration-text { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; padding: .6rem; border: 1px solid var(--iris-border); }
+.poll-option span:last-child { margin-left: auto; white-space: nowrap; }

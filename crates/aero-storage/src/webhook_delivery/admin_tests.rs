@@ -362,3 +362,82 @@ async fn webhook_delivery_identity_is_immutable_but_delete_cascade_is_preserved(
         "0210 UPDATE guards must preserve the historical delete cascade"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL"]
+async fn requeue_operation_receipt_never_requeues_a_later_dead_generation() {
+    let pool = pool();
+    let repo = WebhookDeliveryRepo::new(pool.clone());
+    let scope = scope(&pool).await;
+    let dead = dead_delivery(&repo, scope, "ui-stable-requeue").await;
+    let key = uuid::Uuid::new_v4();
+    repo.requeue_idempotent(dead.id, scope.owner, Some(key))
+        .await
+        .unwrap();
+    let later = uuid::Uuid::new_v4();
+    sqlx::query("UPDATE webhook_delivery_log SET status = 'dead', claim_token = $2, next_attempt_at = NULL, updated_at = now() WHERE id = $1")
+        .bind(dead.id.to_uuid()).bind(later).execute(&pool).await.unwrap();
+    repo.requeue_idempotent(dead.id, scope.owner, Some(key))
+        .await
+        .unwrap();
+    let original = repo.get(dead.id).await.unwrap().unwrap();
+    assert_eq!(original.status, "dead");
+    assert_eq!(original.claim_token, later);
+    assert_eq!(audit_count(&pool, scope.workspace, dead.id).await, 1);
+    let other = dead_delivery(&repo, scope, "ui-key-conflict").await;
+    assert!(matches!(
+        repo.requeue_idempotent(other.id, scope.owner, Some(key))
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    repo.requeue_idempotent(dead.id, scope.owner, Some(uuid::Uuid::new_v4()))
+        .await
+        .unwrap();
+    assert_eq!(audit_count(&pool, scope.workspace, dead.id).await, 2);
+    sqlx::query("UPDATE outgoing_webhooks SET revoked_at = now() WHERE id = $1")
+        .bind(scope.webhook.to_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.requeue_idempotent(dead.id, scope.owner, Some(key))
+            .await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL"]
+async fn delivery_keysets_are_metadata_only_bounded_and_apply_the_dead_filter() {
+    let pool = pool();
+    let repo = WebhookDeliveryRepo::new(pool.clone());
+    let scope = scope(&pool).await;
+    for n in 0..3 {
+        dead_delivery(&repo, scope, &format!("ui-log-{n}")).await;
+    }
+    record_claim(&repo, scope.webhook, "ui-pending-log").await;
+    let first = repo
+        .list_page_authorized(scope.webhook, scope.owner, None, true, 2)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|row| row.status == "dead"));
+    let second = repo
+        .list_page_authorized(scope.webhook, scope.owner, Some(first[1].id), true, 2)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(second[0].id < first[1].id);
+    let value = serde_json::to_value(&first).unwrap();
+    for row in value.as_array().unwrap() {
+        for private in ["request_body", "request_headers", "claim_token", "secret"] {
+            assert!(row.get(private).is_none());
+        }
+    }
+    let member = add_member(&pool, scope.workspace).await;
+    assert!(matches!(
+        repo.list_page_authorized(scope.webhook, member, None, true, 2)
+            .await,
+        Err(Error::Forbidden(_))
+    ));
+}

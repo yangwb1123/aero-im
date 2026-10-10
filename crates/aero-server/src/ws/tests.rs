@@ -91,6 +91,7 @@ fn authoritative_count_prefers_redis_then_falls_back() {
 fn room_with_id(id: RoomId) -> Room {
     Room {
         id,
+        workspace_id: aero_common::WorkspaceId::new(),
         kind: RoomKind::Group,
         name: None,
         created_by: ParticipantId::new(),

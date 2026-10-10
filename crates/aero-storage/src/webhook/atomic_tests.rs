@@ -61,6 +61,9 @@ async fn fixture(pool: &PgPool) -> (RoomId, ParticipantId) {
         .expect("insert actor");
     let workspace = WorkspaceId::new();
     let mut tx = pool.begin().await.expect("begin fixture transaction");
+    crate::ownership::lock_membership_governance(&mut tx)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO workspaces (id, name, slug, created_by)
          VALUES ($1, 'Webhook Atomic Test', $2, $3)",
@@ -446,6 +449,9 @@ async fn webhook_incoming_create_locks_workspace_before_room() {
     let token_hash = hash_token(&format!("create-lock-order-{actor}"));
 
     let mut governance = pool.begin().await.unwrap();
+    crate::ownership::lock_membership_governance(&mut governance)
+        .await
+        .unwrap();
     sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(workspace_id)
         .execute(&mut *governance)
@@ -507,6 +513,9 @@ async fn webhook_incoming_revoke_locks_workspace_before_hook() {
     let repo = WebhookRepo::new(tagged_pool(&application_name).await);
 
     let mut governance = pool.begin().await.unwrap();
+    crate::ownership::lock_membership_governance(&mut governance)
+        .await
+        .unwrap();
     sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(workspace_id)
         .execute(&mut *governance)

@@ -23,6 +23,9 @@ pub enum ActionItemBatchError {
     /// The caller attempted to persist more than the bounded batch size.
     #[error("action-item batch exceeds the maximum size")]
     TooManyItems,
+    /// A user-confirmed list must stay immutable for this key.
+    #[error("confirmed task batch key was reused with different titles")]
+    IdempotencyConflict,
     /// `PostgreSQL` rejected or could not complete the atomic batch transaction.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -48,6 +51,32 @@ impl TaskRepo {
         creator: ParticipantId,
         idempotency_key: &str,
         titles: &[String],
+    ) -> Result<Vec<TaskId>, ActionItemBatchError> {
+        self.create_batch(room, creator, idempotency_key, titles, None)
+            .await
+    }
+
+    /// Persist exactly the user-confirmed titles, without calling a provider.
+    /// Unlike legacy AI output replay, a different title list is a conflict.
+    pub async fn create_confirmed_task_batch(
+        &self,
+        room: RoomId,
+        creator: ParticipantId,
+        idempotency_key: &str,
+        titles: &[String],
+    ) -> Result<Vec<TaskId>, ActionItemBatchError> {
+        let fingerprint = crate::collaboration_create_receipt::fingerprint(&titles)?;
+        self.create_batch(room, creator, idempotency_key, titles, Some(&fingerprint))
+            .await
+    }
+
+    async fn create_batch(
+        &self,
+        room: RoomId,
+        creator: ParticipantId,
+        idempotency_key: &str,
+        titles: &[String],
+        fingerprint: Option<&str>,
     ) -> Result<Vec<TaskId>, ActionItemBatchError> {
         if titles.len() > MAX_ACTION_ITEM_BATCH_SIZE {
             return Err(ActionItemBatchError::TooManyItems);
@@ -82,8 +111,8 @@ impl TaskRepo {
             .execute(&mut *tx)
             .await?;
 
-        let existing = sqlx::query_scalar::<_, Vec<uuid::Uuid>>(
-            r"SELECT task_ids
+        let existing = sqlx::query_as::<_, (Vec<uuid::Uuid>, Option<String>)>(
+            r"SELECT task_ids, request_fingerprint
                 FROM task_action_item_batches
                WHERE participant_id = $1
                  AND room_id = $2
@@ -95,7 +124,12 @@ impl TaskRepo {
         .bind(&idempotency_key_digest)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(task_ids) = existing {
+        if let Some((task_ids, original_fingerprint)) = existing {
+            if (fingerprint.is_some() || original_fingerprint.is_some())
+                && original_fingerprint.as_deref() != fingerprint
+            {
+                return Err(ActionItemBatchError::IdempotencyConflict);
+            }
             tx.commit().await?;
             return Ok(task_ids.into_iter().map(TaskId::from_uuid).collect());
         }
@@ -104,13 +138,14 @@ impl TaskRepo {
             (0..titles.len()).map(|_| TaskId::new().to_uuid()).collect();
         sqlx::query(
             r"INSERT INTO task_action_item_batches
-                  (participant_id, room_id, idempotency_key, task_ids)
-               VALUES ($1, $2, $3, $4)",
+                  (participant_id, room_id, idempotency_key, task_ids, request_fingerprint)
+               VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(creator.to_uuid())
         .bind(room.to_uuid())
         .bind(&idempotency_key_digest)
         .bind(&task_ids)
+        .bind(fingerprint)
         .execute(&mut *tx)
         .await?;
 

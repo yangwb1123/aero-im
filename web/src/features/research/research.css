@@ -1,0 +1,7 @@
+.research-dialog { width: min(720px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; }
+.research-dialog section { border-top: 1px solid var(--iris-border); padding-top: .8rem; margin-top: .8rem; }
+.research-results { list-style: none; padding: 0; display: grid; gap: .7rem; }
+.research-results li { border: 1px solid var(--iris-border); padding: .6rem; border-radius: .4rem; }
+.research-results p, .research-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.research-text { font: inherit; padding: .7rem; border: 1px solid var(--iris-border); }
+.message-row.located-message { outline: 2px solid var(--iris-primary); outline-offset: 4px; }

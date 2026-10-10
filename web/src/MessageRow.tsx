@@ -1,6 +1,7 @@
 import { For, Show, type Accessor, type JSX } from 'solid-js'
 import { IrisAlert, IrisAvatar, IrisButton } from '@iris-ui-kit/solid'
 import type { Message, Participant, ReactionSummary } from './api'
+import { MessageBlocks } from './features/messaging/MessageBlocks'
 import {
   editableMessageText,
   isPlainTextMessage,
@@ -14,6 +15,7 @@ import {
 export interface MessageRowProps {
   message: Message
   participant: Participant
+  participantName?: (id: string) => string
   isEditing: Accessor<boolean>
   editDraft: Accessor<string>
   editOriginal: Accessor<string>
@@ -35,6 +37,8 @@ export interface MessageRowProps {
   onRecall: (message: Message) => void
   onDelete: (message: Message) => void
   onBeginReply: (message: Message) => void
+  onOpenThread?: (message: Message) => void
+  located?: boolean
   onToggleReaction: (message: Message, emoji: string) => void
   onRetryDelivery: (clientMessageId: string) => void
   onEditDraftChange: (value: string) => void
@@ -46,13 +50,15 @@ export interface MessageRowProps {
 
 export function MessageRow(props: MessageRowProps): JSX.Element {
   const message = (): Message => props.message
+  const senderName = (): string => props.participantName?.(message().sender_id)
+    ?? participantLabel(message().sender_id, props.participant)
 
   return (
-    <article class="message-row" classList={{ mine: message().sender_id === props.participant.id }}>
-      <IrisAvatar name={participantLabel(message().sender_id, props.participant)} size={32} />
+    <article class="message-row" data-message-id={message().id} classList={{ mine: message().sender_id === props.participant.id, 'located-message': props.located }}>
+      <IrisAvatar name={senderName()} size={32} />
       <div class="message-body">
         <div class="message-meta">
-          <strong>{participantLabel(message().sender_id, props.participant)}</strong>
+          <strong>{senderName()}</strong>
           <time>{messageTime(message().created_at)}</time>
         </div>
         <Show when={props.deliveryStatus()}>
@@ -103,7 +109,7 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
                   when={!message().deleted_at && !message().recalled_at}
                   fallback={<em>{message().deleted_at ? '消息已删除' : '消息已撤回'}</em>}
                 >
-                  {messageText(message()) || '[非文本消息]'}
+                  <MessageBlocks blocks={message().blocks} participantName={props.participantName} />
                 </Show>
               </div>
               <Show when={!message().deleted_at && !message().recalled_at && !props.deliveryStatus()}>
@@ -116,6 +122,8 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
                     aria-label={`回复消息 ${message().id}`}
                     onClick={() => props.onBeginReply(message())}
                   >回复</IrisButton>
+                  <Show when={props.onOpenThread}><IrisButton type="button" variant="ghost" size="sm" aria-label={`查看线程 ${message().id}`}
+                    onClick={() => props.onOpenThread?.(message())}>查看线程</IrisButton></Show>
                 </div>
               </Show>
               <Show when={message().sender_id === props.participant.id

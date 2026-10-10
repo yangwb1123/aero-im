@@ -1,0 +1,10 @@
+.thread-dialog { width: min(740px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; }
+.thread-root, .thread-replies li, .thread-pending { padding: .6rem; border: 1px solid var(--iris-border); border-radius: .4rem; overflow-wrap: anywhere; }
+.thread-root { background: var(--iris-surface); }
+.thread-replies { list-style: none; padding: 0; display: grid; gap: .6rem; }
+.thread-replies header { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+.thread-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .6rem; align-items: center; }
+.thread-actions select, .thread-composer textarea { color: var(--iris-foreground); background: var(--iris-background); border: 1px solid var(--iris-border); padding: .4rem; max-width: 100%; }
+.thread-composer { margin-top: .8rem; display: grid; gap: .5rem; }
+.thread-composer label { display: grid; gap: .3rem; }
+.thread-composer textarea { width: 100%; box-sizing: border-box; resize: vertical; }

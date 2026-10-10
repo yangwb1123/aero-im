@@ -1,15 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
+import { loadProductionApi as loadSolidApi } from './test-support/load_solid_api.js';
 import { appendCanvasOperationWithRetry } from './src/canvas_submission.js';
-
-async function loadSolidApi() {
-  const source = await readFile(new URL('./src/api.ts', import.meta.url), 'utf8');
-  const compiled = await transform(source, { loader: 'ts', format: 'esm' });
-  const url = `data:text/javascript;base64,${globalThis.Buffer.from(compiled.code).toString('base64')}`;
-  return import(url);
-}
 
 function response(body = {}, { ok = true, status = 200 } = {}) {
   return {

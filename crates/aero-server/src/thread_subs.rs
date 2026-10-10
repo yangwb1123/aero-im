@@ -36,7 +36,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/messages/:id/follow",
-            put(follow_thread).delete(unfollow_thread),
+            get(get_follow).put(follow_thread).delete(unfollow_thread),
         )
         .route(
             "/api/me/followed-threads",
@@ -65,6 +65,25 @@ fn repo(s: &AppState) -> ThreadSubscriptionRepo {
 
 fn parse_message(s: &str) -> Result<MessageId, AeroError> {
     MessageId::from_str(s.trim()).map_err(|e| AeroError::Invalid(format!("message id: {e}")))
+}
+
+/// `GET /api/messages/:id/follow` — only the caller's current follow state.
+/// Read under the same live-root/effective-access fence as follow mutations.
+async fn get_follow(
+    State(s): State<AppState>,
+    auth: AuthUser,
+    Path(id_str): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let message = parse_message(&id_str)?;
+    let room = repo(&s)
+        .message_room(message)
+        .await?
+        .ok_or_else(|| AeroError::NotFound("thread".into()))?;
+    s.im.assert_room_access(auth.participant_id, room).await?;
+    let following = repo(&s)
+        .is_subscribed_authorized(auth.participant_id, message)
+        .await?;
+    Ok(Json(serde_json::json!({ "following": following })))
 }
 
 /// `PUT /api/messages/:id/follow` — follow the thread rooted at this message so

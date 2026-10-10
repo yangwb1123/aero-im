@@ -207,6 +207,9 @@ fn map_batch_error(error: ActionItemBatchError) -> AeroError {
         ActionItemBatchError::TooManyItems => AeroError::Invalid(format!(
             "at most {MAX_ACTION_ITEM_BATCH_SIZE} action items may be persisted"
         )),
+        ActionItemBatchError::IdempotencyConflict => {
+            AeroError::Conflict("confirmed task batch input changed".into())
+        }
         ActionItemBatchError::Database(error) => AeroError::from(error),
     }
 }

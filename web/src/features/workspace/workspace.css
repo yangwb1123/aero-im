@@ -1,0 +1,32 @@
+.member-list { list-style: none; padding: 0; display: grid; gap: .6rem; }
+.member-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: .6rem; border: 1px solid var(--iris-border); }
+.member-list li > div { flex: 1 1 180px; min-width: 0; }
+.member-list small, .member-list span { display: block; overflow-wrap: anywhere; }
+.member-list select { min-width: 0; margin-left: .4rem; padding: .4rem; background: var(--iris-surface); color: inherit; border: 1px solid var(--iris-border); }
+.invitation-list { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.invitation-list li { display: grid; gap: .4rem; padding: .6rem; border: 1px solid var(--iris-border); overflow-wrap: anywhere; }
+.workspace-controls { display: grid; gap: .6rem; padding: 0 1rem 1rem; }
+.workspace-label { display: grid; gap: .3rem; font-size: .8rem; color: var(--iris-muted); }
+.workspace-label select { width: 100%; min-width: 0; padding: .5rem; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-sm, .5rem); background: var(--iris-surface); color: var(--iris-foreground); }
+.workspace-trigger { padding: .5rem; text-align: left; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-sm, .5rem); background: transparent; color: inherit; cursor: pointer; }
+.workspace-trigger:focus-visible, .workspace-controls select:focus-visible { outline: 2px solid var(--iris-primary); outline-offset: 2px; }
+.workspace-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; }
+.workspace-section { padding: 1rem 0; border-top: 1px solid var(--iris-border); }
+.workspace-section h3 { margin: 0 0 .5rem; font-size: 1rem; }
+.workspace-form { display: flex; flex-wrap: wrap; gap: .5rem; margin: .7rem 0; }
+.workspace-form > :not(button) { flex: 1 1 180px; min-width: 0; }
+.feature-error { color: var(--iris-danger, #b91c1c); overflow-wrap: anywhere; }
+.feature-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.directory-list { display: grid; gap: .5rem; margin: .5rem 0; padding: 0; list-style: none; }
+.directory-list li { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; border-bottom: 1px solid var(--iris-border); padding: .5rem 0; }
+.directory-list li > div { flex: 1 1 150px; min-width: 0; }
+.directory-list strong, .directory-list small { display: block; overflow-wrap: anywhere; }
+.directory-list small { color: var(--iris-muted); }
+.invitation-result { display: grid; gap: .5rem; margin-top: .8rem; }
+.invitation-result label { display: grid; gap: .3rem; }
+.invitation-result textarea { width: 100%; resize: vertical; overflow-wrap: anywhere; background: var(--iris-surface); color: inherit; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-sm, .5rem); padding: .5rem; }
+@media (max-width: 720px) {
+  .workspace-dialog { width: calc(100vw - 1rem); max-height: 90dvh; }
+  .workspace-form { flex-direction: column; }
+  .workspace-form > :not(button) { flex-basis: auto; }
+}

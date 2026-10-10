@@ -21,6 +21,7 @@ pub mod cache;
 pub mod call;
 pub mod call_transcript;
 pub mod channel_section;
+mod collaboration_create_receipt;
 pub mod consumer_event_receipt;
 pub mod db;
 #[cfg(test)]

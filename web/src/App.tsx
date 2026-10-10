@@ -1,4 +1,4 @@
-import { createSignal, onMount, Show, type JSX } from 'solid-js'
+import { createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js'
 import {
   IrisAlert,
   IrisAvatar,
@@ -246,6 +246,8 @@ export function App(): JSX.Element {
   const [bootError, setBootError] = createSignal('')
   // null until /api/auth/config answers; 'local' keeps the password form.
   const [loginPage, setLoginPage] = createSignal<'snaplink' | 'local' | null>(null)
+  let bootGeneration = 0
+  let disposed = false
 
   const discardSession = (): void => {
     sessionStorage.clear()
@@ -274,6 +276,8 @@ export function App(): JSX.Element {
    * retry instead of silently signing the user out.
    */
   const runBoot = async (): Promise<void> => {
+    const generation = ++bootGeneration
+    const current = (): boolean => !disposed && generation === bootGeneration
     setBooting(true)
     setBootError('')
     try {
@@ -288,7 +292,7 @@ export function App(): JSX.Element {
         if (!(reason instanceof ApiError) || reason.status !== 401) throw reason
         // No refresh token means there is nothing left to recover with.
         if (!sessionStorage.refresh) {
-          discardSession()
+          if (current()) discardSession()
           return
         }
         try {
@@ -296,14 +300,14 @@ export function App(): JSX.Element {
         } catch {
           // Rotation failed or answered with an unusable session: the honest
           // state is the login surface.
-          discardSession()
+          if (current()) discardSession()
           return
         }
         try {
           identity = await api.me()
         } catch (retryReason) {
           if (retryReason instanceof ApiError && retryReason.status === 401) {
-            discardSession()
+            if (current()) discardSession()
             return
           }
           // The session was just rotated and is valid; a transport failure here
@@ -311,33 +315,55 @@ export function App(): JSX.Element {
           throw retryReason
         }
       }
-      setParticipant(identity)
+      if (current()) setParticipant(identity)
     } catch (reason) {
-      setBootError(reason instanceof ApiError
+      if (current()) setBootError(reason instanceof ApiError
         ? reason.message
         : '会话恢复失败，请重试。')
     } finally {
-      setBooting(false)
+      if (current()) setBooting(false)
     }
   }
 
+  const storageChanged = (event: StorageEvent): void => {
+    if (event.key !== null && !['aero_pid', 'aero_token'].includes(event.key)) return
+    if (!sessionStorage.token) {
+      bootGeneration += 1
+      setParticipant(null)
+      setBootError('')
+      setBooting(false)
+      return
+    }
+    if (sessionStorage.participantId !== participant()?.id) {
+      setParticipant(null) // Unmount caches and close the old account's socket first.
+      void runBoot()
+    }
+  }
   onMount(() => {
+    window.addEventListener('storage', storageChanged)
     void runBoot()
+  })
+  onCleanup(() => {
+    disposed = true
+    bootGeneration += 1
+    window.removeEventListener('storage', storageChanged)
   })
 
   const enter = (session: SessionResponse): void => {
+    bootGeneration += 1
     sessionStorage.set(session)
     setParticipant(session.participant)
   }
 
   const logout = async (): Promise<void> => {
+    const refresh = sessionStorage.refresh
+    const participantId = sessionStorage.participantId
     try {
       await api.logout()
     } catch {
       // The local session is still cleared even if the remote revoke is down.
     }
-    sessionStorage.clear()
-    setParticipant(null)
+    if (sessionStorage.refresh === refresh && sessionStorage.participantId === participantId) discardSession()
   }
 
   const authSurface = (): JSX.Element => (
@@ -372,7 +398,9 @@ export function App(): JSX.Element {
             }
           >
             <Show when={participant()} fallback={authSurface()}>
-              {(current) => <ChatShell participant={current()} onLogout={logout} />}
+              {(current) => <ChatShell participant={current()} onLogout={logout}
+                onIdentityChanged={(updated) => setParticipant((previous) => previous?.id === updated.id ? updated : previous)}
+                onToggleTheme={() => skinEngine.setSkin(skinEngine.current().id === 'dark' ? 'light' : 'dark')} />}
             </Show>
           </Show>
         </Show>

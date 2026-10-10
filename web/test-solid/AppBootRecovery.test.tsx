@@ -25,7 +25,9 @@ const mockSession = vi.hoisted(() => ({
 // itself is covered against the production module in `web/solid_api.test.js`.
 const mockRotate = vi.hoisted(() => vi.fn())
 
-vi.mock('../src/ChatShell', () => ({ ChatShell: () => <div data-testid="chat-shell" /> }))
+vi.mock('../src/ChatShell', () => ({
+  ChatShell: (props: { participant: { id: string } }) => <div data-testid="chat-shell" data-participant-id={props.participant.id} />,
+}))
 
 vi.mock('../src/api', async () => {
   const actual = await vi.importActual<typeof import('../src/api')>('../src/api')
@@ -240,6 +242,45 @@ describe('Solid boot session recovery', () => {
     await waitFor(() => mounted!.container.querySelector('form.auth-form') !== null, 'the login form')
     expect(mockApi.me).not.toHaveBeenCalled()
     expect(mockApi.authConfig).toHaveBeenCalledTimes(1)
+    expectLoginSurface(mounted.container)
+  })
+
+  it('unmounts the previous account before restoring a storage-triggered account switch', async () => {
+    mounted = mountApp()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="chat-shell"]') !== null, 'first account')
+    let finish!: (value: typeof participant) => void
+    mockApi.me.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    mockSession.participantId = 'participant-2'
+    mockSession.token = 'access-other'
+    window.dispatchEvent(new StorageEvent('storage', { key: 'aero_pid', newValue: 'participant-2' }))
+    expect(mounted.container.querySelector('[data-testid="chat-shell"]')).toBeNull()
+    finish({ ...participant, id: 'participant-2' })
+    await flushPromises()
+    expect(mounted.container.querySelector('[data-testid="chat-shell"]')?.getAttribute('data-participant-id')).toBe('participant-2')
+  })
+
+  it('does not let a late boot result resurrect the old account after a storage switch', async () => {
+    let oldResult!: (value: typeof participant) => void
+    mockApi.me.mockReturnValueOnce(new Promise((resolve) => { oldResult = resolve }))
+      .mockResolvedValueOnce({ ...participant, id: 'participant-2' })
+    mounted = mountApp()
+    mockSession.participantId = 'participant-2'
+    mockSession.token = 'access-other'
+    window.dispatchEvent(new StorageEvent('storage', { key: 'aero_pid', newValue: 'participant-2' }))
+    await flushPromises()
+    oldResult(participant)
+    await flushPromises()
+    expect(mounted.container.querySelector('[data-testid="chat-shell"]')?.getAttribute('data-participant-id')).toBe('participant-2')
+    expect(mockSession.clear).not.toHaveBeenCalled()
+  })
+
+  it('clears the chat surface immediately after another tab logs out', async () => {
+    mounted = mountApp()
+    await flushPromises()
+    mockSession.token = null
+    mockSession.participantId = null
+    window.dispatchEvent(new StorageEvent('storage', { key: 'aero_token', newValue: null }))
+    await flushPromises()
     expectLoginSurface(mounted.container)
   })
 })

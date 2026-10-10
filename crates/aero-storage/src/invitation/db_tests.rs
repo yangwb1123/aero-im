@@ -73,6 +73,73 @@ async fn membership_role(
 
 #[tokio::test]
 #[ignore = "requires live Postgres"]
+async fn invitation_pages_are_bounded_tenant_scoped_and_recheck_current_authority() {
+    let p = pool();
+    let repo = InvitationRepo::new(p.clone());
+    let owner = new_participant(&p).await;
+    let admin = new_participant(&p).await;
+    let ws = new_workspace(&p, owner).await;
+    let other = new_workspace(&p, owner).await;
+    sqlx::query("INSERT INTO workspace_members (workspace_id, participant_id, role) VALUES ($1, $2, 'admin')")
+        .bind(ws.to_uuid()).bind(admin.to_uuid()).execute(&p).await.unwrap();
+    for _ in 0..3 {
+        repo.create_authorized(
+            ws,
+            &hash_token(&generate_token()),
+            None,
+            WorkspaceRole::Member,
+            owner,
+            Some(1),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    repo.create_authorized(
+        other,
+        &hash_token(&generate_token()),
+        None,
+        WorkspaceRole::Member,
+        owner,
+        Some(1),
+        None,
+    )
+    .await
+    .unwrap();
+    let first = repo.list_page_authorized(ws, admin, None, 2).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|row| row.workspace_id == ws));
+    assert!(first[0].id.to_uuid() > first[1].id.to_uuid());
+    let second = repo
+        .list_page_authorized(ws, admin, Some(first[1].id), 2)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(second[0].id.to_uuid() < first[1].id.to_uuid());
+    assert_eq!(
+        repo.list_page_authorized(ws, admin, None, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    repo.revoke_authorized(first[0].id, owner).await.unwrap();
+    let refreshed = repo.list_page_authorized(ws, admin, None, 2).await.unwrap();
+    assert_eq!(refreshed[0].id, first[0].id);
+    assert!(refreshed[0].revoked_at.is_some());
+    let value = serde_json::to_value(&refreshed).unwrap();
+    assert!(value[0].get("token").is_none() && value[0].get("token_hash").is_none());
+    assert!(repo
+        .list_page_authorized(other, admin, None, 2)
+        .await
+        .is_err());
+    sqlx::query("UPDATE workspace_members SET role = 'member' WHERE workspace_id = $1 AND participant_id = $2")
+        .bind(ws.to_uuid()).bind(admin.to_uuid()).execute(&p).await.unwrap();
+    assert!(repo.list_page_authorized(ws, admin, None, 2).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires live Postgres"]
 async fn invitation_accept_is_atomic_idempotent_and_respects_removal() {
     let p = pool();
     let repo = InvitationRepo::new(p.clone());

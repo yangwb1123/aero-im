@@ -26,6 +26,23 @@ impl WebhookRepo {
         label: Option<&str>,
         created_by: ParticipantId,
     ) -> Result<IncomingWebhookIds, WebhookWriteError> {
+        self.create_incoming_idempotent(room, bot_name, token_hash, label, created_by, None)
+            .await
+            .map(|(ids, _)| ids)
+    }
+
+    /// A replay returns only the original IDs. A newly generated token hash must
+    /// never replace the original credential, even after revocation.
+    pub async fn create_incoming_idempotent(
+        &self,
+        room: RoomId,
+        bot_name: &str,
+        token_hash: &str,
+        label: Option<&str>,
+        created_by: ParticipantId,
+        key: Option<uuid::Uuid>,
+    ) -> Result<(IncomingWebhookIds, bool), WebhookWriteError> {
+        let receipt = super::creation_receipt::incoming(room, created_by, bot_name, label, key)?;
         let bot_id = ParticipantId::new();
         let webhook_id = WebhookId::new();
         let created_at = time::OffsetDateTime::now_utc();
@@ -36,6 +53,24 @@ impl WebhookRepo {
             return Err(WebhookWriteError::FixedMembership);
         }
 
+        if let Some(id) = super::creation_receipt::replay(receipt.as_ref(), &mut tx).await? {
+            let bot = sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT bot_id FROM incoming_webhooks WHERE id = $1 AND room_id = $2",
+            )
+            .bind(id.to_uuid())
+            .bind(room.to_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(WebhookWriteError::NotFound)?;
+            tx.commit().await?;
+            return Ok((
+                IncomingWebhookIds {
+                    bot_id: ParticipantId::from_uuid(bot),
+                    webhook_id: id,
+                },
+                false,
+            ));
+        }
         sqlx::query(
             r"INSERT INTO participants
                  (id, kind, display_name, avatar_url, created_by, created_at)
@@ -82,8 +117,18 @@ impl WebhookRepo {
         .bind(created_by.to_uuid())
         .execute(&mut *tx)
         .await?;
+        super::creation_receipt::remember(receipt.as_ref(), &mut tx, webhook_id).await?;
+        crate::AuditRepo::append_in_tx(
+            &mut tx,
+            aero_common::WorkspaceId::from_uuid(locked_room.workspace_id),
+            Some(created_by),
+            "webhook.incoming.created",
+            Some(&webhook_id.to_string()),
+            serde_json::json!({"room_id": room, "bot_id": bot_id}),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(IncomingWebhookIds { bot_id, webhook_id })
+        Ok((IncomingWebhookIds { bot_id, webhook_id }, true))
     }
 
     /// Revoke an incoming hook and atomically remove its dedicated bot from the
@@ -166,8 +211,8 @@ impl WebhookRepo {
         // Lock the hook last and revalidate the unlocked resolution before any
         // delete. Hook identity is immutable in normal writes; a mismatch is an
         // internal integrity violation rather than permission to touch new rows.
-        let locked_hook = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
-            "SELECT room_id, bot_id
+        let locked_hook = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, bool)>(
+            "SELECT room_id, bot_id, revoked_at IS NOT NULL
                FROM incoming_webhooks
               WHERE id = $1
               FOR UPDATE",
@@ -175,7 +220,8 @@ impl WebhookRepo {
         .bind(id.to_uuid())
         .fetch_optional(&mut *tx)
         .await?;
-        let (locked_room_id, locked_bot_id) = locked_hook.ok_or(WebhookWriteError::NotFound)?;
+        let (locked_room_id, locked_bot_id, was_revoked) =
+            locked_hook.ok_or(WebhookWriteError::NotFound)?;
         if locked_room_id != room_id || locked_bot_id != bot_id {
             return Err(WebhookWriteError::NotFound);
         }
@@ -204,6 +250,17 @@ impl WebhookRepo {
         .bind(id.to_uuid())
         .execute(&mut *tx)
         .await?;
+        if !was_revoked {
+            crate::AuditRepo::append_in_tx(
+                &mut tx,
+                aero_common::WorkspaceId::from_uuid(workspace_id),
+                Some(actor),
+                "webhook.incoming.revoked",
+                Some(&id.to_string()),
+                serde_json::json!({"room_id": room, "bot_id": ParticipantId::from_uuid(bot_id)}),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok((room, ParticipantId::from_uuid(bot_id)))
     }

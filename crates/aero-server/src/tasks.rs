@@ -33,12 +33,18 @@ use crate::state::AppState;
 /// Max length of a task title, validated at the edge (`400` when exceeded).
 const MAX_TITLE_LEN: usize = 512;
 
+mod batch;
+
 /// All task routes, ready to `.merge` into the gateway router.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/rooms/:id/tasks",
             get(list_room_tasks).post(create_task),
+        )
+        .route(
+            "/api/rooms/:id/tasks/batch",
+            axum::routing::post(batch::create),
         )
         .route("/api/me/tasks", get(list_my_tasks))
         .route("/api/tasks/:tid", patch(update_task).delete(delete_task))
@@ -73,6 +79,9 @@ fn map_task_write_error(error: TaskWriteError) -> AeroError {
     match error {
         TaskWriteError::Database(error) => AeroError::from(error),
         TaskWriteError::NotFound => AeroError::NotFound("task".into()),
+        TaskWriteError::IdempotencyConflict => {
+            AeroError::Conflict("task creation key input changed".into())
+        }
         TaskWriteError::ActorNotMember => {
             AeroError::Forbidden("task room access was revoked".into())
         }
@@ -113,7 +122,11 @@ async fn reread(s: &AppState, id: TaskId) -> Result<Json<serde_json::Value>, Aer
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateTaskReq {
+    /// Stable UUID for one logical create, replayed after an unknown result.
+    #[serde(default)]
+    client_create_id: Option<uuid::Uuid>,
     /// Human-readable summary of the work to do.
     title: String,
     /// Optional participant to assign the task to.
@@ -155,14 +168,17 @@ async fn create_task(
         None => None,
     };
 
-    let id = repo(&s)
-        .create(
-            room,
-            auth.participant_id,
-            title,
-            assignee,
-            source_message,
-            req.due_at,
+    let (id, created) = repo(&s)
+        .create_idempotent(
+            aero_storage::task::NewTask {
+                room,
+                creator: auth.participant_id,
+                title,
+                assignee,
+                source_message,
+                due_at: req.due_at,
+            },
+            req.client_create_id,
         )
         .await
         .map_err(map_task_write_error)?;
@@ -172,7 +188,8 @@ async fn create_task(
     // is configured. Out-of-band + best-effort, so a failed send never fails the
     // create. No DND/snooze gate (a task assignment is worth surfacing regardless).
     if let Some(assignee) = assignee {
-        if assignee != auth.participant_id
+        if created
+            && assignee != auth.participant_id
             && s.push.any_enabled()
             && s.im.assert_room_access(assignee, room).await.is_ok()
         {
