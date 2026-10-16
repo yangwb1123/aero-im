@@ -9,6 +9,7 @@ import { DirectoryPanel } from './DirectoryPanel'
 import { InvitationPanel } from './InvitationPanel'
 import { MemberPanel } from './MemberPanel'
 import { AuditPanel } from '../governance/AuditPanel'
+import { WorkspaceNotificationPanel } from '../notifications/WorkspaceNotificationPanel'
 import { readScopePreference } from '../../core/cache/scope_preference'
 import './workspace.css'
 
@@ -20,6 +21,7 @@ interface WorkspacePanelProps {
   onSelectWorkspace: (id: string, force?: boolean) => Promise<boolean>
   onOpenRoom: (room: Room) => Promise<boolean>
   onMembers: (entries: DirectoryEntry[]) => void
+  onViewParticipant?: (id: string, returnFocus?: HTMLElement) => void
 }
 
 export function WorkspacePanel(props: WorkspacePanelProps): JSX.Element {
@@ -41,6 +43,7 @@ export function WorkspacePanel(props: WorkspacePanelProps): JSX.Element {
   let generation = 0
   let roleGeneration = 0
   let disposed = false
+  let managementTrigger: HTMLElement | undefined
 
   const reload = async (preferredId?: string, quiet = false): Promise<void> => {
     const attempt = ++generation
@@ -178,8 +181,13 @@ export function WorkspacePanel(props: WorkspacePanelProps): JSX.Element {
           <IrisButton size="sm" variant="outline" onClick={() => void reload()}>重试工作区</IrisButton>
         </div>
       </Show>
+      <Show when={workspaces().find((workspace) => workspace.id === props.workspaceId())}>{(workspace) =>
+        <WorkspaceNotificationPanel workspace={workspace()} participantId={props.participantId} onAccessLost={() => {
+          setRole(''); void reload(undefined, true)
+        }} />
+      }</Show>
       <IrisDialog open={open()} onOpenChange={setOpen}>
-        <IrisDialogTrigger class="workspace-trigger">工作区与成员</IrisDialogTrigger>
+        <IrisDialogTrigger class="workspace-trigger" ref={(element) => { managementTrigger = element }}>工作区与成员</IrisDialogTrigger>
         <IrisDialogContent class="workspace-dialog">
           <IrisDialogTitle>工作区与成员</IrisDialogTitle>
           <IrisDialogDescription>创建或加入工作区，搜索同事并开始协作。房间与邀请权限均由服务端校验。</IrisDialogDescription>
@@ -218,7 +226,7 @@ export function WorkspacePanel(props: WorkspacePanelProps): JSX.Element {
                 onAccessLost={() => { setRole(''); void reload(undefined, true); void loadRole(props.workspaceId(), true) }} />
               <DirectoryPanel workspaceId={props.workspaceId()} participantId={props.participantId}
                 roomId={mutableRoomId()}
-                onMembers={props.onMembers} onOpenRoom={async (room) => {
+                onMembers={props.onMembers} onViewParticipant={props.onViewParticipant ? (id) => { setOpen(false); props.onViewParticipant?.(id, managementTrigger) } : undefined} onOpenRoom={async (room) => {
                   const selected = await props.onOpenRoom(room)
                   if (selected && !disposed) setOpen(false)
                   return selected

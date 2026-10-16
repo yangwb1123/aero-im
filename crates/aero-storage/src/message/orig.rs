@@ -369,7 +369,12 @@ mod db_tests {
 
         // After storing an embedding it flips to true.
         let dim = 1024usize;
-        repo.update_embedding(m, vec![0.0_f32; dim])
+        let snapshot = repo
+            .get_index_snapshot(m)
+            .await
+            .expect("index snapshot")
+            .unwrap();
+        repo.update_embedding(&snapshot, vec![0.0_f32; dim])
             .await
             .expect("update_embedding");
         assert!(

@@ -358,6 +358,20 @@ async fn at7_stale_side_effect_version_completes_without_spending() {
     let (v2_moderate_done, _, _) = side_effect_job_state(&pool, v2_moderate).await;
     assert!(v2_embed_done.is_some(), "v2 embed completed");
     assert!(v2_moderate_done.is_some(), "v2 moderate completed");
+    let embed_versions: Vec<i32> = sqlx::query_scalar(
+        "SELECT (payload->>'message_version')::int FROM ai_jobs
+          WHERE kind = 'embed' AND target_id = $1
+          ORDER BY (payload->>'message_version')::int",
+    )
+    .bind(msg.id.to_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        embed_versions,
+        vec![1, 2, 2],
+        "durable AI children must retain the source version, including redelivery"
+    );
 }
 
 /// AT-3a: a failed publish is re-parked with attempts/backoff and remains

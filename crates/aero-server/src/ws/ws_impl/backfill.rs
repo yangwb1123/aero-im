@@ -6,7 +6,12 @@
 //! history remains available through the ordinary REST `before` pagination, so
 //! a first connection can never trigger an unbounded replay.
 
-use super::{DeliveryRoomBarrier, ServerFrame};
+use super::{delivery::eligibility::ReplayRoom, DeliveryRoomBarrier, ServerFrame};
+
+pub(super) struct PreparedDelivery {
+    pub rooms: Vec<DeliveryRoomBarrier>,
+    pub eligibility: Vec<ReplayRoom>,
+}
 use crate::state::AppState;
 use aero_common::{MessageId, ParticipantId, RoomId};
 use axum::extract::ws::Message;
@@ -16,8 +21,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-/// Per-room cap for a forward reconnect replay. The client can continue via
-/// REST `?since=` when a gap exceeds this window.
+/// Per-query page size for a forward reconnect replay. A persisted floor is
+/// replayed completely, across as many bounded pages as needed before a barrier.
 pub(crate) const BACKFILL_PER_ROOM_LIMIT: i64 = 200;
 /// A cursor-less room follows the same semantics as opening room history:
 /// replay only the newest page, with older messages reachable via REST
@@ -152,9 +157,10 @@ pub(super) async fn backfill_from_cursors(
     tx: &mpsc::Sender<Message>,
     close: &CancellationToken,
     summarize: bool,
-) -> Option<Vec<DeliveryRoomBarrier>> {
+    scope: super::delivery::DeliveryScope,
+) -> Option<PreparedDelivery> {
     let rooms = effective_backfill_rooms(state, pid).await?;
-    let cursors = match state.delivery_cursors.cursors_for(pid).await {
+    let cursors = match scope.cursors_for(state, pid).await {
         Ok(cursors) => cursors,
         Err(error) => {
             warn!(?error, %pid, "reconnect backfill: list delivery cursors failed");
@@ -164,11 +170,19 @@ pub(super) async fn backfill_from_cursors(
 
     let mut replayed = 0usize;
     let mut barriers = Vec::with_capacity(rooms.len());
+    let mut eligibility = Vec::with_capacity(rooms.len());
     for (room, cursor) in cursor_backfill_plan(&rooms, &cursors) {
+        let replay_room = match ReplayRoom::capture(state, pid, room, scope).await {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(?error, %pid, %room, "reconnect certificate capture failed");
+                return None;
+            }
+        };
         let result = if let Some(ordinal) = cursor {
-            replay_room_after_ordinal(state, room, ordinal, tx, close, summarize).await
+            replay_room_after_ordinal(state, &replay_room, ordinal, tx, close, summarize).await
         } else {
-            replay_room_initial(state, room, tx, close, summarize).await
+            replay_room_initial(state, &replay_room, tx, close, summarize).await
         };
         match result {
             Ok((count, delivery_ordinal)) => {
@@ -177,6 +191,7 @@ pub(super) async fn backfill_from_cursors(
                     room_id: room,
                     delivery_ordinal,
                 });
+                eligibility.push(replay_room);
             }
             Err(()) => return None,
         }
@@ -184,7 +199,44 @@ pub(super) async fn backfill_from_cursors(
     if replayed > 0 {
         debug!(%pid, replayed, "reconnect backfill (per-room cursors) replayed messages");
     }
-    Some(barriers)
+    Some(PreparedDelivery {
+        rooms: barriers,
+        eligibility,
+    })
+}
+
+/// Replay a single dynamically joined room. The caller holds the live-output
+/// gate until its scoped barrier is queued. Use only the server's persisted
+/// selected session/participant floor, never a caller-supplied ordinal or Hub roster.
+pub(super) async fn backfill_joined_room(
+    state: &AppState,
+    pid: ParticipantId,
+    room: RoomId,
+    tx: &mpsc::Sender<Message>,
+    close: &CancellationToken,
+    scope: super::delivery::DeliveryScope,
+) -> anyhow::Result<(i64, ReplayRoom)> {
+    let replay_room = ReplayRoom::capture(state, pid, room, scope).await?;
+    let cursor = scope.get(state, pid, room).await?;
+    let replay = if let Some(cursor) = cursor {
+        replay_room_after_ordinal(
+            state,
+            &replay_room,
+            cursor.last_delivery_ordinal,
+            tx,
+            close,
+            false,
+        )
+        .await
+    } else {
+        replay_room_initial(state, &replay_room, tx, close, false).await
+    };
+    // Authorization can change while a page query or output send was waiting.
+    // A partial/failed replay must never acquire the scoped ACK authority.
+    replay_room.check(state, tx, close).await?;
+    replay
+        .map(|(_, ordinal)| (ordinal, replay_room))
+        .map_err(|()| anyhow::anyhow!("room delivery replay incomplete"))
 }
 
 /// Replay every durable message after one room-delivery ordinal. The query is
@@ -193,15 +245,20 @@ pub(super) async fn backfill_from_cursors(
 /// a later live ACK skip the unresolved gap.
 async fn replay_room_after_ordinal(
     state: &AppState,
-    room: RoomId,
+    replay_room: &ReplayRoom,
     cursor: i64,
     tx: &mpsc::Sender<Message>,
     close: &CancellationToken,
     summarize: bool,
 ) -> Result<(usize, i64), ()> {
+    let (pid, room) = (replay_room.participant, replay_room.room);
     let mut after = cursor.max(0);
     let mut replayed = 0usize;
     loop {
+        if let Err(error) = replay_room.check(state, tx, close).await {
+            warn!(%pid, %room, %error, "ordinal replay: current room access failed");
+            return Err(());
+        }
         let page = match state
             .messages
             .list_delivery_after(room, after, BACKFILL_PER_ROOM_LIMIT)
@@ -213,6 +270,10 @@ async fn replay_room_after_ordinal(
                 return Err(());
             }
         };
+        if let Err(error) = replay_room.check(state, tx, close).await {
+            warn!(%pid, %room, %error, "ordinal replay: access changed during page read");
+            return Err(());
+        }
         if page.is_empty() {
             break;
         }
@@ -302,11 +363,16 @@ async fn replay_room_since(
 /// sending so application handlers observe chronological order.
 async fn replay_room_initial(
     state: &AppState,
-    room: RoomId,
+    replay_room: &ReplayRoom,
     tx: &mpsc::Sender<Message>,
     close: &CancellationToken,
     summarize: bool,
 ) -> Result<(usize, i64), ()> {
+    let (pid, room) = (replay_room.participant, replay_room.room);
+    if let Err(error) = replay_room.check(state, tx, close).await {
+        warn!(%pid, %room, %error, "initial replay: current room access failed");
+        return Err(());
+    }
     let mut recent = match state
         .messages
         .list_recent_delivery(room, INITIAL_BACKFILL_PER_ROOM_LIMIT + 1)
@@ -318,6 +384,10 @@ async fn replay_room_initial(
             return Err(());
         }
     };
+    if let Err(error) = replay_room.check(state, tx, close).await {
+        warn!(%pid, %room, %error, "initial replay: access changed during page read");
+        return Err(());
+    }
     let cap = usize::try_from(INITIAL_BACKFILL_PER_ROOM_LIMIT).unwrap_or(usize::MAX);
     let truncated = recent.len() > cap;
     if truncated {

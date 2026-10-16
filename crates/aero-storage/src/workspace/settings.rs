@@ -204,6 +204,13 @@ impl WorkspaceRepo {
         actor: ParticipantId,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
+        // Identity/TOTP governance takes a workspaces SHARE relation lock
+        // before its ordered row scan. Declare this root write first, or a
+        // later UPDATE could wait on SHARE while already holding its row.
+        sqlx::query("LOCK TABLE workspaces IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        crate::ownership::lock_membership_governance(&mut tx).await?;
         if sqlx::query_scalar::<_, bool>("SELECT true FROM workspaces WHERE id = $1 FOR UPDATE")
             .bind(workspace.to_uuid())
             .fetch_optional(&mut *tx)

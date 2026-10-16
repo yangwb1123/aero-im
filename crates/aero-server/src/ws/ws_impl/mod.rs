@@ -7,12 +7,19 @@
 //!
 //! ## Reconnect backfill protocol (ROADMAP 方向五)
 //!
-//! A client that dropped its socket can avoid silently losing messages by
-//! Modern clients opt into `/ws?...&cursors=1`: each effective current room
-//! resumes from its participant/room delivery cursor, while a room with no
-//! cursor receives only the newest bounded history page (older history remains
-//! available through ordinary REST `before` pagination). The server then emits
-//! `delivery_ready`, after which a client may persist/send `delivery_ack`.
+//! Current Web opts into `/ws?...&cursors=1&cursor_scope=cache`: verified
+//! claims select the login session; bounded credential negotiation then selects
+//! an independent volatile cache floor before any replay. Session-only clients
+//! retain `cursor_scope=session` and its separate projection. Omitting the scope retains legacy participant/room floors; no floor
+//! is copied between these namespaces. Effective rooms resume in full forward
+//! pages, or receive the newest bounded seed when cursorless (older history
+//! remains available through REST `before`). After `delivery_ready`, a client
+//! may persist/send `delivery_ack`. Session mode requires this socket's barrier;
+//! session/cache barriers also bind the original eligibility incarnation. This
+//! is not hardware device authentication, persistent bodies or a mutation log.
+//! A later `join_room` replays a newly accessible room behind the same live
+//! queue gate and emits `delivery_room_ready` (capability `delivery_room_ready_v1`).
+//! That scoped barrier adds only that room; it never replaces the initial set.
 //!
 //! Legacy clients can reconnect with `since=<message_id>` and replay each room
 //! forward from that global id, oldest-first and capped per room. When both are
@@ -41,9 +48,8 @@ use axum::{
     response::IntoResponse,
 };
 use credentials::{select_access_token, RedactedAccessToken};
-use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
@@ -68,13 +74,18 @@ pub struct WsParams {
     summarize: Option<bool>,
     /// Opt-in per-room delivery-cursor backfill (ROADMAP 方向三·A). When truthy
     /// (`1`/`true`/`yes`), the server resumes each
-    /// room from this participant's persisted DELIVERY cursor (multi-device-shared)
-    /// instead of a single global cursor. Cursor mode wins when both parameters
+    /// room from the selected persisted DELIVERY cursor (participant-shared
+    /// unless `cursor_scope=session`) rather than a single global cursor.
+    /// Cursor mode wins when both parameters
     /// are present, allowing a modern browser to keep `since` as a rolling-
     /// downgrade fallback for legacy servers. A free-form string (not
     /// `Option<bool>`) lets clients send `1` without 400-ing the upgrade.
     #[serde(default)]
     cursors: Option<String>,
+    /// Opt-in login-session floors. The id is taken only from verified claims;
+    /// absent retains the legacy participant/room protocol for older clients.
+    #[serde(default)]
+    cursor_scope: Option<delivery::CursorScopeParam>,
 }
 
 // Browser clients still present their access token in the WebSocket query
@@ -88,399 +99,19 @@ impl fmt::Debug for WsParams {
             .field("since", &self.since)
             .field("summarize", &self.summarize)
             .field("cursors", &self.cursors)
+            .field("cursor_scope", &self.cursor_scope)
             .finish()
     }
 }
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ClientFrame {
-    /// Subscribe local presence for a room.
-    JoinRoom {
-        room_id: RoomId,
-    },
-    /// Send a new message.
-    SendMessage {
-        room_id: RoomId,
-        blocks: Vec<Block>,
-        /// Stable sender-generated UUID for retry-safe persistence.
-        #[serde(default)]
-        client_message_id: Option<uuid::Uuid>,
-        #[serde(default)]
-        reply_to: Option<MessageId>,
-        /// Optional sender-set TTL in seconds. If > 0, the message is
-        /// hard-deleted by the ephemeral sweep once this many seconds elapse.
-        #[serde(default)]
-        expires_after_secs: Option<u64>,
-    },
-    /// Send a new message authored as Markdown text (ROADMAP6 方向三 富文本管线
-    /// edge entry). Purely additive over `SendMessage { blocks }`: the only
-    /// difference is the body arrives as a Markdown string, which the edge parses
-    /// into the same `Vec<Block>` via [`aero_common::markdown::parse_markdown_to_blocks`]
-    /// before going down the *identical* send path (access / rate / slowmode /
-    /// ephemeral TTL). Structured-block clients are entirely unaffected.
-    ///
-    /// `@mention`s currently land as nil-id `Block::Mention` markers (the parser
-    /// only captures `display_name`; resolving it to a `ParticipantId` needs a
-    /// workspace-scoped lookup) — see the handler note. This is a follow-up, not a
-    /// regression: nil-id mentions are a harmless no-op in the notify pipeline.
-    SendMarkdown {
-        room_id: RoomId,
-        markdown: String,
-        #[serde(default)]
-        client_message_id: Option<uuid::Uuid>,
-        #[serde(default)]
-        reply_to: Option<MessageId>,
-        /// Optional sender-set TTL in seconds. If > 0, the message is
-        /// hard-deleted by the ephemeral sweep once this many seconds elapse.
-        #[serde(default)]
-        expires_after_secs: Option<u64>,
-    },
-    /// Edit an existing message (sender only). `expected_version` is the
-    /// optimistic-lock check (migration 0157) — see `EditMessageReq` in
-    /// `routes.rs` for the equivalent REST contract.
-    EditMessage {
-        id: MessageId,
-        blocks: Vec<Block>,
-        #[serde(default)]
-        expected_version: Option<i32>,
-    },
-    /// Soft-delete a message.
-    DeleteMessage {
-        id: MessageId,
-    },
-    /// Recall (撤回) a message: the author or a room admin/owner replaces its
-    /// content with the system placeholder and broadcasts the updated message.
-    RecallMessage {
-        id: MessageId,
-    },
-    /// Toggle a reaction.
-    React {
-        message_id: MessageId,
-        emoji: String,
-    },
-    /// Mark a room read up to the given message.
-    MarkRead {
-        room_id: RoomId,
-        last_message_id: MessageId,
-    },
-    /// Acknowledge durable receipt of a message (ROADMAP 方向三·A). Distinct from
-    /// `MarkRead` (visual "seen"): this advances the per-room DELIVERY cursor — the
-    /// Last-Known-Good point reconnect resumes each room from. Monotonic on the
-    /// transactional `delivery_ordinal`; `seq` is retained only as a diagnostic
-    /// bus dedup high-water mark. Database-backfill frames use `seq = 0`.
-    /// Best-effort: a failed persist never tears down the socket.
-    DeliveryAck {
-        room_id: RoomId,
-        message_id: MessageId,
-        /// Durable per-room creation order. Required for cursor v2; an omitted
-        /// value is a legacy ACK and is deliberately ignored rather than
-        /// reviving the unsafe `MAX(message_id)` cursor.
-        #[serde(default)]
-        delivery_ordinal: Option<i64>,
-        seq: i64,
-    },
-    /// Best-effort typing indicator.
-    Typing {
-        room_id: RoomId,
-        on: bool,
-    },
-    /// Start a call (1:1 or group).
-    CallInvite {
-        room_id: RoomId,
-        kind: CallKind,
-        #[serde(default)]
-        mode: Option<CallMode>,
-        sdp: String,
-    },
-    /// Answer an incoming call.
-    CallAnswer {
-        call_id: CallId,
-        room_id: RoomId,
-        to: ParticipantId,
-        sdp: String,
-    },
-    /// Trickle an ICE candidate.
-    CallIce {
-        call_id: CallId,
-        room_id: RoomId,
-        to: ParticipantId,
-        candidate: serde_json::Value,
-    },
-    /// End a call.
-    CallEnd {
-        call_id: CallId,
-        room_id: RoomId,
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    /// Live caption line during a call. When `target_lang` is set and differs
-    /// from `lang`, the server translates *final* lines via the AI backend.
-    CallCaption {
-        call_id: CallId,
-        room_id: RoomId,
-        text: String,
-        #[serde(default)]
-        lang: Option<String>,
-        #[serde(default)]
-        target_lang: Option<String>,
-        #[serde(default)]
-        is_final: bool,
-    },
-    /// Join (or start) a group call (P6 mesh). Omit `call_id` to start a new one.
-    CallJoin {
-        room_id: RoomId,
-        kind: CallKind,
-        #[serde(default)]
-        call_id: Option<CallId>,
-    },
-    /// Leave a group call.
-    CallLeave {
-        call_id: CallId,
-        room_id: RoomId,
-    },
-    /// A per-pair mesh offer to one peer in a group call.
-    CallOffer {
-        call_id: CallId,
-        room_id: RoomId,
-        to: ParticipantId,
-        sdp: String,
-    },
-    /// Negotiate a browser media leg directly with the server SFU.
-    ///
-    /// This is deliberately distinct from `CallOffer`, which remains a
-    /// peer-to-peer mesh relay for backward compatibility.
-    CallSfuOffer {
-        call_id: CallId,
-        room_id: RoomId,
-        sdp: String,
-    },
-    /// Trickle a browser ICE candidate into its server-owned SFU session.
-    CallSfuIce {
-        call_id: CallId,
-        room_id: RoomId,
-        session_generation: u64,
-        candidate: serde_json::Value,
-    },
-    /// Install explicit publisher-track → outbound-transceiver routes after
-    /// negotiating enough receive-capable media sections.
-    CallSfuSubscribe {
-        call_id: CallId,
-        room_id: RoomId,
-        session_generation: u64,
-        revision: u64,
-        tracks: Vec<SfuSubscription>,
-    },
-    /// Start watching a live stream (danmaku/gift fan-out + viewer count).
-    WatchStream {
-        stream_id: Ulid,
-        /// Optional forward catch-up cursor: the last chat-line id the client has
-        /// rendered. Lines strictly newer are replayed on watch, so a re-watch or
-        /// late join doesn't silently miss the danmaku in between.
-        #[serde(default)]
-        since: Option<String>,
-    },
-    /// Stop watching a live stream.
-    UnwatchStream {
-        stream_id: Ulid,
-    },
-    /// Post a danmaku line on a stream.
-    StreamChat {
-        stream_id: Ulid,
-        body: String,
-    },
-    /// Send a gift on a stream (`qty` defaults to 1).
-    StreamGift {
-        stream_id: Ulid,
-        gift_id: String,
-        #[serde(default)]
-        qty: Option<u32>,
-        /// Optional client-supplied idempotency token; a retried send with the
-        /// same `nonce` records/broadcasts the gift exactly once.
-        #[serde(default)]
-        nonce: Option<String>,
-    },
-    Ping,
-}
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct DeliveryRoomBarrier {
-    pub room_id: RoomId,
-    pub delivery_ordinal: i64,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ServerFrame<'a> {
-    Welcome {
-        participant: ParticipantId,
-        capabilities: &'static [&'static str],
-    },
-    Presence {
-        room_id: RoomId,
-        online: Vec<ParticipantId>,
-    },
-    Message {
-        message: aero_common::Message,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        delivery_ordinal: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        client_message_id: Option<uuid::Uuid>,
-    },
-    MessageAck {
-        client_message_id: uuid::Uuid,
-        message: aero_common::Message,
-        deduplicated: bool,
-    },
-    MessageNack {
-        client_message_id: uuid::Uuid,
-        code: &'a str,
-        msg: String,
-        retryable: bool,
-    },
-    /// All reconnect backfill frames have been queued. Cursor-aware clients
-    /// must not persist/ACK an interleaved live message before this barrier,
-    /// otherwise a disconnect could advance past older frames still in replay.
-    DeliveryReady {
-        rooms: Vec<DeliveryRoomBarrier>,
-    },
-    Edited {
-        message: aero_common::Message,
-    },
-    /// A message was recalled (撤回): content replaced by the system placeholder.
-    /// Carries the full updated message so clients render the placeholder in
-    /// place, mirroring [`Self::Edited`].
-    Recalled {
-        message: aero_common::Message,
-    },
-    Deleted {
-        room_id: RoomId,
-        message_id: MessageId,
-        by: ParticipantId,
-    },
-    Reaction {
-        room_id: RoomId,
-        message_id: MessageId,
-        participant: ParticipantId,
-        emoji: String,
-        op: ReactionOp,
-    },
-    Read {
-        room_id: RoomId,
-        participant: ParticipantId,
-        last_message_id: MessageId,
-        at: time::OffsetDateTime,
-    },
-    Typing {
-        room_id: RoomId,
-        participant: ParticipantId,
-        on: bool,
-    },
-    /// You were mentioned / replied to (targeted to the recipient only).
-    Notify {
-        room_id: RoomId,
-        message_id: MessageId,
-        mentioned: ParticipantId,
-        by: ParticipantId,
-        notify_kind: NotificationKind,
-    },
-    /// A message was pinned/unpinned in a room (fans out to all members).
-    Pin {
-        room_id: RoomId,
-        message_id: MessageId,
-        by: ParticipantId,
-        op: PinOp,
-    },
-    /// A participant joined/left a channel (fans out to all room members).
-    Membership {
-        room_id: RoomId,
-        participant: ParticipantId,
-        op: MembershipOp,
-    },
-    Call {
-        event: CallEvent,
-    },
-    /// Server SDP answer for a `call_sfu_offer`.
-    CallSfuAnswer {
-        call_id: CallId,
-        sdp: String,
-        /// Reachable host candidate selected for this media session.
-        local_addr: String,
-        /// Media IDs accepted from the offer. v1 routing expects sendrecv peers
-        /// to use matching mids for their outbound transceivers.
-        mids: Vec<String>,
-        /// Changes on every accepted offer, even when topology revision does
-        /// not. ICE/subscription commands must echo this value.
-        session_generation: u64,
-        revision: u64,
-        publishers: Vec<SfuPublisherDescription>,
-        required_recv_slots: usize,
-    },
-    /// Confirms that a trickled candidate was parsed and applied by the
-    /// single-owner media task.
-    CallSfuIceAck {
-        call_id: CallId,
-        session_generation: u64,
-    },
-    /// Publisher topology changed and the browser must (re)offer enough
-    /// receive-capable transceivers before replacing its route plan.
-    CallSfuRenegotiate {
-        call_id: CallId,
-        revision: u64,
-        publishers: Vec<SfuPublisherDescription>,
-        required_recv_slots: usize,
-    },
-    /// Confirms the explicit route plan was installed at `revision`.
-    CallSfuSubscribed {
-        call_id: CallId,
-        session_generation: u64,
-        revision: u64,
-    },
-    /// A poll was created/voted/closed in a room (fans out to all members so the
-    /// tally stays live).
-    Poll {
-        room_id: RoomId,
-        poll_id: PollId,
-        op: PollOp,
-    },
-    /// One committed append to a canvas's durable operation log. `op_seq`
-    /// orders the per-canvas recovery stream; the frame's separately stamped
-    /// `seq` orders all room-bus events.
-    CanvasOp {
-        room_id: RoomId,
-        canvas_id: CanvasId,
-        op_id: uuid::Uuid,
-        op_seq: i64,
-        author_id: ParticipantId,
-        op: serde_json::Value,
-    },
-    /// A participant acknowledged seeing a specific message ("Seen by …"; fans
-    /// out to all members so the per-message read indicator stays live).
-    MessageSeen {
-        room_id: RoomId,
-        message_id: MessageId,
-        participant: ParticipantId,
-    },
-    /// A participant clicked a Button / picked a Select option on an interactive
-    /// message block (fans out to all members so the poster's bot/app sees it live).
-    Interaction {
-        room_id: RoomId,
-        message_id: MessageId,
-        participant: ParticipantId,
-        action_id: String,
-    },
-    /// Per-stream interactivity event (danmaku/gift/viewers/status).
-    StreamEvent {
-        event: StreamEvent,
-    },
-    Error {
-        code: &'a str,
-        msg: String,
-    },
-    Pong,
-}
+mod wire;
+pub(crate) use wire::{ClientFrame, DeliveryRoomBarrier, ServerFrame};
 
 const WS_CAPABILITIES: &[&str] = &[
     "message_ack_v1",
     "delivery_cursor_v2",
+    "delivery_room_ready_v1",
+    "delivery_session_cursor_v1",
+    "delivery_cache_cursor_v1",
     "call_sfu_v1",
     "call_sfu_v2",
 ];
@@ -585,6 +216,26 @@ pub async fn handler(
         p.cursors.as_deref().map(str::trim),
         Some("1" | "true" | "yes" | "on")
     );
+    let cursor_mode = if p.cursor_scope.is_some() {
+        if !use_cursors {
+            return invalid_ws_query_response();
+        }
+        match delivery::DeliveryScope::authenticated(pid, session_id, access_exp) {
+            Ok(delivery::DeliveryScope::Session(session)) => Some(match p.cursor_scope {
+                Some(delivery::CursorScopeParam::Cache) => {
+                    delivery::DeliveryScope::CachePending(session)
+                }
+                _ => delivery::DeliveryScope::Session(session),
+            }),
+            Ok(_) => return invalid_ws_query_response(),
+            Err(_) => {
+                return (axum::http::StatusCode::UNAUTHORIZED, "invalid access token")
+                    .into_response()
+            }
+        }
+    } else {
+        use_cursors.then_some(delivery::DeliveryScope::Participant)
+    };
     ws.on_upgrade(move |socket| {
         run_socket(
             socket,
@@ -594,391 +245,10 @@ pub async fn handler(
             access_exp,
             since,
             summarize,
-            use_cursors,
+            cursor_mode,
         )
     })
 }
-#[instrument(skip(socket, state, since), fields(%pid))]
-// Internal handler with a fixed signature; grouping params into a struct would
-// churn every call site for no behavioral gain.
-#[allow(clippy::too_many_arguments)]
-async fn run_socket(
-    socket: axum::extract::ws::WebSocket,
-    state: AppState,
-    pid: ParticipantId,
-    session_id: Option<SessionId>,
-    access_exp: u64,
-    since: Option<MessageId>,
-    summarize: bool,
-    use_cursors: bool,
-) {
-    let (mut sender, mut receiver) = socket.split();
-    // `tx` is the ordered socket-output queue. Hub traffic is deliberately
-    // registered on a separate bounded queue (`live_tx`) until reconnect
-    // backfill has crossed its DeliveryReady barrier. Otherwise a NATS event can
-    // race the async history queries and reach the browser ahead of older replay
-    // frames, letting the browser persist an ACK past content it has not applied.
-    //
-    // Both queues are bounded: a slow/stalled client (or an exceptionally busy
-    // room while backfill is running) can never grow memory without limit. Hub's
-    // existing full-queue policy still drops/evicts through the shared `close`.
-    let (tx, mut rx) = mpsc::channel::<Message>(state.ws_config.send_queue_capacity);
-    let (live_tx, mut live_rx) = mpsc::channel::<Message>(state.ws_config.send_queue_capacity);
-    let close = CancellationToken::new();
-    let registered = match session_id {
-        Some(session_id) => WsSender::for_session(live_tx, close.clone(), session_id),
-        None => WsSender::new(live_tx, close.clone()),
-    };
-    state.hub.register(pid, registered.clone());
-    let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0);
-    let expires_in = std::time::Duration::from_secs(access_exp.saturating_sub(now));
-    let expiry = {
-        let close = close.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(expires_in).await;
-            debug!(%pid, "ws access token expired");
-            close.cancel();
-        })
-    };
-    let session_watchdog = session_id.map(|session_id| {
-        let sessions = aero_storage::SessionRepo::new(state.pg.clone());
-        let close = close.clone();
-        tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(SESSION_RECHECK_INTERVAL);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // `interval`'s first tick is immediate. Authentication just checked
-            // this row, so consume it and wait a full period before re-querying.
-            ticks.tick().await;
-            loop {
-                tokio::select! {
-                    () = close.cancelled() => break,
-                    _ = ticks.tick() => {
-                        match sessions.is_active(session_id, pid).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                debug!(%pid, %session_id, "ws session revoked");
-                                close.cancel();
-                                break;
-                            }
-                            Err(e) => {
-                                // Fail open on transient DB errors; the next tick
-                                // retries, while explicit local revocation still
-                                // closes immediately through the Hub.
-                                warn!(error = ?e, %pid, %session_id, "ws session check failed");
-                            }
-                        }
-                    }
-                }
-            }
-        })
-    });
-    let _ = tx.try_send(Message::Text(
-        serde_json::to_string(&ServerFrame::Welcome {
-            participant: pid,
-            capabilities: WS_CAPABILITIES,
-        })
-        .unwrap_or_default(),
-    ));
-    let outgoing = {
-        let close = close.clone();
-        let shutdown = state.shutdown.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => {
-                        // Tell browsers/load balancers this is an intentional
-                        // rolling-deploy departure, not an abnormal 1006 loss.
-                        // The direct sink bypasses a potentially-full Hub queue.
-                        let sent = tokio::time::timeout(
-                            SERVER_SHUTDOWN_CLOSE_TIMEOUT,
-                            sender.send(server_shutdown_close_frame()),
-                        )
-                        .await;
-                        if !matches!(sent, Ok(Ok(()))) {
-                            debug!(%pid, "ws shutdown Close frame could not be flushed");
-                        }
-                        close.cancel();
-                        break;
-                    }
-                    () = close.cancelled() => break,
-                    msg = rx.recv() => match msg {
-                        Some(msg) => {
-                            if sender.send(msg).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                }
-            }
-        })
-    };
-    // Reconnect backfill (ROADMAP 方向五): replay everything the client missed
-    // while Hub traffic waits in `live_rx`. The outgoing task drains `tx` so
-    // replay applies real back-pressure, and the live forwarder is created only
-    // after the barrier is queued. Best-effort: failures never abort the conn.
-    if use_cursors {
-        // Resume every effective room from its persisted delivery cursor. A room
-        // without one receives only a bounded newest-history seed.
-        // Cursor ACKs are only valid for messages the application applied.
-        // Summary-only replay intentionally stays a legacy presentation mode;
-        // cursor v2 always sends the full ordered message pages.
-        if let Some(rooms) = backfill_from_cursors(&state, pid, &tx, &close, false).await {
-            let _ = tx
-                .send(Message::Text(
-                    serde_json::to_string(&ServerFrame::DeliveryReady { rooms })
-                        .unwrap_or_default(),
-                ))
-                .await;
-        }
-    } else if let Some(cursor) = since {
-        backfill_since(&state, pid, cursor, &tx, &close, summarize).await;
-    }
-    // The DeliveryReady send above has completed before this task can enqueue a
-    // Hub frame, providing a strict FIFO boundary even when a live event arrived
-    // during the database replay. Legacy/no-cursor clients get the same ordering
-    // guarantee after their optional `since` backfill.
-    let live_forwarder = {
-        let tx = tx.clone();
-        let close = close.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = close.cancelled() => break,
-                    frame = live_rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        if tx.send(frame).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-    };
-    let mut call_generations = HashMap::new();
-    loop {
-        tokio::select! {
-            // The Hub asked us to drop this connection (laggy / evicted).
-            () = close.cancelled() => break,
-            incoming = receiver.next() => {
-                let Some(Ok(msg)) = incoming else { break };
-                match msg {
-                    Message::Text(text) => {
-                        if let Err(e) =
-                            frame::handle_text(&text, &state, pid, &tx, &mut call_generations).await
-                        {
-                            // Surface the stable error code (rate_limited /
-                            // forbidden / …) instead of the generic "handler":
-                            // the ws-rate gate rejects over-budget recall/send
-                            // with `RateLimited` and the client must be able to
-                            // tell a back-off-worthy 429 apart from a hard
-                            // failure. Falls back to "handler" when the root
-                            // cause is not an `AeroError` (parse/IO/etc.).
-                            let code = e
-                                .downcast_ref::<AeroError>()
-                                .map_or("handler", |ae| ae.code());
-                            let _ = tx.try_send(Message::Text(
-                                serde_json::to_string(&ServerFrame::Error {
-                                    code,
-                                    msg: e.to_string(),
-                                })
-                                .unwrap_or_default(),
-                            ));
-                        }
-                    }
-                    Message::Ping(p) => {
-                        let _ = tx.try_send(Message::Pong(p));
-                    }
-                    Message::Close(_) => break,
-                    Message::Binary(_) => {
-                        let _ = tx.try_send(Message::Text(
-                            serde_json::to_string(&ServerFrame::Error {
-                                code: "unsupported_frame",
-                                msg: "binary frames are not accepted; use text frames only".into(),
-                            })
-                            .unwrap_or_default(),
-                        ));
-                    }
-                    Message::Pong(_) => {}
-                }
-            }
-        }
-    }
-    let joined_rooms = state.hub.rooms_of(pid);
-    let last_socket_closed = state.hub.unregister(pid, &registered);
-    cleanup_connection_call_generations(&state, pid, call_generations).await;
-    // Cluster-wide presence (ROADMAP 方向一): drop this participant from every
-    // room's Redis presence set only after the last local socket is gone.
-    // Retry transient Redis failures so a brief timeout doesn't leave a ghost
-    // online status until the heartbeat TTL expires. Crashed clients (no graceful
-    // disconnect) also age out via the heartbeat TTL, so this is additive safety.
-    if last_socket_closed {
-        for room in joined_rooms {
-            if let Err(e) = retry_leave(&state.presence, room, pid).await {
-                warn!(error = ?e, %room, %pid, "redis room-presence leave failed after retries — TTL will clear");
-            }
-        }
-    }
-    close.cancel();
-    if let Some(session_watchdog) = session_watchdog {
-        session_watchdog.abort();
-    }
-    expiry.abort();
-    live_forwarder.abort();
-    outgoing.abort();
-    info!(%pid, "ws closed");
-}
-
-/// Converge only the durable call incarnations owned by this WebSocket.
-///
-/// A participant may have multiple tabs or may reconnect on another node. The
-/// per-connection generation map ensures an old socket can remove its own
-/// media/route/roster state without deleting the replacement incarnation.
-async fn cleanup_connection_call_generations(
-    state: &AppState,
-    participant: ParticipantId,
-    call_generations: HashMap<CallId, i64>,
-) {
-    for (call_id, leg_generation) in call_generations {
-        let _lifecycle_guard = state.call_supervisor.lock_sfu_lifecycle(call_id).await;
-        let local_owned = state
-            .call_orchestrator
-            .local_leg_generation(call_id, participant)
-            .await
-            == Some(leg_generation);
-
-        // Commit the exact durable leave before claiming any cluster-visible
-        // departure. Retry transient failures briefly; local media is removed
-        // for safety even when persistence remains unavailable.
-        let mut durable_room = None;
-        for attempt in 1u32..=3 {
-            let call = match state.calls.get(call_id).await {
-                Ok(call) => call,
-                Err(error) => {
-                    warn!(
-                        %call_id,
-                        %participant,
-                        ?error,
-                        attempt,
-                        "disconnect: canonical call lookup failed"
-                    );
-                    if attempt < 3 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            100 * u64::from(attempt),
-                        ))
-                        .await;
-                        continue;
-                    }
-                    break;
-                }
-            };
-            let Some(call) = call.filter(|call| call.ended_at.is_none()) else {
-                break;
-            };
-            match state
-                .im
-                .leave_call(participant, call.room_id, call_id, leg_generation)
-                .await
-            {
-                Ok(()) => {
-                    durable_room = Some(call.room_id);
-                    break;
-                }
-                Err(
-                    aero_common::Error::Conflict(_)
-                    | aero_common::Error::NotFound(_)
-                    | aero_common::Error::Forbidden(_),
-                ) => break,
-                Err(error) => {
-                    warn!(
-                        %call_id,
-                        %participant,
-                        ?error,
-                        attempt,
-                        "disconnect: durable SFU leave failed"
-                    );
-                    if attempt < 3 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            100 * u64::from(attempt),
-                        ))
-                        .await;
-                    }
-                }
-            }
-        }
-
-        // If the media owner stopped just before the socket closed, supersede
-        // its queued lifecycle event while holding the same per-call lock.
-        state
-            .call_supervisor
-            .invalidate_ended_sfu_session(call_id, participant);
-        let (removed_sfu, topology) = state
-            .call_supervisor
-            .remove_sfu_session_generation_with_topology(call_id, participant, leg_generation);
-        if let Some(topology) = topology {
-            sfu::fan_out_topology(state, &topology, None);
-        }
-        if local_owned {
-            state.hub.call_leave(call_id, participant);
-        }
-        if let Err(error) = state
-            .call_roster
-            .leave_generation(call_id, participant, leg_generation)
-            .await
-        {
-            warn!(%call_id, %participant, %error, "disconnect: Redis SFU roster leave failed");
-        }
-        let call_empty = state
-            .call_orchestrator
-            .cleanup_group_call_participant_generation(call_id, participant, leg_generation)
-            .await;
-        if let Some(room_id) = durable_room {
-            if let Err(error) =
-                sfu::publish_departure(state, participant, call_id, room_id, leg_generation).await
-            {
-                warn!(%call_id, %participant, %error, "disconnect: SFU topology publish failed");
-            }
-        }
-        if local_owned && call_empty {
-            state.call_supervisor.cancel_call(call_id);
-        }
-        debug!(
-            %call_id,
-            %participant,
-            leg_generation,
-            removed_sfu,
-            durable_transition = durable_room.is_some(),
-            call_empty,
-            "disconnect SFU call-leg cleanup completed"
-        );
-    }
-}
-
-/// Retry `presence.leave()` up to 3 times with 100ms backoff to survive
-/// transient Redis failures (timeout / connection drop). Returns the last
-/// error when all attempts fail; the heartbeat TTL still cleans up eventually.
-async fn retry_leave(
-    presence: &aero_storage::PresenceStore,
-    room: aero_common::RoomId,
-    pid: aero_common::ParticipantId,
-) -> Result<(), anyhow::Error> {
-    let mut last_err = None;
-    for attempt in 1u32..=3 {
-        match presence.leave(room, pid).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < 3 {
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)))
-                        .await;
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("presence leave exhausted retries")))
-}
-
 /// Pick the authoritative cluster-wide count from the Redis result, falling back
 /// to the process-local Hub value when Redis is unavailable so the reported
 /// number is never worse than today's single-node behaviour.
@@ -1105,13 +375,13 @@ mod frame;
 #[path = "tests.rs"]
 mod send_markdown_tests;
 mod sfu;
+mod socket;
 #[cfg(test)]
 #[path = "ws_params_security_tests.rs"]
 mod ws_params_security_tests;
 
 // `run_bus_listener` / `run_live_bus_listener` moved to `bus`; re-exported
 // here so `crate::ws::ws_impl::run_bus_listener` (the boot path) still resolves.
-use backfill::{backfill_from_cursors, backfill_since};
 #[cfg(test)]
 pub(crate) use backfill::{
     backfill_room_ids, cursor_backfill_plan, initial_backfill_page, BACKFILL_PER_ROOM_LIMIT,
@@ -1120,3 +390,4 @@ pub(crate) use backfill::{
 pub(crate) use backfill::{parse_resume_cursor, truncation_cursor};
 pub use bus::{run_bus_listener, run_live_bus_listener};
 pub(crate) use frame::send_blocks_frame;
+use socket::run_socket;

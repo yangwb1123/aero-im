@@ -26,7 +26,9 @@ pub mod consumer_event_receipt;
 pub mod db;
 #[cfg(test)]
 mod deferred_reply_scope_tests;
+pub mod delivery_cache;
 pub mod delivery_cursor;
+pub mod delivery_eligibility;
 pub mod draft;
 pub mod emoji;
 pub mod event_outbox;
@@ -63,6 +65,7 @@ pub mod scheduled;
 pub mod scheduled_stream;
 pub mod scim;
 pub mod seq;
+pub mod session_delivery_cursor;
 pub mod snaplink_commercial;
 #[cfg(test)]
 mod snaplink_commercial_db_tests;
@@ -83,6 +86,7 @@ pub mod announcement;
 pub mod channel_favorite;
 pub mod keyword_alert;
 pub mod message_edit;
+pub mod participant_card;
 pub mod profile;
 pub mod user_group;
 // Wave 11 (0039-0040 + read-only file index): files tab, stream follow, thread follow.
@@ -187,7 +191,11 @@ pub use s3_blob_store::{blob_store_from_env, blob_store_from_env_checked, S3Blob
 // `generate_token`/`hash_token` are NOT re-exported at the crate root (the webhook
 // module exports same-named helpers); invitation consumers use the
 // `aero_storage::invitation::` path.
+pub use delivery_cache::{DeliveryCacheContext, DeliveryCacheRepo};
 pub use delivery_cursor::{DeliveryCursor, DeliveryCursorRepo};
+pub use delivery_eligibility::{
+    DeliveryEligibilityCertificate, DeliveryEligibilityRepo, EligibilityStatus,
+};
 pub use integration::{
     IntegrationInstallation, IntegrationPublishOutcome, IntegrationReplayProbe, IntegrationRepo,
     IntegrationTarget, NewIntegrationInstallation, NewIntegrationNotification,
@@ -229,6 +237,9 @@ pub use room::{
     MAX_CHANNEL_DESCRIPTION_CHARS, MAX_CHANNEL_TOPIC_CHARS,
 };
 pub use saved_search::{MonitoredSearch, SavedSearch, SavedSearchMonitorUpdate, SavedSearchRepo};
+pub use session_delivery_cursor::{
+    DeliveryAdvance, SessionDeliveryCursorRepo, SessionDeliveryScope,
+};
 // SCIM token helpers (`generate_token`/`hash_token`) are intentionally NOT
 // re-exported at the crate root: the webhook module exports same-named helpers,
 // so SCIM consumers reach these via the `aero_storage::scim::` path instead.

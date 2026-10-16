@@ -45,6 +45,7 @@ async fn recall_fences_late_index_writes() {
         .insert_message(fixture.author, "pre-recall index body")
         .await;
 
+    let snapshot = repo.get_index_snapshot(message.id).await.unwrap().unwrap();
     let recalled = repo
         .recall_outboxed_authorized(message.id, fixture.author, time::Duration::ZERO, None)
         .await
@@ -55,16 +56,16 @@ async fn recall_fences_late_index_writes() {
     // refused by the WHERE fence — a pre-recall read is never authority.
     assert!(
         !repo
-            .update_embedding(message.id, vec![0.5_f32; 1024])
+            .update_embedding(&snapshot, vec![0.5_f32; 1024])
             .await
             .unwrap(),
         "embedding write after recall must be a no-op"
     );
     assert!(
-        !repo
-            .update_searchable_text(message.id, "resurrected original text")
+        repo.update_searchable_text(&snapshot, "resurrected original text")
             .await
-            .unwrap(),
+            .unwrap()
+            .is_none(),
         "searchable_text write after recall must be a no-op"
     );
     assert!(
@@ -114,11 +115,12 @@ async fn concurrent_recall_vs_embed_write_never_resurrects() {
         let message = fixture
             .insert_message(fixture.author, &format!("race secret {round}"))
             .await;
+        let snapshot = repo.get_index_snapshot(message.id).await.unwrap().unwrap();
         let folded_text = format!("folded doc {round}");
         let recall =
             repo.recall_outboxed_authorized(message.id, fixture.author, time::Duration::ZERO, None);
-        let embed = repo.update_embedding(message.id, vec![0.5_f32; 1024]);
-        let fold = repo.update_searchable_text(message.id, &folded_text);
+        let embed = repo.update_embedding(&snapshot, vec![0.5_f32; 1024]);
+        let fold = repo.update_searchable_text(&snapshot, &folded_text);
         let (recalled, embedded, folded) = tokio::join!(recall, embed, fold);
         assert!(
             recalled.unwrap().is_some(),

@@ -16,209 +16,20 @@ import contextlib
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import secrets
-import signal
-import socket
 import struct
 import subprocess
 import tempfile
 import time
-import urllib.request
 import uuid
 
-from sfu_browser_smoke import create_page, wait_for, wait_for_devtools_port
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def run(*command: str, **kwargs):
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
-    if result.returncode != 0:
-        diagnostic = (result.stderr or result.stdout)[-3000:].replace('temporary-ui-only', '[redacted]')
-        raise RuntimeError(f'{Path(command[0]).name} failed ({result.returncode}): {diagnostic}')
-    return result
-
-
-def free_port() -> int:
-    with socket.socket() as value:
-        value.bind(('127.0.0.1', 0))
-        return value.getsockname()[1]
-
-
-def stop(process: subprocess.Popen) -> None:
-    if process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
-
-
-@contextlib.contextmanager
-def isolated_backend(directory: Path):
-    containers: list[str] = []
-    process = None
-    prefix = f'aero-im-ui-{secrets.token_hex(5)}'
-    try:
-        def container(kind: str, image: str, port: int, extra: list[str]) -> int:
-            name = f'{prefix}-{kind}'
-            if kind == 'pg':
-                extra = [*extra, '--tmpfs', '/var/lib/postgresql/data:rw']
-            run('docker', 'run', '--pull=never', '-d', '--name', name,
-                '--label', 'aero.smoke=im-browser', '-p', f'127.0.0.1::{port}', *extra, image,
-                *(['-js'] if kind == 'nats' else []))
-            containers.append(name)
-            return int(run('docker', 'port', name, f'{port}/tcp').stdout.strip().split(':')[-1])
-        pg = container('pg', 'pgvector/pgvector:pg17', 5432,
-                       ['-e', 'POSTGRES_USER=aero', '-e', 'POSTGRES_PASSWORD=temporary-ui-only', '-e', 'POSTGRES_DB=aero_ui'])
-        redis = container('redis', 'redis:7-alpine', 6379, [])
-        nats = container('nats', 'nats:2.10-alpine', 4222, [])
-        (directory / 'pg-container.txt').write_text(containers[0])
-        for _ in range(100):
-            if subprocess.run(['docker', 'exec', containers[0], 'pg_isready', '-h', '127.0.0.1', '-U', 'aero', '-d', 'aero_ui'],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                break
-            time.sleep(.2)
-        else:
-            raise RuntimeError('temporary PostgreSQL did not become ready')
-        private = directory / 'private.pem'
-        public = directory / 'public.pem'
-        run('openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', str(private))
-        run('openssl', 'pkey', '-in', str(private), '-pubout', '-out', str(public))
-        os.chmod(private, 0o600)
-        port = free_port()
-        rtmp = free_port()
-        config = f'''[server]
-host = "127.0.0.1"
-port = {port}
-web_dir = {json.dumps(str(ROOT / 'web/dist'))}
-blob_dir = {json.dumps(str(directory / 'blobs'))}
-hls_dir = {json.dumps(str(directory / 'hls'))}
-rtmp_listen = "127.0.0.1:{rtmp}"
-[database]
-url = "postgres://aero:temporary-ui-only@127.0.0.1:{pg}/aero_ui"
-max_connections = 16
-[redis]
-url = "redis://127.0.0.1:{redis}"
-[nats]
-url = "nats://127.0.0.1:{nats}"
-[auth]
-jwt_private_key_pem = """{private.read_text()}"""
-jwt_public_key_pem = """{public.read_text()}"""
-issuer = "aero-im-ui-smoke"
-access_ttl_secs = 3600
-refresh_ttl_secs = 604800
-[telemetry]
-log_level = "warn"
-'''
-        (directory / 'config.toml').write_text(config)
-        os.chmod(directory / 'config.toml', 0o600)
-        # Do not inherit paid providers, another deployment's AERO env, or credentials.
-        system_keys = {'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}
-        env = {key: value for key, value in os.environ.items() if key in system_keys}
-        env.update(AERO_RATE_LIMIT_PER_SEC='1000', AERO_AUTH_RATE_LIMIT_PER_SEC='1000',
-                   AERO_INSTANCE_ID=prefix, AERO_BLOB_BACKEND='local', AERO_PUBLIC_BASE_URL=f'http://127.0.0.1:{port}')
-        run(str(ROOT / 'target/debug/aero-cli'), 'migrate', cwd=directory, env=env)
-        with (directory / 'gateway.log').open('wb') as output:
-            process = subprocess.Popen([str(ROOT / 'target/debug/aero-server')], cwd=directory,
-                                       env=env, stdout=output, stderr=output, start_new_session=True)
-        base = f'http://127.0.0.1:{port}'
-        for _ in range(150):
-            if process.poll() is not None:
-                raise RuntimeError('temporary gateway exited; inspect its local log')
-            try:
-                with urllib.request.urlopen(base + '/health/ready', timeout=1) as response:
-                    if response.status == 200:
-                        break
-            except Exception:
-                time.sleep(.2)
-        else:
-            raise RuntimeError('temporary gateway did not become ready')
-        yield base
-    finally:
-        if process is not None:
-            stop(process)
-        for name in reversed(containers):
-            subprocess.run(['docker', 'rm', '-f', '-v', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def query(selector: str) -> str:
-    return f'document.querySelector({json.dumps(selector)})'
-
-
-async def condition(page, expression: str, label: str, timeout: float = 20):
-    try:
-        return await wait_for(label, time.monotonic() + timeout,
-                              lambda: page.evaluate(f'Boolean({expression})'), bool)
-    except Exception as reason:
-        alerts = await page.evaluate('[...document.querySelectorAll("[role=alert]")].map(el => el.textContent.slice(0, 300))')
-        navigation = await page.evaluate('({workspace:document.querySelector("select[aria-label=切换工作区]")?.value, room:document.querySelector(".conversation-header")?.textContent.slice(0,150), located:document.querySelector(".located-message")?.textContent.slice(0,150), dialog:document.querySelector("[role=dialog]")?.textContent.slice(0,500)})')
-        buttons = await page.evaluate('[...document.querySelectorAll("[role=dialog] button")].map(el => ({text:el.textContent.trim(),disabled:el.disabled}))')
-        exceptions = [event.get('params', {}).get('exceptionDetails', {}).get('text', '') for event in page.events if event.get('method') == 'Runtime.exceptionThrown']
-        raise RuntimeError(f'{label} failed; UI alerts={json.dumps(alerts, ensure_ascii=False)}; navigation={json.dumps(navigation, ensure_ascii=False)}; buttons={json.dumps(buttons, ensure_ascii=False)}; exceptions={json.dumps(exceptions)}') from reason
-
-
-async def click(page, text: str, scope: str = 'document'):
-    await page.evaluate(f'''(() => {{
-      const button = [...{scope}.querySelectorAll('button')].find(el => el.textContent.trim() === {json.dumps(text)} && !el.disabled);
-      if (!button) throw new Error('missing available button'); button.click();
-    }})()''')
-
-
-async def input_value(page, selector: str, value: str):
-    await page.evaluate(f'''(() => {{
-      const input = document.querySelector({json.dumps(selector)});
-      if (!input) throw new Error('missing input'); input.value = {json.dumps(value)};
-      input.dispatchEvent(new Event('input', {{bubbles:true}}));
-    }})()''')
-
-
-async def register(page, name: str, nonce: str):
-    await condition(page, 'document.querySelector(".auth-form")', 'login surface')
-    await click(page, '注册', 'document.querySelector(".auth-tabs")')
-    await input_value(page, '.auth-form input[type="email"]', f'{name.lower()}-{nonce}@example.test')
-    await input_value(page, '.auth-form input[type="text"]', name)
-    await input_value(page, '.auth-form input[type="password"]', f'Ui-smoke-{nonce}-A9!')
-    await page.evaluate('document.querySelector("form.auth-form").requestSubmit()')
-    await condition(page, 'document.querySelector(".chat-page")', 'registered chat shell')
-
-
-async def select_team(page):
-    await condition(page, 'document.querySelector("select[aria-label=切换工作区]")?.options.length > 1', 'accessible workspace list')
-    await page.evaluate('''(() => {
-      const select = document.querySelector('select[aria-label=切换工作区]');
-      select.value = [...select.options].find(el => el.textContent === 'UI smoke team').value;
-      select.dispatchEvent(new Event('change', {bubbles:true}));
-    })()''')
-
-
-async def lose_committed_write_response(page, suffix: str):
-    """Drop only this test profile's first successful response, not the write.
-
-    The backend is real; this reproduces the external-success/local-unknown
-    window without mocking either persistence or the server's idempotency.
-    """
-    await page.evaluate(f'''(() => {{
-      const original = window.fetch;
-      window.__lostWriteStatus = null;
-      window.fetch = async (...args) => {{
-        const response = await original(...args);
-        if (args[1]?.method === 'POST' && new URL(String(args[0]), location.href).pathname.endsWith({json.dumps(suffix)}) && response.ok) {{
-          window.fetch = original; window.__lostWriteStatus = response.status;
-          throw new Error('UI smoke: successful response lost');
-        }}
-        return response;
-      }};
-    }})()''')
-
-
-async def close_dialog(page):
-    await click(page, '关闭', 'document.querySelector("[role=dialog]")')
-    await condition(page, '!document.querySelector("[role=dialog]")', 'dialog closed')
-
+from sfu_browser_smoke import create_page, wait_for_devtools_port
+from im_ui_backend import isolated_backend, run, stop
+from im_ui_controls import query, condition, open_navigation, close_navigation, press_key, click, click_when_available, input_value, register, select_team, lose_committed_write_response, close_dialog
+from im_ui_controls import initialize_cache_if_lost
+from im_connection_smoke import observe_transport, exercise_connection, pause_transport, resume_transport
+from im_membership_epoch_browser import exercise_membership_epochs, select_room as select_visible_room
 
 def totp(secret: str) -> str:
     value = secret + '=' * ((8 - len(secret) % 8) % 8)
@@ -257,7 +68,48 @@ def seed_webhook_dlq(directory: Path, room: str, actor: str):
     return str(delivery)
 
 
-async def exercise(base: str, directory: Path, chrome: str):
+def observe_message_receipt(directory: Path, actor: str, client: str, room: str):
+    key = uuid.UUID(client)
+    value = fixture_sql(directory, f"SELECT m.id FROM message_send_keys k JOIN messages m ON m.id=k.message_id WHERE k.sender_id='{ulid_uuid(actor)}' AND k.client_message_id='{key}' AND m.room_id='{ulid_uuid(room)}'")
+    if not value:
+        return None
+    # UUID-backed MessageIds use the same canonical ULID encoding as the API.
+    integer = uuid.UUID(value).int
+    alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+    result = ''
+    for _ in range(26):
+        result = alphabet[integer & 31] + result
+        integer >>= 5
+    return result
+
+
+def observe_delivery_cursor(directory: Path, actor: str, room: str, session_id: str | None = None, cache_id: str | None = None):
+    if cache_id is not None and session_id is None:
+        raise RuntimeError('cache observation requires a server-confirmed session')
+    table = 'cache_delivery_cursors' if cache_id is not None else ('session_delivery_cursors' if session_id is not None else 'delivery_cursors')
+    session_filter = f" AND session_id='{ulid_uuid(session_id)}'" if session_id is not None else ''
+    cache_filter = f" AND cache_id='{uuid.UUID(cache_id)}'" if cache_id is not None else ''
+    value = fixture_sql(directory, f"SELECT last_delivery_ordinal FROM {table} WHERE participant_id='{ulid_uuid(actor)}' AND room_id='{ulid_uuid(room)}'{session_filter}{cache_filter}")
+    return int(value) if value else None
+
+
+async def verify_notification_projection(directory: Path, reader, text: str, suppressed: bool):
+    await condition(reader, 'document.querySelector(".message-scroll")?.textContent.includes(' + json.dumps(text) + ')', 'preferences never hide the actual room message')
+    message = await reader.evaluate('[...document.querySelectorAll(".message-scroll .message-row[data-message-id]")].find(el=>el.textContent.includes(' + json.dumps(text) + ')).dataset.messageId')
+    recipient = await reader.evaluate('localStorage.getItem("aero_pid")')
+    for _ in range(80):
+        complete = fixture_sql(directory, f"SELECT completed_at IS NOT NULL FROM message_side_effect_jobs WHERE message_id='{ulid_uuid(message)}' AND kind='notifications' ORDER BY mutation_version DESC LIMIT 1")
+        if complete == 't':
+            break
+        await asyncio.sleep(.1)
+    else:
+        raise RuntimeError('notification side effect did not complete; absence is not suppression proof')
+    count = fixture_sql(directory, f"SELECT count(*) FROM notifications WHERE message_id='{ulid_uuid(message)}' AND participant_id='{ulid_uuid(recipient)}'")
+    if count != ('0' if suppressed else '1'):
+        raise RuntimeError(f'notification projection mismatch: expected suppressed={suppressed}, rows={count}')
+
+
+async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs_only: bool = False):
     processes = []
     pages = []
     nonce = secrets.token_hex(5)
@@ -272,16 +124,62 @@ async def exercise(base: str, directory: Path, chrome: str):
                     f'--user-data-dir={profile}', 'about:blank'], stdout=subprocess.DEVNULL,
                     stderr=log, start_new_session=True)
             processes.append(process)
-            port = await wait_for_devtools_port(profile, process, 15)
+            try:
+                port = await wait_for_devtools_port(profile, process, 15)
+            except Exception as reason:
+                # Startup is before login: preserve bounded diagnostics rather
+                # than deleting the only evidence with the disposable profile.
+                diagnostics = (directory / f'chrome-{index}.log').read_text(errors='replace')[-4000:]
+                raise RuntimeError(f'isolated Chrome {index} startup failed: {diagnostics}') from reason
             pages.append(await create_page(port, base + '/', 15))
         a, b = pages
         for page in pages:
             # Automation accepts the explicit native confirmation; preserve this across fixture reloads.
             await page.command('Page.addScriptToEvaluateOnNewDocument', {'source': 'window.confirm = () => true'})
             await page.evaluate('window.confirm = () => true')
+            await observe_transport(page)
         await b.command('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
         await register(a, 'UI-Alice', nonce)
         await register(b, 'UI-Bob', nonce)
+        # Real responsive navigation, with one permanently owned workspace panel.
+        await condition(b, 'document.querySelector("[data-navigation-panel]")?.hidden', 'mobile navigation initially closed')
+        await b.command('Page.bringToFront')
+        await b.evaluate('''(() => {
+          window.__persistentNavigation=document.querySelector('[data-navigation-panel]');
+          window.__persistentWorkspaceSelect=document.querySelector('select[aria-label=切换工作区]');
+          window.__navigationTrigger=document.querySelector('.mobile-navigation-trigger');
+          window.__navigationTrigger.focus();
+        })()''')
+        await press_key(b, 'Enter')
+        await condition(b, 'document.querySelector("[data-navigation-panel]")?.contains(document.activeElement) && document.querySelector("main").inert && document.querySelector(".topbar").inert && document.body.style.overflow === "hidden"', 'native navigation Enter opens focus/scroll/inert boundary')
+        await b.evaluate('''(() => {const panel=window.__persistentNavigation;[...panel.querySelectorAll('button:not(:disabled),select:not(:disabled),input:not(:disabled)')].at(-1).focus();})()''')
+        await press_key(b, 'Tab')
+        await condition(b, 'document.activeElement?.hasAttribute("data-navigation-close")', 'navigation native Tab wraps within surface')
+        await condition(b, 'document.querySelector("select[aria-label=切换工作区]")?.value', 'workspace resolved before validation')
+        await b.evaluate('window.__persistentNavigation.querySelector("button[aria-label=新建房间]").click()')
+        await input_value(b, '.new-room-form input', '界' * 43)
+        await b.evaluate('document.querySelector(".new-room-form").requestSubmit()')
+        await condition(b, 'window.__persistentNavigation.querySelector("[role=alert]")?.textContent.includes("128 UTF-8") && document.querySelector("main").inert', 'creation validation is visible inside navigation, not inert background')
+        await b.evaluate('window.__persistentNavigation.querySelector("button[aria-label=新建房间]").click()')
+        await b.command('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 480, 'deviceScaleFactor': 1, 'mobile': True})
+        await condition(b, 'window.__persistentNavigation.getBoundingClientRect().bottom <= innerHeight + 1 && !window.__persistentNavigation.hidden', 'dynamic viewport bounds navigation without dropping owner')
+        await b.command('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
+        await press_key(b, 'Escape')
+        await condition(b, 'window.__persistentNavigation.hidden && document.activeElement === window.__navigationTrigger && !document.querySelector("main").inert && document.body.style.overflow !== "hidden"', 'navigation Escape restores opener and background')
+        await open_navigation(b)
+        await click(b, '工作区与成员')
+        await condition(b, 'document.querySelector(".workspace-dialog")?.contains(document.activeElement) && window.__persistentNavigation.inert', 'child management dialog owns focus over suspended navigation')
+        await press_key(b, 'Escape')
+        await condition(b, '!document.querySelector(".workspace-dialog") && !window.__persistentNavigation.hidden && !window.__persistentNavigation.inert && document.activeElement?.textContent.trim() === "工作区与成员"', 'child Escape resumes navigation without closing it')
+        await press_key(b, 'Escape')
+        await condition(b, 'window.__persistentNavigation.hidden && document.activeElement === window.__navigationTrigger', 'second Escape dismisses resumed navigation')
+        await b.command('Emulation.setDeviceMetricsOverride', {'width': 1100, 'height': 844, 'deviceScaleFactor': 1, 'mobile': False})
+        await condition(b, '!window.__persistentNavigation.hidden && !window.__persistentNavigation.hasAttribute("role") && document.body.style.overflow !== "hidden"', 'desktop breakpoint releases modal behavior')
+        await b.command('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
+        await condition(b, 'window.__persistentNavigation.hidden && window.__persistentNavigation === document.querySelector("[data-navigation-panel]") && window.__persistentWorkspaceSelect === document.querySelector("select[aria-label=切换工作区]") && document.querySelectorAll(".workspace-controls").length === 1', 'breakpoints keep one workspace controller and original select')
+        bounds = await b.evaluate('({width:innerWidth, content:document.documentElement.scrollWidth})')
+        if bounds['content'] > bounds['width'] + 1:
+            raise RuntimeError('mobile conversation has horizontal overflow without any modal')
         await condition(a, '!document.querySelector("select[aria-label=切换工作区]").disabled', 'workspace list')
         await click(a, '工作区与成员')
         await a.evaluate('document.querySelector("details.workspace-section").open = true')
@@ -313,6 +211,12 @@ async def exercise(base: str, directory: Path, chrome: str):
         await a.evaluate(query('button[aria-label="添加 UI-Bob 至当前房间"]') + '.click()')
         await condition(a, 'document.querySelector("[role=dialog]")?.textContent.includes("已将 UI-Bob 添加至当前房间")', 'membership committed')
         await close_dialog(a)
+        if membership_epochs_only:
+            evidence = await exercise_membership_epochs(a, b, nonce, directory, team_id)
+            if any(event.get('method') == 'Runtime.exceptionThrown' for page in pages for event in page.events):
+                raise RuntimeError('browser reported unhandled runtime exceptions')
+            print(json.dumps(evidence, ensure_ascii=False))
+            return
         # Real incoming credential creation/post/revocation. A committed response
         # loss is reconciled with the SAME UUID without recovering plaintext.
         await click(a, '房间 Webhook')
@@ -437,6 +341,7 @@ async def exercise(base: str, directory: Path, chrome: str):
         await click(b, '刷新房间')
         await condition(b, '[...document.querySelectorAll(".room-list button")].some(el => el.textContent.includes("UI smoke room"))', 'new room accessible')
         await b.evaluate('[...document.querySelectorAll(".room-list button")].find(el => el.textContent.includes("UI smoke room")).click()')
+        await condition(b, 'document.querySelector("[data-navigation-panel]").hidden && !document.querySelector("main").inert', 'accepted room selection closes navigation and releases conversation')
         await condition(b, 'document.querySelector(".conversation-header")?.textContent.includes("UI smoke room")', 'mobile conversation selected')
         await click(b, '房间 Webhook')
         await condition(b, 'document.querySelector(".webhook-list li") && !document.querySelector(".webhook-form fieldset").disabled', 'ordinary member can manage room hooks')
@@ -456,12 +361,112 @@ async def exercise(base: str, directory: Path, chrome: str):
         await input_value(a, '.composer textarea', f'Hello from UI {nonce}')
         await a.evaluate('document.querySelector("form.composer").requestSubmit()')
         await condition(b, f'document.querySelector(".message-scroll").textContent.includes({json.dumps("Hello from UI " + nonce)})', 'cross-user realtime message')
+        # Native sender control opens the minimal card via keyboard, traps Tab,
+        # and returns focus on Escape; no full identity/email/avatar fetch.
+        await b.command('Page.bringToFront')
+        await b.evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        await b.evaluate('''(() => {window.__identityTrigger=[...document.querySelectorAll('.message-row[data-message-id]')].find(el=>el.textContent.includes('Hello from UI')).querySelector('.participant-details-trigger');window.__identityTrigger.focus();})()''')
+        await condition(b, 'window.__identityTrigger?.isConnected && document.activeElement===window.__identityTrigger', 'native identity sender control focused')
+        await press_key(b, 'Enter')
+        await condition(b, 'document.querySelector(".participant-card-data")?.textContent.includes("UI-Alice") && document.querySelector(".participant-card-data")?.textContent.includes("尚未保存资料")', 'minimal live sender identity with no saved profile')
+        await condition(b, 'document.querySelector(".participant-card-dialog")?.contains(document.activeElement)', 'identity modal takes keyboard focus')
+        for _ in range(3):
+            await press_key(b, 'Tab')
+            await condition(b, 'document.querySelector(".participant-card-dialog")?.contains(document.activeElement)', 'identity modal bounds Tab traversal')
+        await press_key(b, 'Escape')
+        await condition(b, '!document.querySelector(".participant-card-dialog") && document.activeElement === window.__identityTrigger', 'identity Escape clears metadata and restores sender focus')
+        await click(b, '工作区与成员')
+        await condition(b, '[...document.querySelectorAll(".directory-list .participant-details-trigger")].some(el=>el.textContent.trim()==="UI-Alice")', 'directory identity source')
+        await b.evaluate('[...document.querySelectorAll(".directory-list .participant-details-trigger")].find(el=>el.textContent.trim()==="UI-Alice").click()')
+        await condition(b, 'document.querySelector(".participant-card-data")?.textContent.includes("UI-Alice") && !document.querySelector(".workspace-dialog")', 'directory uses the same card without stacked management dialog')
+        await close_dialog(b, keep_navigation=True)
+        await condition(b, 'document.activeElement?.textContent.trim()==="工作区与成员"', 'directory card returns focus to surviving management trigger')
+        await close_navigation(b)
+        connection_verified = await exercise_connection(a, b, nonce, receipt_message=(
+            lambda actor, client, room: observe_message_receipt(directory, actor, client, room)
+        ) if (directory / 'pg-container.txt').is_file() else None, server_cursor=(
+            lambda actor, room, session, cache: observe_delivery_cursor(directory, actor, room, session, cache)
+        ) if (directory / 'pg-container.txt').is_file() else None)
+        epoch_verified = await exercise_membership_epochs(a, b, nonce, directory, team_id) if (directory / 'pg-container.txt').is_file() else None
+        # New preferences use real UI/HTTP. SQL only OBSERVES the completed
+        # durable notification job and recipient projection in THIS isolated DB.
+        preferences_verified = (directory / 'pg-container.txt').is_file()
+        if preferences_verified:
+            async def mention(label: str, suppressed: bool):
+                text = f'@everyone UI preference {label} {nonce}'
+                await input_value(a, '.composer textarea', text)
+                await a.evaluate('document.querySelector("form.composer").requestSubmit()')
+                await verify_notification_projection(directory, b, text, suppressed)
+            await click(b, '房间通知')
+            await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")', 'caller room settings ready')
+            await b.evaluate('''(() => {const el=document.querySelector('select[aria-label="房间通知级别"]');el.value='none';el.dispatchEvent(new Event('change',{bubbles:true}));})()''')
+            await click(b, '保存房间通知级别')
+            await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")?.textContent.includes("保存级别：none")', 'room none really saved')
+            await close_dialog(b); await mention('room-none', True)
+            await click(b, '房间通知')
+            await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")', 'recheck room settings')
+            await b.evaluate('''(() => {const el=document.querySelector('select[aria-label="房间通知级别"]');el.value='all';el.dispatchEvent(new Event('change',{bubbles:true}));})()''')
+            await click(b, '保存房间通知级别')
+            await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")?.textContent.includes("保存级别：all")', 'room all restored')
+            await condition(b, '[...document.querySelectorAll(".room-notification-dialog button")].some(el=>el.textContent.trim()==="静音当前房间" && !el.matches(":disabled"))', 'independent room mute writable')
+            await click(b, '静音当前房间')
+            await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")?.textContent.includes("已静音")', 'independent mute saved')
+            await close_dialog(b); await mention('room-muted-all', True)
+            await click(b, '房间通知'); await condition(b, '[...document.querySelectorAll(".room-notification-dialog button")].some(el=>el.textContent.trim()==="取消房间静音" && !el.matches(":disabled"))', 'room unmute ready')
+            await click(b, '取消房间静音'); await condition(b, 'document.querySelector(".room-notification-dialog .notification-saved-state")?.textContent.includes("未静音")', 'room unmuted')
+            await close_dialog(b)
+            await click(b, '工作区通知'); await condition(b, 'document.querySelector(".workspace-notification-dialog .notification-saved-state")?.textContent.includes("未静音")', 'caller-private workspace mute ready')
+            await lose_committed_write_response(b, '/mute'); await click(b, '静音当前工作区')
+            await condition(b, 'window.__lostWriteStatus===200 && document.querySelector(".workspace-notification-dialog")?.textContent.includes("服务器结果未确认")', 'workspace mute committed response loss')
+            await click(b, '刷新工作区静音核对'); await condition(b, 'document.querySelector(".workspace-notification-dialog .notification-saved-state")?.textContent.includes("已静音")', 'workspace mute fresh status')
+            await click(b, '重试原工作区静音'); await condition(b, 'document.querySelector(".workspace-notification-dialog")?.textContent.includes("服务器已确认通知设置") && !document.querySelector(".workspace-notification-dialog")?.textContent.includes("原操作结果未确认")', 'workspace mute retries original true rather than toggling current state')
+            await close_dialog(b); await mention('workspace-muted', True)
+            await click(a, '工作区通知'); await condition(a, 'document.querySelector(".workspace-notification-dialog .notification-saved-state")?.textContent.includes("未静音")', 'workspace mute does not disclose or affect another caller'); await close_dialog(a)
+            await click(b, '工作区通知'); await condition(b, '[...document.querySelectorAll(".workspace-notification-dialog button")].some(el=>el.textContent.trim()==="取消工作区静音" && !el.disabled)', 'workspace unmute ready')
+            await click(b, '取消工作区静音'); await condition(b, 'document.querySelector(".workspace-notification-dialog .notification-saved-state")?.textContent.includes("未静音")', 'workspace mute cleared independently')
+            await close_dialog(b); await mention('workspace-unmuted', False)
+            await click(b, '通知偏好'); await condition(b, 'document.querySelector(".notification-preferences-dialog .notification-saved-state")', 'private account preferences')
+            await b.evaluate('document.querySelector(`input[aria-label="启用每日免打扰"]`).click();document.querySelector(`input[aria-label="全天每日免打扰"]`).click()')
+            await click(b, '保存每日免打扰')
+            await condition(b, 'document.querySelector(".notification-preferences-dialog .notification-saved-state")?.textContent.includes("00:00–24:00")', 'full-day DND 1440 endpoint supported')
+            await close_dialog(b); await mention('daily-dnd', True)
+            await click(a, '通知偏好'); await condition(a, 'document.querySelector(".notification-preferences-dialog .notification-saved-state")?.textContent.includes("每日免打扰未配置")', 'DND is caller-private not another participant setting'); await close_dialog(a)
+            await click(b, '通知偏好'); await condition(b, '[...document.querySelectorAll(".notification-preferences-dialog button")].some(el=>el.textContent.trim()==="关闭每日免打扰" && !el.matches(":disabled"))', 'DND clear ready')
+            await click(b, '关闭每日免打扰'); await condition(b, 'document.querySelector(".notification-preferences-dialog .notification-saved-state")?.textContent.includes("每日免打扰未配置")', 'daily DND cleared independently')
+            await condition(b, '[...document.querySelectorAll(".notification-preferences-dialog button")].some(el=>el.textContent.trim()==="暂停消息通知" && !el.matches(":disabled"))', 'snooze control ready')
+            await lose_committed_write_response(b, '/notifications/snooze', 'PUT'); await click(b, '暂停消息通知')
+            await condition(b, 'window.__lostWriteStatus===200 && document.querySelector(".notification-preferences-dialog")?.textContent.includes("服务器结果未确认")', 'committed snooze response lost')
+            until = await b.evaluate('fetch("/api/notifications/prefs/dnd",{headers:{Authorization:`Bearer ${localStorage.getItem("aero_token")}`}}).then(value=>value.json()).then(value=>value.snooze_until)')
+            await click(b, '刷新通知偏好核对'); await condition(b, '!document.querySelector(".notification-preferences-dialog")?.textContent.includes("重新读取本人")', 'snooze refresh completed')
+            await click(b, '重试原通知偏好'); await condition(b, 'document.querySelector(".notification-preferences-dialog")?.textContent.includes("服务器已确认通知设置")', 'fixed absolute snooze replay confirmed')
+            after_until = await b.evaluate('fetch("/api/notifications/prefs/dnd",{headers:{Authorization:`Bearer ${localStorage.getItem("aero_token")}`}}).then(value=>value.json()).then(value=>value.snooze_until)')
+            if until != after_until:
+                raise RuntimeError('snooze replay changed its original absolute expiry')
+            await close_dialog(b); await mention('snoozed', True)
+            await click(b, '通知偏好'); await condition(b, '[...document.querySelectorAll(".notification-preferences-dialog button")].some(el=>el.textContent.trim()==="结束一次性暂停" && !el.matches(":disabled"))', 'snooze clear ready')
+            await click(b, '结束一次性暂停'); await condition(b, 'document.querySelector(".notification-preferences-dialog .notification-saved-state")?.textContent.includes("一次性暂停：未配置")', 'snooze cleared independently')
+            bounds = await b.evaluate('({width:innerWidth,content:document.documentElement.scrollWidth})')
+            if bounds['content'] > bounds['width']+1:
+                raise RuntimeError('mobile notification preferences overflow')
+            await close_dialog(b); await mention('restored-all', False)
         # Direct-reply threads share the production reliable WebSocket sender.
         root_id = await b.evaluate('[...document.querySelectorAll(".message-row[data-message-id]")].find(el => el.textContent.includes("Hello from UI")).dataset.messageId')
         await b.evaluate(query(f'button[aria-label="查看线程 {root_id}"]') + '.click()')
         await condition(b, 'document.querySelector(".thread-composer textarea") && !document.querySelector(".thread-dialog")?.textContent.includes("正在读取线程")', 'authorized thread root')
         await click(b, '关注线程')
         await condition(b, '[...document.querySelectorAll(".thread-dialog button")].some(el => el.textContent.trim() === "取消关注线程" && !el.disabled)', 'thread follow persisted')
+        if preferences_verified:
+            await click(b, '静音此线程')
+            await condition(b, '[...document.querySelectorAll(".thread-dialog button")].some(el=>el.textContent.trim()==="取消线程静音" && !el.disabled)', 'private thread mute confirmed without unfollowing')
+            await condition(b, '[...document.querySelectorAll(".thread-dialog button")].some(el=>el.textContent.trim()==="取消关注线程")', 'mute preserves follow')
+            await a.evaluate(query(f'button[aria-label="查看线程 {root_id}"]')+'.click()')
+            await condition(a, '[...document.querySelectorAll(".thread-dialog button")].some(el=>el.textContent.trim()==="静音此线程" && !el.disabled)', 'peer does not read another participant mute state')
+            thread_text = f'@everyone UI muted thread reply {nonce}'
+            await input_value(a, '.thread-composer textarea', thread_text); await a.evaluate('document.querySelector("form.thread-composer").requestSubmit()')
+            await condition(b, 'document.querySelector(".thread-replies")?.textContent.includes('+json.dumps(thread_text)+')', 'muted thread still receives reply frames')
+            await verify_notification_projection(directory,b,thread_text,True)
+            await close_dialog(a); await click(b, '取消线程静音')
+            await condition(b, '[...document.querySelectorAll(".thread-dialog button")].some(el=>el.textContent.trim()==="静音此线程" && !el.disabled)', 'thread mute removed independently')
         await b.evaluate('''(() => { const select = document.querySelector('select[aria-label="线程通知级别"]'); select.value = 'mentions'; select.dispatchEvent(new Event('change', {bubbles:true})); })()''')
         await click(b, '保存线程通知')
         await condition(b, '[...document.querySelectorAll(".thread-dialog button")].some(el => el.textContent.trim() === "保存线程通知" && el.disabled)', 'thread notification level confirmed')
@@ -474,7 +479,9 @@ async def exercise(base: str, directory: Path, chrome: str):
         await close_dialog(b)
         await a.evaluate(query('button[aria-label="通知收件箱"]') + '.click()')
         await condition(a, 'document.querySelector(".notification-list li")', 'real caller-private reply notification')
-        await click(a, '标记这一页已读')
+        # Rows can remain visible while a notify-triggered quiet refresh has
+        # disabled the action. Wait/click atomically without forcing it enabled.
+        await click_when_available(a, '标记这一页已读', 'document.querySelector(".notification-dialog")')
         await condition(a, 'document.querySelector(".notification-dialog").textContent.includes("不会更改消息阅读或投递游标")', 'notification read separate from message read')
         await close_dialog(a)
         await a.command('Page.reload')
@@ -505,9 +512,10 @@ async def exercise(base: str, directory: Path, chrome: str):
         await condition(b, query('button[aria-label="与 UI-Alice 私聊"]'), 'directory DM action')
         await b.evaluate(query('button[aria-label="与 UI-Alice 私聊"]') + '.click()')
         await condition(b, '!document.querySelector("[role=dialog]")', 'default-workspace DM opened')
+        await initialize_cache_if_lost(b)
         await input_value(b, '.composer textarea', f'DM from mobile {nonce}')
         await b.evaluate('document.querySelector("form.composer").requestSubmit()')
-        await condition(b, f'document.querySelector(".message-scroll").textContent.includes({json.dumps("DM from mobile " + nonce)})', 'DM confirmed')
+        await condition(b, f'[...document.querySelectorAll(".message-row")].some(el=>el.textContent.includes({json.dumps("DM from mobile " + nonce)}) && !el.querySelector(".message-delivery-status"))', 'DM server confirmed')
         # Seed only pagination fixtures via the authenticated API; all user journeys above use UI actions.
         await a.evaluate('''(async () => {
           const workspace = document.querySelector('select[aria-label=切换工作区]').value;
@@ -532,11 +540,22 @@ async def exercise(base: str, directory: Path, chrome: str):
         await a.evaluate('document.querySelector(".composer textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", isComposing:true, bubbles:true}))')
         await condition(a, 'document.querySelector(".composer textarea").value === "中文输入法草稿"', 'IME Enter does not send')
         await input_value(a, '.composer textarea', '')
-        # FTS and no-provider AI traverse the real backend, not component mocks.
+        # FTS/vector/hybrid and fallback AI traverse the real index worker/backend.
+        # This is NOT an external provider's search-quality/billing acceptance.
         await click(a, '搜索与 AI')
         await input_value(a, 'input[aria-label="搜索当前房间"]', 'Hello')
         await click(a, '搜索当前房间', 'document.querySelector("[role=dialog]")')
         await condition(a, 'document.querySelector(".research-results")?.textContent.includes("Hello from UI")', 'real room search')
+        for mode in ('vector', 'hybrid', 'fts'):
+            await a.evaluate(f'''(() => {{
+              const select = document.querySelector('select[aria-label="搜索方式"]');
+              if (!select || select.matches(':disabled') || select.closest('[hidden],[inert]') || !select.getClientRects().length || getComputedStyle(select).visibility !== 'visible') throw new Error('search mode unavailable');
+              select.value = {json.dumps(mode)};
+              select.dispatchEvent(new Event('change', {{bubbles:true}}));
+            }})()''')
+            # Submission clears old results synchronously; this observes a NEW result.
+            await click_when_available(a, '搜索当前房间', 'document.querySelector(".research-dialog")')
+            await condition(a, 'document.querySelector(".research-results")?.textContent.includes("Hello from UI")', f'live {mode} model-scoped search')
         await click(a, '摘要最近 50 条消息')
         await condition(a, 'document.querySelector(".research-text")?.textContent.length > 0', 'no-provider summary flow')
         await input_value(a, 'input[aria-label="向当前房间提问"]', 'What does this conversation discuss?')
@@ -595,6 +614,7 @@ async def exercise(base: str, directory: Path, chrome: str):
         await select_team(b)
         await condition(b, '[...document.querySelectorAll(".room-list button")].some(el => el.textContent.includes("UI smoke room"))', 'mobile collaboration room')
         await b.evaluate('[...document.querySelectorAll(".room-list button")].find(el => el.textContent.includes("UI smoke room")).click()')
+        await initialize_cache_if_lost(b)
         await click(b, '任务与投票')
         await condition(b, 'document.querySelector(".task-list")?.children.length === 3 && document.querySelector(".poll-list")', 'other member sees durable tasks and poll')
         await click(b, '查看投票')
@@ -635,6 +655,7 @@ async def exercise(base: str, directory: Path, chrome: str):
         await condition(a, '[...document.querySelectorAll(".room-list button")].some(el => el.querySelector("small")?.textContent === "direct")', 'default DM appears for its other member')
         await a.evaluate('[...document.querySelectorAll(".room-list button")].find(el => el.querySelector("small")?.textContent === "direct").click()')
         await condition(a, 'document.querySelector(".message-scroll").textContent.includes("DM from mobile")', 'DM root authorized')
+        await initialize_cache_if_lost(a)
         dm_root = await a.evaluate('[...document.querySelectorAll(".message-row[data-message-id]")].find(el => el.textContent.includes("DM from mobile")).dataset.messageId')
         await a.evaluate(query(f'button[aria-label="查看线程 {dm_root}"]') + '.click()')
         await condition(a, 'document.querySelector(".thread-composer textarea") && !document.querySelector(".thread-dialog").textContent.includes("正在读取线程")', 'DM thread ready')
@@ -646,6 +667,7 @@ async def exercise(base: str, directory: Path, chrome: str):
         await condition(b, 'document.querySelector(".notification-list li")?.textContent.includes("回复")', 'other tenant reply inbox entry')
         await click(b, '打开原消息', 'document.querySelector(".notification-list li")')
         await condition(b, f'document.querySelector(".located-message")?.textContent.includes({json.dumps("Cross workspace thread reply " + nonce)}) && document.querySelector("select[aria-label=切换工作区]").value === "00000000000000000000000000" && !document.querySelector("[role=dialog]")', 'notification reauthorized cross-workspace source')
+        await initialize_cache_if_lost(b)
         # Full profile replacement/null clears and separate relative-expiry status mutation.
         await click(a, '个人资料')
         await condition(a, 'document.querySelector("input[aria-label=个人昵称]")', 'canonical self profile')
@@ -653,6 +675,7 @@ async def exercise(base: str, directory: Path, chrome: str):
         await click(a, '保存昵称与头像')
         await condition(a, 'document.querySelector("input[aria-label=个人昵称]")?.value === "UI-Alice-profile" && document.querySelector(".profile-fields")?.disabled === false', 'profile identity updated in current app')
         await input_value(a, 'input[aria-label="资料职位"]', 'UI profile engineer')
+        await input_value(a, 'input[aria-label="资料联系电话"]', '+1 555 0100')
         await click(a, '保存全部资料字段')
         await condition(a, 'document.querySelector("input[aria-label=资料职位]")?.value === "UI profile engineer" && document.querySelector(".profile-fields")?.disabled === false', 'full profile fields persisted')
         await input_value(a, 'input[aria-label="资料状态文字"]', 'UI away')
@@ -660,6 +683,14 @@ async def exercise(base: str, directory: Path, chrome: str):
         await click(a, '保存状态与有效期')
         await condition(a, 'document.querySelector("input[aria-label=资料状态文字]")?.value === "UI away" && document.querySelector("input[aria-label=资料职位]")?.value === "UI profile engineer" && document.querySelector(".profile-fields")?.disabled === false', 'status preserves other profile fields')
         await close_dialog(a)
+        await b.evaluate('[...document.querySelectorAll(".message-row[data-message-id]")].find(el=>el.textContent.includes("Cross workspace thread reply")).querySelector(".participant-details-trigger").click()')
+        await condition(b, 'document.querySelector(".participant-card-data")?.textContent.includes("UI-Alice-profile") && document.querySelector(".participant-card-data")?.textContent.includes("UI profile engineer") && document.querySelector(".participant-card-data")?.textContent.includes("+1 555 0100") && document.querySelector(".participant-card-data")?.textContent.includes("UI away")', 'public identity card shows fresh name/profile/status across UI scope')
+        await condition(b, '!document.querySelector(".participant-card-dialog img, .participant-card-dialog a")', 'profile details have no remote avatars or automatic contact links')
+        bounds = await b.evaluate('({width:innerWidth,content:document.documentElement.scrollWidth})')
+        if bounds['content'] > bounds['width']+1:
+            raise RuntimeError('mobile participant card overflow')
+        await b.evaluate('''(() => {const select=document.querySelector('select[aria-label=切换工作区]');select.value=[...select.options].find(el=>el.textContent==='UI smoke team').value;select.dispatchEvent(new Event('change',{bubbles:true}));})()''')
+        await condition(b, '!document.querySelector(".participant-card-dialog") && !document.querySelector(".participant-card-data") && document.querySelector("select[aria-label=切换工作区]").selectedOptions[0]?.textContent === "UI smoke team"', 'scope changes forcibly discard participant PII')
         # Actual TOTP enrollment/verification and one-time recovery-code display.
         await click(a, '个人安全')
         await condition(a, '[...document.querySelectorAll("button")].some(el => el.textContent.trim() === "生成认证器密钥" && !el.disabled)', '2FA status')
@@ -678,15 +709,24 @@ async def exercise(base: str, directory: Path, chrome: str):
         # must clear cached tenant data/drafts even when native confirm returns false.
         for page in (a, b):
             await page.evaluate('{ const el = document.querySelector("select[aria-label=切换工作区]"); el.value = ' + json.dumps(team_id) + '; el.dispatchEvent(new Event("change", {bubbles:true})); }')
+            # The epoch journey adds a second room. Restore the removal fixture
+            # through visible UI, not the room list's now-different first row.
+            await select_visible_room(page, 'UI smoke room')
             await condition(page, 'document.querySelector("select[aria-label=切换工作区]").value === ' + json.dumps(team_id) + ' && document.querySelector(".conversation-header")?.textContent.includes("UI smoke room")', 'tenant restored before removal')
+            await initialize_cache_if_lost(page)
         await input_value(b, '.composer textarea', 'revoked workspace draft')
         await b.evaluate('window.confirm = () => false')
+        await close_navigation(b)
+        await condition(b, 'document.querySelector("[data-navigation-panel]").hidden', 'navigation remains closed during remote membership revocation')
+        await pause_transport(b)
         await click(a, '工作区与成员')
         await click(a, '成员角色与移除')
         await condition(a, 'document.querySelector(".member-list")?.textContent.includes("UI-Bob")', 'target member current role loaded')
         await click(a, '移除工作区成员', '[...document.querySelectorAll(".member-list li")].find(el => el.textContent.includes("UI-Bob"))')
         await condition(a, '!document.querySelector(".member-list")?.textContent.includes("UI-Bob") && document.querySelector(".member-panel")?.textContent.includes("服务器已确认成员变更")', 'membership and room edges removed')
         await close_dialog(a)
+        await resume_transport(b)
+        await condition(b, '!document.querySelector(".message-scroll")?.textContent.includes("Hello from UI") && !document.querySelector(".composer textarea")?.value.includes("revoked workspace draft")', 'fresh recovered access denial forcibly clears private history and draft', timeout=25)
         await condition(b, 'document.querySelector("select[aria-label=切换工作区]").value !== ' + json.dumps(team_id) + ' && !document.querySelector(".room-list")?.textContent.includes("UI smoke room") && !document.querySelector(".composer textarea")?.value.includes("revoked workspace draft")', 'revoked tenant cache and draft forcibly cleared', timeout=25)
         bounds = await b.evaluate('({width:innerWidth, content:document.documentElement.scrollWidth})')
         if bounds['content'] > bounds['width'] + 1:
@@ -696,9 +736,11 @@ async def exercise(base: str, directory: Path, chrome: str):
             if failures:
                 raise RuntimeError('browser reported unhandled runtime exceptions')
         print(json.dumps({'passed': ['UI registration', 'workspace creation', 'invitation acceptance',
+            'persistent mobile navigation/native Enter-Tab-Escape/child-modal focus handoff/one-owner breakpoints/dynamic viewport/no-modal overflow/visible creation validation/closed-drawer access cleanup',
             'directory room grant', 'desktop/mobile realtime', 'room-scoped attachment upload/send/download',
+            'controlled real Chrome offline queue/original UUID confirmed once/unsent draft survival/missed-message replay/edited current-head refresh/monotonic cursor/single socket/visible manual history refresh/offline-revocation forced cleanup',
             'explicit business read', 'default-workspace directory DM', 'real TOTP', 'one-time recovery display',
-            'real FTS/source location', 'no-provider summary/question flow', 'backward history paging', 'IME Enter guard',
+            'real FTS/vector/hybrid model-scoped search/source location', 'no-provider summary/question flow', 'backward history paging', 'IME Enter guard',
             'thread follow/notification level/reliable reply/whole-thread read', 'recipient-private notification read/cross-workspace authorized location',
             'workspace/room preference restore', 'profile identity/core fields/status expiry',
             'bounded invitation listing/unused-link revocation/plaintext clearing/rejected redemption',
@@ -706,8 +748,12 @@ async def exercise(base: str, directory: Path, chrome: str):
             'owner/admin audit filters/filtered CSV download/demotion read-export denial/private-data cleanup',
             'incoming webhook creation/post/revocation/committed-response replay/credential clearing/outgoing SSRF rejection/member-admin UI and HTTP denial boundary',
             *(['isolated DB DLQ fixture/admin metadata/requeue committed-response replay/one atomic audit'] if fixture_delivery else []),
+            *(['private room-level/independent room-thread mute/full-day UTC DND/fixed-snooze response-loss replay/real completed notification suppression without hiding messages', 'workspace independent mute/private status/committed-response original-boolean replay/real suppression-and-unmute without hiding messages'] if preferences_verified else []),
+            'minimal live public participant card/shared message-directory entry/nullable profile/fresh profile-status/no remote avatar or email/keyboard Tab-Escape-focus/mobile bounds/scope PII cleanup',
             'task committed-response loss/reload/retry', 'task status/source location',
             'action item preview/edited confirmation/batch replay', 'poll realtime/own choices/multi-choice incremental replay/single-choice replacement/close'],
+            'connection_evidence': connection_verified,
+            'membership_epoch_evidence': epoch_verified,
             'environment': 'localhost/disposable', 'production_acceptance': False}, ensure_ascii=False))
     finally:
         for page in pages:
@@ -720,15 +766,26 @@ async def exercise(base: str, directory: Path, chrome: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--isolated', action='store_true')
+    parser.add_argument('--pg-image', default='pgvector/pgvector:pg17', help='Cached isolated PostgreSQL image with real pgvector (no stub)')
+    parser.add_argument('--redis-image', default='redis:7-alpine', help='Cached isolated Redis image')
     parser.add_argument('--base-url')
+    parser.add_argument('--membership-epochs-only', action='store_true', help='Run the new current Solid eligibility ABA journeys after real UI setup')
     parser.add_argument('--chrome', default='/usr/bin/google-chrome')
+    parser.add_argument('--evidence-dir', type=Path, help='Retain isolated run logs/profiles in a new private directory')
     args = parser.parse_args()
     if not args.isolated and not args.base_url:
         parser.error('use --isolated or an authorized disposable --base-url')
-    with tempfile.TemporaryDirectory(prefix='aero-im-ui-smoke-') as temp:
+    if args.membership_epochs_only and not args.isolated:
+        parser.error('membership epochs require --isolated owned PG evidence')
+    if args.evidence_dir:
+        if not args.isolated:
+            parser.error('--evidence-dir requires owned --isolated services')
+        args.evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    evidence = contextlib.nullcontext(args.evidence_dir.resolve()) if args.evidence_dir else tempfile.TemporaryDirectory(prefix='aero-im-ui-smoke-')
+    with evidence as temp:
         directory = Path(temp)
-        with isolated_backend(directory) if args.isolated else contextlib.nullcontext(args.base_url) as base:
-            asyncio.run(exercise(base, directory, args.chrome))
+        with isolated_backend(directory, pg_image=args.pg_image, redis_image=args.redis_image) if args.isolated else contextlib.nullcontext(args.base_url) as base:
+            asyncio.run(exercise(base, directory, args.chrome, membership_epochs_only=args.membership_epochs_only))
 
 
 if __name__ == '__main__':

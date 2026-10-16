@@ -10,13 +10,14 @@ interface Context {
   onAccessLost: (status: number) => void
   subscribe: (event: string, callback: (frame?: { room_id?: string; message?: Message }) => void) => () => void
 }
-type Mutation = { kind: 'follow'; following: boolean } | { kind: 'level'; level: ThreadLevel } | { kind: 'read' }
+type Mutation = Readonly<{ kind: 'follow'; following: boolean } | { kind: 'level'; level: ThreadLevel } | { kind: 'mute'; muted: boolean } | { kind: 'read' }>
 export function createThread(context: Context) {
   const [rootId, setRootId] = createSignal('')
   const [rootSnapshot, setRootSnapshot] = createSignal<Message | null>(null)
   const [snapshots, setSnapshots] = createSignal<Message[]>([])
   const [summary, setSummary] = createSignal<ThreadSummary | null>(null)
   const [following, setFollowing] = createSignal(false)
+  const [muted, setMuted] = createSignal(false)
   const [level, setLevel] = createSignal<ThreadLevel>('all')
   const [unread, setUnread] = createSignal(0)
   const [loading, setLoading] = createSignal(false)
@@ -40,12 +41,13 @@ export function createThread(context: Context) {
     setError(reason instanceof Error ? reason.message : '线程操作失败')
     if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) {
       setRootSnapshot(null); setRootId(''); setSnapshots([]); setSummary(null); setRetry(null)
+      setFollowing(false); setMuted(false); setLevel('all'); setUnread(0)
       if (reason.status !== 404) context.onAccessLost(reason.status)
     }
   }
-  const load = async (cursor?: string, resolving = false): Promise<void> => {
+  const load = async (cursor?: string, resolving = false, quiet = false): Promise<void> => {
     const room = context.roomId(); const attempt = generation; const revision = ++loadGeneration
-    setLoading(true); setError('')
+    setLoading(true); if (!quiet) setError('')
     try {
       let id = rootId()
       if (resolving) {
@@ -64,18 +66,18 @@ export function createThread(context: Context) {
         }
       }
       if (!id) return
-      const [message, page, follow, prefs, count] = await Promise.all([
-        api.getMessage(id), api.threadPage(id, cursor), api.threadFollowing(id), api.threadLevel(id), api.threadUnread(id),
+      const [message, page, follow, prefs, count, mute] = await Promise.all([
+        api.getMessage(id), api.threadPage(id, cursor), api.threadFollowing(id), api.threadLevel(id), api.threadUnread(id), api.threadMuted(id),
       ])
       if (!active(attempt, room) || revision !== loadGeneration) return
       if (!validThreadMessage(message, room) || message.id !== id || message.reply_to || message.deleted_at || message.recalled_at
-        || !validThreadPage(page, room, id, cursor) || typeof follow?.following !== 'boolean' || !validLevel(prefs?.level) || !isCount(count?.unread)) {
+        || !validThreadPage(page, room, id, cursor) || typeof follow?.following !== 'boolean' || !validLevel(prefs?.level) || !isCount(count?.unread) || mute?.root_message_id !== id || typeof mute.muted !== 'boolean') {
         setRootSnapshot(null); setRootId(''); setSnapshots([]); setSummary(null)
         throw new Error('线程响应或归属无效')
       }
       context.ingest(room, [message, ...page.replies])
       setRootSnapshot(message); setSnapshots(page.replies); setSummary(page.summary)
-      setFollowing(follow.following); setLevel(prefs.level); setUnread(count.unread)
+      setFollowing(follow.following); setMuted(mute.muted); setLevel(prefs.level); setUnread(count.unread)
       if (cursor !== after()) setPageNumber(cursor ? pageNumber() + 1 : 1)
       setAfter(cursor); setHasNext(page.replies.length === 50)
     } catch (e) { if (active(attempt, room) && revision === loadGeneration) failure(e) }
@@ -85,7 +87,7 @@ export function createThread(context: Context) {
     const selected = context.selectedId(); void context.roomId()
     generation += 1; loadGeneration += 1
     setRootId(''); setRootSnapshot(null); setSnapshots([]); setSummary(null); setRetry(null)
-    setLoading(false); setSaving(false); setFollowing(false); setUnread(0); setLevel('all'); setError(''); setNotice('')
+    setLoading(false); setSaving(false); setFollowing(false); setMuted(false); setUnread(0); setLevel('all'); setError(''); setNotice('')
     setAfter(undefined); setPageNumber(1); setHasNext(false)
     if (selected) untrack(() => { void load(undefined, true) })
   })
@@ -103,13 +105,17 @@ export function createThread(context: Context) {
     void load(cursor)
   }
   const mutate = async (intent: Mutation): Promise<void> => {
-    if (saving() || !live()) return
+    if (saving() || loading() || !live() || (retry() && intent !== retry())) return
+    intent = Object.freeze({ ...intent })
     const id = rootId(); const room = context.roomId(); const attempt = generation
     setSaving(true); setError(''); setNotice(''); setRetry(null)
     try {
       if (intent.kind === 'follow') {
         const result = await api.setThreadFollowing(id, intent.following)
         if (typeof result?.following !== 'boolean' || result.following !== intent.following) throw new Error('线程关注响应无效')
+      } else if (intent.kind === 'mute') {
+        const result = await api.setThreadMuted(id, intent.muted)
+        if (result?.root_message_id !== id || result.muted !== intent.muted) throw new Error('线程静音回执或归属无效')
       } else if (intent.kind === 'level') {
         const result = await api.setThreadLevel(id, intent.level)
         if (result?.root_message_id !== id || result.level !== intent.level) throw new Error('线程通知设置响应无效')
@@ -128,11 +134,11 @@ export function createThread(context: Context) {
   const schedule = (frame: { room_id?: string; message?: Message } = {}): void => {
     const room = frame.room_id ?? frame.message?.room_id
     if (!context.selectedId() || !rootId() || loading() || document.visibilityState === 'hidden' || (room && room !== context.roomId()) || debounce !== undefined) return
-    debounce = setTimeout(() => { debounce = undefined; void load(after()) }, 500)
+    debounce = setTimeout(() => { debounce = undefined; void load(after(), false, true) }, 500)
   }
   onMount(() => {
     for (const event of ['message', 'open']) off.push(context.subscribe(event, schedule))
-    timer = setInterval(() => { if (context.selectedId() && !loading() && !saving() && document.visibilityState !== 'hidden') void load(after()) }, 15000)
+    timer = setInterval(() => { if (context.selectedId() && !loading() && !saving() && document.visibilityState !== 'hidden') void load(after(), false, true) }, 15000)
   })
   onCleanup(() => {
     disposed = true; generation += 1; loadGeneration += 1
@@ -140,6 +146,6 @@ export function createThread(context: Context) {
     if (debounce !== undefined) clearTimeout(debounce)
     for (const unsubscribe of off) unsubscribe()
   })
-  return { root, rootId, replies, pending, summary, following, level, unread, loading, saving, live,
+  return { root, rootId, replies, pending, summary, following, muted, level, unread, loading, saving, live,
     error, notice, retry, hasNext, pageNumber, newest, next, mutate }
 }

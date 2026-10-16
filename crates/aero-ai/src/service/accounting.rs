@@ -26,9 +26,10 @@ use super::{
 const WHISPER_ESTIMATE_MICROS: u64 = 6_000;
 const COMPLETION_OUTCOME: &str = "anthropic_completion_v1";
 const AGENT_TURN_OUTCOME: &str = "anthropic_agent_turn_v1";
-const EMBEDDING_OUTCOME: &str = "embedding_f32_v1";
 const TRANSCRIPT_OUTCOME: &str = "transcript_v1";
 const STREAM_OUTCOME: &str = "anthropic_stream_v1";
+
+mod embedding;
 
 enum ProviderReservation {
     Acquired(UsageReservation),
@@ -39,11 +40,6 @@ enum ProviderReservation {
 struct CompletionOutcome {
     text: String,
     usage: Usage,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EmbeddingOutcome {
-    values: Vec<f32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -649,78 +645,6 @@ impl AiService {
         Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async {
             rx.recv().await.map(|item| (item, rx))
         })))
-    }
-
-    pub async fn embed_text_with_context(
-        &self,
-        text: &str,
-        context: UsageContext,
-        operation: &str,
-    ) -> Result<Vec<f32>> {
-        if !self.embedder.is_paid_provider() {
-            return self.embedder.embed_one(text).await;
-        }
-        let micros = CostModel::default().embed_micros;
-        let reservation = match self
-            .reserve_provider_micros(context, operation, "embed", micros, EMBEDDING_OUTCOME)
-            .await?
-        {
-            ProviderReservation::Acquired(reservation) => reservation,
-            ProviderReservation::Replayed(outcome) => {
-                let saved: EmbeddingOutcome =
-                    Self::decode_provider_outcome(outcome, EMBEDDING_OUTCOME)?;
-                return Ok(saved.values);
-            }
-        };
-        let embedding = match self.embedder.embed_one(text).await {
-            Ok(embedding) => embedding,
-            Err(error) => return Err(self.settle_provider_error(reservation, error).await),
-        };
-        let outcome = Self::encode_provider_outcome(
-            EMBEDDING_OUTCOME,
-            &EmbeddingOutcome {
-                values: embedding.clone(),
-            },
-        )?;
-        self.finalize_provider_micros(reservation, context, "embed", micros, outcome)
-            .await?;
-        Ok(embedding)
-    }
-
-    pub(crate) async fn embed_query_with_context(
-        &self,
-        text: &str,
-        context: UsageContext,
-        operation: &str,
-    ) -> Result<Vec<f32>> {
-        if !self.embedder.is_paid_provider() {
-            return self.embedder.embed_query(text).await;
-        }
-        let micros = CostModel::default().embed_micros;
-        let reservation = match self
-            .reserve_provider_micros(context, operation, "embed_query", micros, EMBEDDING_OUTCOME)
-            .await?
-        {
-            ProviderReservation::Acquired(reservation) => reservation,
-            ProviderReservation::Replayed(outcome) => {
-                let saved: EmbeddingOutcome =
-                    Self::decode_provider_outcome(outcome, EMBEDDING_OUTCOME)?;
-                return Ok(saved.values);
-            }
-        };
-        let embedding = match self.embedder.embed_query(text).await {
-            Ok(embedding) => embedding,
-            Err(error) => return Err(self.settle_provider_error(reservation, error).await),
-        };
-        let outcome = Self::encode_provider_outcome(
-            EMBEDDING_OUTCOME,
-            &EmbeddingOutcome {
-                values: embedding.clone(),
-            },
-        )?;
-        self.finalize_provider_micros(reservation, context, "embed_query", micros, outcome)
-            .await?;
-        Ok(embedding)
     }
 
     pub async fn transcribe_with_context(

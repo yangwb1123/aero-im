@@ -1,5 +1,10 @@
 export class WsClient {
-  constructor(options?: { cursorStorage?: Storage | null })
+  constructor(options?: { cursorStorage?: Storage | null; cursorScope?: 'session' | 'cache' })
+  readonly cursorScope: 'session' | 'cache'
+  invalidateDeliveryCache(): void
+  initializeDeliveryCache(): boolean
+  retryDeliveryCacheStorage(): boolean
+  isAcceptedReady(): boolean
   readonly ws: WebSocket | null
   token: string | null
   connectionId: number
@@ -19,6 +24,7 @@ export class WsClient {
     clientMessageId?: string | null,
   ): boolean
   joinRoom(roomId: string): boolean
+  retryConnection(): boolean
   close(): void
   supports(capability: string): boolean
   pauseDeliveryAcks(): (success: boolean) => void

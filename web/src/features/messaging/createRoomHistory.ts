@@ -23,8 +23,10 @@ interface HistoryContext {
 export function createRoomHistory(context: HistoryContext) {
   const [loadingMessages, setLoadingMessages] = createSignal(false)
   const [loadingOlder, setLoadingOlder] = createSignal(false)
+  const [refreshingMessages, setRefreshingMessages] = createSignal(false)
   const [canLoadOlder, setCanLoadOlder] = createSignal(false)
   const [olderError, setOlderError] = createSignal('')
+  const [historyError, setHistoryError] = createSignal('')
   let cursor: string | undefined
   let generation = 0
   let disposed = false
@@ -35,32 +37,51 @@ export function createRoomHistory(context: HistoryContext) {
     cursor = undefined
     setLoadingMessages(false)
     setLoadingOlder(false)
+    setRefreshingMessages(false)
     setCanLoadOlder(false)
     setOlderError('')
+    setHistoryError('')
   }
-  const loadMessages = async (roomId: string): Promise<void> => {
+  const loadMessages = async (roomId: string, refresh = false): Promise<void> => {
     const attempt = ++generation
-    setLoadingMessages(true)
+    setLoadingMessages(!refresh)
+    setRefreshingMessages(refresh)
     setLoadingOlder(false)
-    setCanLoadOlder(false)
+    if (!refresh) setCanLoadOlder(false)
     setOlderError('')
+    setHistoryError('')
     context.joinRoom(roomId)
     try {
       const rows = messagePage(await api.listMessages(roomId), roomId)
       if (disposed || attempt !== generation || roomId !== context.currentRoomId()) return
-      cursor = oldestId(rows)
-      setCanLoadOlder(rows.length === 100 && Boolean(cursor))
+      // A head refresh must not move an already paged backward cursor forward.
+      if (!refresh || !cursor) {
+        cursor = oldestId(rows)
+        setCanLoadOlder(rows.length === 100 && Boolean(cursor))
+      }
+      const restore = refresh ? context.beforePrepend() : undefined
       context.ingest(roomId, rows)
+      restore?.()
     } catch (reason) {
-      if (!disposed && attempt === generation && roomId === context.currentRoomId()) context.onError(roomId, reason)
+      if (!disposed && attempt === generation && roomId === context.currentRoomId()) {
+        setHistoryError(reason instanceof Error ? reason.message : '本次消息读取未完成，请检查连接后刷新。')
+        context.onError(roomId, reason)
+      }
     } finally {
-      if (!disposed && attempt === generation && roomId === context.currentRoomId()) setLoadingMessages(false)
+      if (!disposed && attempt === generation && roomId === context.currentRoomId()) {
+        setLoadingMessages(false); setRefreshingMessages(false)
+      }
     }
+  }
+  const refreshMessages = async (): Promise<void> => {
+    const roomId = context.currentRoomId()
+    if (disposed || !roomId || loadingMessages() || loadingOlder() || refreshingMessages()) return
+    await loadMessages(roomId, true)
   }
   const loadOlder = async (): Promise<void> => {
     const roomId = context.currentRoomId()
     const before = cursor
-    if (!roomId || !before || !canLoadOlder() || loadingMessages() || loadingOlder()) return
+    if (!roomId || !before || !canLoadOlder() || loadingMessages() || loadingOlder() || refreshingMessages()) return
     const attempt = generation
     setLoadingOlder(true)
     setOlderError('')
@@ -83,5 +104,5 @@ export function createRoomHistory(context: HistoryContext) {
       if (!disposed && attempt === generation && roomId === context.currentRoomId()) setLoadingOlder(false)
     }
   }
-  return { loadingMessages, loadingOlder, canLoadOlder, olderError, reset, loadMessages, loadOlder }
+  return { loadingMessages, loadingOlder, refreshingMessages, canLoadOlder, olderError, historyError, reset, loadMessages, loadOlder, refreshMessages }
 }

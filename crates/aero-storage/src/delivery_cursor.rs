@@ -168,11 +168,21 @@ impl DeliveryCursorRepo {
     /// # Errors
     /// Propagates any [`sqlx::Error`].
     pub async fn clear_room(&self, room: RoomId) -> Result<u64, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM delivery_cursors WHERE room_id = $1")
+        let mut tx = self.pool.begin().await?;
+        let legacy = sqlx::query("DELETE FROM delivery_cursors WHERE room_id = $1")
             .bind(room.to_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected())
+        let sessions = sqlx::query("DELETE FROM session_delivery_cursors WHERE room_id = $1")
+            .bind(room.to_uuid())
+            .execute(&mut *tx)
+            .await?;
+        let caches = sqlx::query("DELETE FROM cache_delivery_cursors WHERE room_id = $1")
+            .bind(room.to_uuid())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(legacy.rows_affected() + sessions.rows_affected() + caches.rows_affected())
     }
 }
 
@@ -180,7 +190,7 @@ impl DeliveryCursorRepo {
 ///
 /// ```text
 /// DATABASE_URL=postgres://aero:aero_dev_pw@localhost:5432/aero \
-///   cargo test -p aero-storage --lib -- --ignored delivery_cursor
+///   cargo test -p aero-storage --lib delivery_cursor -- --ignored --test-threads=1
 /// ```
 #[cfg(test)]
 mod db_tests {

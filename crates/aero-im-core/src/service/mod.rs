@@ -16,6 +16,9 @@ pub(crate) mod outbox;
 /// Durable post-commit notification and AI work.
 pub(crate) mod side_effects;
 
+/// Room mute/level and account DND/snooze filtering for existing candidates.
+mod notification_preferences;
+
 /// Reaction operations: toggle, list aggregates.
 pub(crate) mod reactions;
 

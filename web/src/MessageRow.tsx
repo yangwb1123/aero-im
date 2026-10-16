@@ -38,6 +38,7 @@ export interface MessageRowProps {
   onDelete: (message: Message) => void
   onBeginReply: (message: Message) => void
   onOpenThread?: (message: Message) => void
+  onViewParticipant?: (id: string, returnFocus?: HTMLElement) => void
   located?: boolean
   onToggleReaction: (message: Message, emoji: string) => void
   onRetryDelivery: (clientMessageId: string) => void
@@ -58,7 +59,9 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
       <IrisAvatar name={senderName()} size={32} />
       <div class="message-body">
         <div class="message-meta">
-          <strong>{senderName()}</strong>
+          <Show when={props.onViewParticipant} fallback={<strong>{senderName()}</strong>}>
+            <button type="button" class="participant-details-trigger" aria-label={`查看 ${senderName()} 的身份详情`} onClick={(event) => props.onViewParticipant?.(message().sender_id, event.currentTarget)}>{senderName()}</button>
+          </Show>
           <time>{messageTime(message().created_at)}</time>
         </div>
         <Show when={props.deliveryStatus()}>

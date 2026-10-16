@@ -11,7 +11,7 @@
 --    PREREQUISITES and must already be complete (rows_copied = 0) before you run
 --    this. See migrations/0148_messages_partition_shadow.sql.
 --
---  This exact script was END-TO-END VERIFIED on a throwaway database
+--  Previous revisions were END-TO-END VERIFIED on a throwaway database
 --  (a brand-new pgvector:pg17 database, NOT the shared aero DB), most recently
 --  on 2026-07-28 against the current chain through
 --  `0176_rolling_upgrade_fences.sql` (runbook §5d:
@@ -25,7 +25,11 @@
 --  the migration chain noted above, not that the window is optional — and not
 --  that a LATER schema change to `messages` can't reintroduce the same class of
 --  gap. Migration 0174's `delivery_ordinal` mirror and this final sync/parity
---  revision were included in the latest rehearsal (runbook §5c).
+--  revision were included in that historical rehearsal (runbook §5c).
+--  0253 adds recalled/provenance projection, two-pass index sync and a full-row
+--  parity gate below. The FULL destructive script/rollback has NOT been rerun
+--  against 0253. Re-derive ALL current FKs/triggers/indexes and rehearse before
+--  scheduling a window; the historical 0176 evidence is NOT current acceptance.
 -- ===========================================================================
 --
 -- ─── DESIGN DECISION: how the 8 inbound FKs are repointed ───────────────────
@@ -139,13 +143,15 @@ INSERT INTO messages_partitioned (
     id, room_id, sender_id, blocks, reply_to, metadata, embedding,
     created_at, edited_at, deleted_at, searchable_text,
     mls_group_id, mls_epoch, mls_payload, expires_at, version,
-    delivery_ordinal
+    delivery_ordinal, recalled_at, recalled_by,
+    embedding_space, embedding_version, embedding_input_sha256, embedding_write_id
 )
 SELECT
     id, room_id, sender_id, blocks, reply_to, metadata, embedding,
     created_at, edited_at, deleted_at, searchable_text,
     mls_group_id, mls_epoch, mls_payload, expires_at, version,
-    delivery_ordinal
+    delivery_ordinal, recalled_at, recalled_by,
+    embedding_space, embedding_version, embedding_input_sha256, embedding_write_id
 FROM messages
 ON CONFLICT (id, created_at) DO UPDATE SET
     blocks          = EXCLUDED.blocks,
@@ -160,7 +166,24 @@ ON CONFLICT (id, created_at) DO UPDATE SET
     expires_at      = EXCLUDED.expires_at,
     version         = EXCLUDED.version,
     delivery_ordinal = EXCLUDED.delivery_ordinal,
-    reply_to        = EXCLUDED.reply_to;
+    reply_to        = EXCLUDED.reply_to,
+    recalled_at     = EXCLUDED.recalled_at,
+    recalled_by     = EXCLUDED.recalled_by,
+    embedding_space = EXCLUDED.embedding_space,
+    embedding_version = EXCLUDED.embedding_version,
+    embedding_input_sha256 = EXCLUDED.embedding_input_sha256,
+    embedding_write_id = EXCLUDED.embedding_write_id;
+
+-- 0253's body/source guard deliberately invalidates vectors on the first pass.
+-- Re-publish only after content reconciliation, still under the same write gate.
+UPDATE messages_partitioned shadow SET
+    embedding = live.embedding,
+    embedding_space = live.embedding_space,
+    embedding_version = live.embedding_version,
+    embedding_input_sha256 = live.embedding_input_sha256,
+    embedding_write_id = live.embedding_write_id
+FROM messages live
+WHERE shadow.id = live.id AND shadow.created_at = live.created_at;
 
 -- Hard parity + delivery-order gate: abort if the shadow is not row-for-row
 -- complete or certifies a different room prefix than the live table.
@@ -169,6 +192,7 @@ DECLARE
     src              bigint;
     dst              bigint;
     ordinal_mismatch bigint;
+    content_mismatch bigint;
 BEGIN
     SELECT count(*) INTO src FROM messages;
     SELECT count(*) INTO dst FROM messages_partitioned;
@@ -183,6 +207,22 @@ BEGIN
      WHERE shadow.delivery_ordinal IS DISTINCT FROM live.delivery_ordinal;
     IF ordinal_mismatch <> 0 THEN
         RAISE EXCEPTION 'CUTOVER ABORT: delivery_ordinal mismatches=%', ordinal_mismatch;
+    END IF;
+    SELECT count(*) INTO content_mismatch
+    FROM messages live FULL JOIN messages_partitioned shadow
+        ON live.id=shadow.id AND live.created_at=shadow.created_at
+    WHERE ROW(live.id,live.room_id,live.sender_id,live.blocks,live.reply_to,live.metadata,
+        live.embedding,live.created_at,live.edited_at,live.deleted_at,live.searchable_text,
+        live.mls_group_id,live.mls_epoch,live.mls_payload,live.expires_at,live.version,
+        live.delivery_ordinal,live.recalled_at,live.recalled_by,live.embedding_space,
+        live.embedding_version,live.embedding_input_sha256,live.embedding_write_id,live.search_tsv)
+      IS DISTINCT FROM ROW(shadow.id,shadow.room_id,shadow.sender_id,shadow.blocks,shadow.reply_to,shadow.metadata,
+        shadow.embedding,shadow.created_at,shadow.edited_at,shadow.deleted_at,shadow.searchable_text,
+        shadow.mls_group_id,shadow.mls_epoch,shadow.mls_payload,shadow.expires_at,shadow.version,
+        shadow.delivery_ordinal,shadow.recalled_at,shadow.recalled_by,shadow.embedding_space,
+        shadow.embedding_version,shadow.embedding_input_sha256,shadow.embedding_write_id,shadow.search_tsv);
+    IF content_mismatch<>0 THEN
+        RAISE EXCEPTION 'CUTOVER ABORT: content/provenance or key-set mismatches=%',content_mismatch;
     END IF;
 END
 $parity$;

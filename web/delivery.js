@@ -89,7 +89,8 @@ export function initReliableDelivery({
   for (const [event, handler] of [
     ['msg:message_ack', handleAck],
     ['msg:message_nack', handleNack],
-    ['msg:welcome', handleWelcome],
+    ['msg:welcome', () => { if (ws.cursorScope !== 'cache') handleWelcome(); }],
+    ['accepted_ready', handleWelcome],
     ['close', handleClose],
     ['status', handleConnectionStatus],
   ]) {

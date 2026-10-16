@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use ulid::Ulid;
 
+mod embedding;
+
 #[derive(Clone)]
 pub struct AiJobRepo {
     pool: PgPool,
@@ -86,10 +88,13 @@ impl AiJobRepo {
         &self,
         cutoff: time::OffsetDateTime,
     ) -> Result<u64, sqlx::Error> {
+        self.compact_embedding_anchors(cutoff).await?;
         let res = sqlx::query(
             r"DELETE FROM ai_jobs
                WHERE status IN ('done','failed','dead')
-                 AND COALESCE(finished_at, scheduled_at) < $1",
+                 AND COALESCE(finished_at, scheduled_at) < $1
+                 AND (embedding_key IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM messages WHERE id = ai_jobs.target_id))",
         )
         .bind(cutoff)
         .execute(&self.pool)

@@ -102,6 +102,73 @@ describe('backward history', () => {
   })
 })
 
+describe('current head refresh through the same reader', () => {
+  it('does not reset a paged backward cursor, and preserves the visible anchor', async () => {
+    api.listMessages.mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i + 100)))
+      .mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i)))
+      .mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i + 200)))
+      .mockResolvedValueOnce([])
+    const view = setup()
+    await view.history.loadMessages('room-a'); await view.history.loadOlder()
+    await view.history.refreshMessages(); await view.history.loadOlder()
+    expect(api.listMessages.mock.calls).toEqual([['room-a'], ['room-a', row(100).id], ['room-a'], ['room-a', row(0).id]])
+    expect(view.restore).toHaveBeenCalledTimes(3)
+  })
+  it('does not unmount cached rows or stack head/page requests while a refresh is pending', async () => {
+    api.listMessages.mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i + 100)))
+    const view = setup(); await view.history.loadMessages('room-a')
+    let finish!: (rows: Message[]) => void
+    api.listMessages.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const refresh = view.history.refreshMessages()
+    expect(view.history.loadingMessages()).toBe(false)
+    expect(view.history.refreshingMessages()).toBe(true)
+    await Promise.all([view.history.refreshMessages(), view.history.refreshMessages(), view.history.loadOlder()])
+    expect(api.listMessages).toHaveBeenCalledTimes(2)
+    finish([row(300)]); await refresh
+    expect(view.history.refreshingMessages()).toBe(false)
+    expect(view.received).toHaveBeenCalledTimes(2)
+  })
+  it('routes revoked access to the same forced clear and ignores old-room late failures', async () => {
+    const view = setup(); api.listMessages.mockResolvedValueOnce([row(1)])
+    await view.history.loadMessages('room-a')
+    api.listMessages.mockRejectedValueOnce({ status: 403 })
+    await view.history.refreshMessages()
+    expect(view.onError).toHaveBeenCalledWith('room-a', { status: 403 })
+    let fail!: (reason: unknown) => void
+    api.listMessages.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    const pending = view.history.refreshMessages()
+    view.setRoomId('room-b'); api.listMessages.mockResolvedValueOnce([row(2, 'room-b')])
+    await view.history.loadMessages('room-b')
+    fail({ status: 401 }); await pending
+    expect(view.onError).toHaveBeenCalledTimes(1)
+    expect(view.history.refreshingMessages()).toBe(false)
+  })
+  it('keeps an exhausted backward cursor exhausted after a head refresh and can initialize an empty room', async () => {
+    const view = setup()
+    api.listMessages.mockResolvedValueOnce([row(1)]).mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i + 100)))
+    await view.history.loadMessages('room-a'); await view.history.refreshMessages()
+    expect(view.history.canLoadOlder()).toBe(false)
+    await view.history.loadOlder(); expect(api.listMessages).toHaveBeenCalledTimes(2)
+    view.history.reset()
+    api.listMessages.mockResolvedValueOnce([]).mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => row(i + 100)))
+    await view.history.loadMessages('room-a'); await view.history.refreshMessages()
+    expect(view.history.canLoadOlder()).toBe(true)
+  })
+  it('skips a refresh during initial/page loads and does not fetch after owner disposal', async () => {
+    const view = setup(); let finish!: (rows: Message[]) => void
+    api.listMessages.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const initial = view.history.loadMessages('room-a')
+    await view.history.refreshMessages(); expect(api.listMessages).toHaveBeenCalledOnce()
+    finish(Array.from({ length: 100 }, (_, i) => row(i + 100))); await initial
+    api.listMessages.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const page = view.history.loadOlder()
+    await view.history.refreshMessages(); expect(api.listMessages).toHaveBeenCalledTimes(2)
+    finish([]); await page
+    cleanups.pop()!()
+    await view.history.refreshMessages(); expect(api.listMessages).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('history scroll anchor', () => {
   it('restores the same visible message after prepend and never adjusts a different room', async () => {
     const element = document.createElement('section')

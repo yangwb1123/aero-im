@@ -77,6 +77,7 @@ pub mod favorites;
 pub mod keyword_alerts;
 pub mod message_context;
 pub mod message_history;
+pub mod participant_cards;
 pub mod profiles;
 pub mod user_groups;
 // Wave 11.

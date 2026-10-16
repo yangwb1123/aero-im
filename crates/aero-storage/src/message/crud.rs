@@ -1,5 +1,5 @@
 //! Core CRUD operations for messages: insert, get, edit, soft-delete (various
-//! flavours), voice-transcript patch, embedding update.
+//! flavours), voice-transcript patch. Derived indexes live in `index.rs`.
 //!
 //! Extracted from `message.rs` as part of REFACTOR_PLAN.md Step 2.
 
@@ -7,7 +7,6 @@ use aero_common::wire_size::{self, DEFAULT_OUTBOX_MAX_PAYLOAD_BYTES};
 use aero_common::{
     Block, Message, MessageId, ParticipantId, RoomId, WorkspaceId, LOCAL_ACTION_MESSAGE_DELETED,
 };
-use pgvector::Vector;
 use sqlx::{Postgres, Transaction};
 
 use super::{MessageRepo, NewMessage};
@@ -137,54 +136,6 @@ impl MessageRepo {
             expires_at: new.expires_at,
             version: 1,
         })
-    }
-
-    /// Cheap preflight for a user-facing validation error.
-    ///
-    /// Every repository write repeats this check under `FOR KEY SHARE`; the
-    /// composite FK is the final race-proof fence.
-    pub async fn reply_parent_exists_in_room(
-        &self,
-        reply_to: MessageId,
-        room: aero_common::RoomId,
-    ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1 AND room_id = $2)",
-        )
-        .bind(reply_to.to_uuid())
-        .bind(room.to_uuid())
-        .fetch_one(&self.pool)
-        .await
-    }
-
-    /// Fetch a single message by id (including soft-deleted, caller must filter).
-    pub async fn get(&self, id: MessageId) -> Result<Option<Message>, sqlx::Error> {
-        let row = sqlx::query_as::<_, MessageRow>(
-            r"SELECT id, room_id, sender_id, blocks, reply_to, metadata, created_at, edited_at, deleted_at, recalled_at, recalled_by, expires_at, version
-               FROM messages WHERE id = $1",
-        )
-        .bind(id.to_uuid())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(Message::from))
-    }
-
-    /// Whether a message already has a stored embedding.
-    ///
-    /// A single-row presence read (the `Message` struct deliberately omits the
-    /// heavy `embedding` column, so this is the cheap way to ask). Used by the
-    /// AI worker to skip re-embedding — and re-paying for — a message that is
-    /// already embedded. A missing id returns `false` (nothing embedded),
-    /// mirroring `get`'s "missing ⇒ `None`/absent" convention; callers that
-    /// need to distinguish missing from un-embedded use `get` separately.
-    pub async fn has_embedding(&self, id: MessageId) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query_as::<_, (bool,)>(
-            r"SELECT embedding IS NOT NULL FROM messages WHERE id = $1",
-        )
-        .bind(id.to_uuid())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.is_some_and(|(present,)| present))
     }
 
     /// Update message blocks with optimistic locking (migration 0157).
@@ -558,62 +509,6 @@ impl MessageRepo {
         .fetch_optional(&mut **tx)
         .await?;
         Ok(row.map(Message::from))
-    }
-
-    /// Update the embedding column for a message. Called by the AI worker.
-    ///
-    /// The worker reads the message (and pays the provider) *before* this
-    /// write, so recall can commit in between: the `WHERE` fence refuses
-    /// `recalled_at` rows, exactly like the edit fence — a pre-recall worker
-    /// can never write the ORIGINAL vector post-recall (`search_vector`
-    /// returns any non-NULL embedding). Returns `false` when the row is
-    /// missing, soft-deleted, or recalled (caller treats it as benign).
-    pub async fn update_embedding(
-        &self,
-        id: MessageId,
-        embedding: Vec<f32>,
-    ) -> Result<bool, sqlx::Error> {
-        let v = Vector::from(embedding);
-        let result = sqlx::query(
-            r"UPDATE messages SET embedding = $1
-               WHERE id = $2 AND deleted_at IS NULL AND recalled_at IS NULL",
-        )
-        .bind(v)
-        .bind(id.to_uuid())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Overwrite a message's `searchable_text` (the FTS source column). Called by
-    /// the AI worker when it folds an attached document's *extracted body text*
-    /// into the message's indexed text (方向三-2 file content search), so a
-    /// `report.pdf`'s prose is full-text-searchable, not just its file name.
-    ///
-    /// The `search_tsv` tsvector is a STORED generated column over this column, so
-    /// a single UPDATE here re-derives the FTS index automatically (no separate
-    /// trigger to fire). Does NOT touch `embedding`: the caller (the worker)
-    /// writes the embedding for the *same* combined text in the immediately
-    /// following step, so nulling it here would be redundant churn. Returns
-    /// whether a live row was updated (`false` if missing / soft-deleted /
-    /// recalled). A recalled message must stay index-clean: `search_tsv` is a
-    /// STORED generated column, so the `WHERE` fence refusing `recalled_at`
-    /// rows is what stops a pre-recall worker write from re-deriving the
-    /// ORIGINAL text into FTS after the recall cleared it.
-    pub async fn update_searchable_text(
-        &self,
-        id: MessageId,
-        searchable_text: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r"UPDATE messages SET searchable_text = $1
-               WHERE id = $2 AND deleted_at IS NULL AND recalled_at IS NULL",
-        )
-        .bind(searchable_text)
-        .bind(id.to_uuid())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
     }
 }
 

@@ -4,7 +4,7 @@ import { ApiError, type Message } from '../src/api'
 import { createThread } from '../src/features/threads/createThread'
 import { validThreadPage } from '../src/features/threads/contracts'
 import { mergeRoomMessages } from '../src/room_state'
-const api = vi.hoisted(() => ({ getMessage: vi.fn(), threadPage: vi.fn(), threadFollowing: vi.fn(), threadLevel: vi.fn(), threadUnread: vi.fn(), setThreadFollowing: vi.fn(), setThreadLevel: vi.fn(), readWholeThread: vi.fn() }))
+const api = vi.hoisted(() => ({ getMessage: vi.fn(), threadPage: vi.fn(), threadFollowing: vi.fn(), threadLevel: vi.fn(), threadUnread: vi.fn(), setThreadFollowing: vi.fn(), setThreadLevel: vi.fn(), readWholeThread: vi.fn(), threadMuted: vi.fn(), setThreadMuted: vi.fn() }))
 vi.mock('../src/api', async () => ({ ...(await vi.importActual('../src/api')), api }))
 const id = (n: number): string => String(n).padStart(26, '0')
 const root: Message = { id: id(10), room_id: id(2), sender_id: id(1), blocks: [{ type: 'text', content: 'root' }] }
@@ -31,6 +31,7 @@ beforeEach(() => {
   api.getMessage.mockResolvedValue(root); api.threadPage.mockResolvedValue(page([reply(20)]))
   api.threadFollowing.mockResolvedValue({ following: false }); api.threadLevel.mockResolvedValue({ level: 'all' }); api.threadUnread.mockResolvedValue({ unread: 2 })
   api.setThreadFollowing.mockResolvedValue({ following: true }); api.readWholeThread.mockResolvedValue({ read: true })
+  api.threadMuted.mockResolvedValue({ root_message_id: root.id, muted: false }); api.setThreadMuted.mockResolvedValue({ root_message_id: root.id, muted: true })
 })
 afterEach(() => { for (const dispose of cleanups.splice(0)) dispose(); vi.useRealTimers() })
 describe('authorized direct-reply threads', () => {
@@ -87,6 +88,19 @@ describe('authorized direct-reply threads', () => {
     view.setMessages([{ ...root, recalled_at: '2026-06-01T00:00:00Z', version: 2 }, reply(20)])
     view.state.newest(); await flush()
     expect(view.state.live()).toBe(false)
+  })
+  it('reads only caller-private mute state and retries an original fixed mute without changing follow or level', async () => {
+    const view = setup(); await flush(); expect(api.threadMuted).toHaveBeenCalledWith(root.id)
+    api.setThreadMuted.mockRejectedValueOnce(new ApiError(0, null, 'lost'))
+    await view.state.mutate({ kind: 'mute', muted: true }); expect(view.state.retry()).toEqual({ kind: 'mute', muted: true })
+    api.threadMuted.mockResolvedValue({ root_message_id: root.id, muted: true })
+    await view.state.mutate(view.state.retry()!); expect(view.state.muted()).toBe(true)
+    expect(api.setThreadMuted.mock.calls[0]).toEqual(api.setThreadMuted.mock.calls[1])
+    expect(api.setThreadFollowing).not.toHaveBeenCalled(); expect(api.setThreadLevel).not.toHaveBeenCalled(); expect(api.readWholeThread).not.toHaveBeenCalled()
+  })
+  it('rejects another-root private mute snapshot and does not silently guess an unmuted state', async () => {
+    api.threadMuted.mockResolvedValue({ root_message_id: id(99), muted: false })
+    const view = setup(); await flush(); expect(view.state.live()).toBe(false); expect(view.state.error()).toContain('归属无效')
   })
   it('releases the single-connection subscriptions and poll timer on unmount', async () => {
     vi.useFakeTimers(); const view = setup(); await flush()

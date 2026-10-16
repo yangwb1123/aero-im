@@ -1,12 +1,13 @@
 // delivery_cursor.js — account-scoped, durable per-room delivery cursors.
 //
-// A cursor is written to localStorage before the WebSocket client acknowledges
-// it to the server. That ordering makes a server-side delivery cursor mean the
-// browser can recover the same Last-Known-Good point after a page reload. All
-// keys include the authenticated participant id, so logging into another
-// account in the same browser never imports the previous account's cursors.
+// Apply -> local persistence -> ACK. Identifiers alone NEVER prove body-cache
+// continuity after reload: current Web uses an in-memory cache credential and
+// a server-confirmed cache namespace, and never imports its disk ledger. Legacy
+// and session-only clients retain their weaker compatibility projections.
 
 export const DELIVERY_CURSOR_STORAGE_PREFIX = 'aero_delivery_cursors_v1:';
+export const SESSION_DELIVERY_CURSOR_STORAGE_PREFIX = 'aero_session_delivery_cursors_v1:';
+export const CACHE_DELIVERY_CURSOR_STORAGE_PREFIX = 'aero_cache_delivery_cursors_v1:';
 const STORAGE_VERSION = 2;
 const MAX_PERSISTED_ROOMS = 512;
 
@@ -31,20 +32,24 @@ function validOrdinal(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function storageKey(participantId) {
+function storageKey(participantId, sessionId, cacheId = null) {
+  if (cacheId) return `${CACHE_DELIVERY_CURSOR_STORAGE_PREFIX}${encodeURIComponent(participantId)}:${encodeURIComponent(sessionId)}:${encodeURIComponent(cacheId)}`;
+  if (sessionId) return `${SESSION_DELIVERY_CURSOR_STORAGE_PREFIX}${encodeURIComponent(participantId)}:${encodeURIComponent(sessionId)}`;
   return `${DELIVERY_CURSOR_STORAGE_PREFIX}${encodeURIComponent(participantId)}`;
 }
 
 function parseRooms(raw) {
-  if (!raw) return new Map();
+  if (!raw || raw.length > 512 * 1024) return new Map();
   try {
     const parsed = JSON.parse(raw);
     if (parsed?.version !== STORAGE_VERSION || !parsed.rooms
       || typeof parsed.rooms !== 'object' || Array.isArray(parsed.rooms)) {
       return new Map();
     }
+    const entries = Object.entries(parsed.rooms);
+    if (entries.length > MAX_PERSISTED_ROOMS) return new Map();
     const rooms = new Map();
-    for (const [roomId, cursor] of Object.entries(parsed.rooms)) {
+    for (const [roomId, cursor] of entries) {
       if (!validId(roomId) || !validId(cursor?.message_id)
         || !validOrdinal(cursor?.delivery_ordinal) || !validSeq(cursor?.seq)) continue;
       const updatedAt = Number(cursor.updated_at);
@@ -71,18 +76,42 @@ export class DeliveryCursorLedger {
   constructor(storage = undefined) {
     this.storage = storage === undefined ? browserStorage() : storage;
     this.participantId = null;
+    this.sessionId = null;
+    this.cacheId = null;
     this.rooms = new Map();
+    this.lastWriteFailed = false;
   }
 
-  open(participantId) {
-    this.participantId = validId(participantId) ? participantId : null;
+  // The socket supplies sessionId only after accepting the authenticated scope.
+  // Null is the explicit legacy namespace, never a fallback for a malformed id.
+  open(participantId, sessionId = null) {
+    this.participantId = validId(participantId) && (sessionId === null || validId(sessionId)) ? participantId : null;
+    this.sessionId = this.participantId ? sessionId : null;
+    this.cacheId = null;
     this.rooms = new Map();
     if (!this.participantId || !this.storage) return;
     try {
-      this.rooms = parseRooms(this.storage.getItem(storageKey(this.participantId)));
+      this.rooms = parseRooms(this.storage.getItem(storageKey(this.participantId, this.sessionId)));
     } catch {
       this.rooms = new Map();
     }
+  }
+
+  // Only a server-confirmed scope in this application owner can call this.
+  // Body caches are volatile: not even a well-shaped disk ledger is imported.
+  openCache(participantId, sessionId, cacheId) {
+    if (!validId(participantId) || !validId(sessionId) || !validId(cacheId)) {
+      this.open(null); return;
+    }
+    const same = this.participantId === participantId && this.sessionId === sessionId && this.cacheId === cacheId;
+    this.participantId = participantId; this.sessionId = sessionId; this.cacheId = cacheId;
+    if (!same) this.rooms = new Map();
+  }
+
+  checkpointCache() {
+    if (!this.cacheId || this.rooms.size === 0) return true;
+    this.lastWriteFailed = !this._persist();
+    return !this.lastWriteFailed;
   }
 
   entries() {
@@ -95,8 +124,12 @@ export class DeliveryCursorLedger {
   }
 
   advance(roomId, messageId, deliveryOrdinal, seq) {
-    if (!this.participantId || !this.storage
-      || !validId(roomId) || !validId(messageId)
+    this.lastWriteFailed = false;
+    if (!this.participantId || !this.storage) {
+      this.lastWriteFailed = true;
+      return null;
+    }
+    if (!validId(roomId) || !validId(messageId)
       || !validOrdinal(deliveryOrdinal) || !validSeq(seq)) return null;
     const previous = this.rooms.get(roomId);
     if (previous && deliveryOrdinal < previous.delivery_ordinal) return null;
@@ -127,6 +160,7 @@ export class DeliveryCursorLedger {
     // the server LKG, otherwise a reload could skip a message the browser lost.
     if (previous) this.rooms.set(roomId, previous);
     else this.rooms.delete(roomId);
+    this.lastWriteFailed = true;
     return null;
   }
 
@@ -142,10 +176,9 @@ export class DeliveryCursorLedger {
     if (!this.participantId || !this.storage) return false;
     const rooms = Object.fromEntries(this.rooms);
     try {
-      this.storage.setItem(storageKey(this.participantId), JSON.stringify({
-        version: STORAGE_VERSION,
-        rooms,
-      }));
+      const value = JSON.stringify({ version: STORAGE_VERSION, rooms });
+      if (value.length > 512 * 1024) return false;
+      this.storage.setItem(storageKey(this.participantId, this.sessionId, this.cacheId), value);
       return true;
     } catch {
       return false;

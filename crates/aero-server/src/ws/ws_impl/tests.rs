@@ -73,6 +73,17 @@ fn client_message_id_and_ack_capability_are_explicit_on_the_wire() {
     assert!(capabilities
         .iter()
         .any(|value| value == "delivery_cursor_v2"));
+    assert!(capabilities
+        .iter()
+        .any(|value| value == "delivery_room_ready_v1"));
+    assert!(capabilities
+        .iter()
+        .any(|value| value == "delivery_session_cursor_v1"));
+    let session_id = aero_common::SessionId::new();
+    assert_eq!(
+        serde_json::to_value(ServerFrame::DeliveryScope { session_id }).unwrap(),
+        serde_json::json!({"type":"delivery_scope", "session_id":session_id})
+    );
     assert!(capabilities.iter().any(|value| value == "call_sfu_v1"));
     assert!(capabilities.iter().any(|value| value == "call_sfu_v2"));
     let room = RoomId::new();
@@ -88,6 +99,18 @@ fn client_message_id_and_ack_capability_are_explicit_on_the_wire() {
         serde_json::json!({
             "type": "delivery_ready",
             "rooms": [{"room_id": room, "delivery_ordinal": 42}]
+        })
+    );
+
+    let scoped = serde_json::to_value(ServerFrame::DeliveryRoomReady {
+        room_id: room,
+        delivery_ordinal: 42,
+    })
+    .unwrap();
+    assert_eq!(
+        scoped,
+        serde_json::json!({
+            "type": "delivery_room_ready", "room_id": room, "delivery_ordinal": 42,
         })
     );
 

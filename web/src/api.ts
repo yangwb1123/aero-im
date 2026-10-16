@@ -5,10 +5,12 @@ import { workspaceApi } from './features/workspace/api'
 import { messagingApi } from './features/messaging/api'
 import { settingsApi } from './features/settings/api'
 import { profileApi } from './features/settings/profile_api'
+import { identityApi } from './features/identity/api'
 import { researchApi } from './features/research/api'
 import { collaborationApi } from './features/collaboration/api'
 import { threadApi } from './features/threads/api'
 import { notificationApi } from './features/notifications/api'
+import { notificationPreferencesApi } from './features/notifications/preferences_api'
 import { governanceApi } from './features/governance/api'
 import { webhookApi } from './features/governance/webhook_api'
 import type {
@@ -35,10 +37,12 @@ export const api = {
   ...messagingApi,
   ...settingsApi,
   ...profileApi,
+  ...identityApi,
   ...researchApi,
   ...collaborationApi,
   ...threadApi,
   ...notificationApi,
+  ...notificationPreferencesApi,
   ...governanceApi,
   ...webhookApi,
   authConfig(): Promise<PublicAuthConfig> {

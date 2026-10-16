@@ -13,6 +13,10 @@ export const threadApi = {
   },
   threadFollowing(root: string): Promise<{ following: boolean }> { return request('GET', `${path(root)}/follow`) },
   setThreadFollowing(root: string, following: boolean): Promise<{ following: boolean }> { return request(following ? 'PUT' : 'DELETE', `${path(root)}/follow`) },
+  threadMuted(root: string): Promise<{ root_message_id: string; muted: boolean }> { return request('GET', `/api/threads/${encodeURIComponent(root)}/mute`, { maxResponseBytes: 8192 }) },
+  setThreadMuted(root: string, muted: boolean): Promise<{ root_message_id: string; muted: boolean }> {
+    return request(muted ? 'POST' : 'DELETE', `/api/threads/${encodeURIComponent(root)}/mute`, { maxResponseBytes: 8192 })
+  },
   threadLevel(root: string): Promise<{ level: ThreadLevel }> { return request('GET', `${path(root)}/thread-notification-level`) },
   setThreadLevel(root: string, level: ThreadLevel): Promise<{ root_message_id: string; level: ThreadLevel }> {
     return request('PUT', `${path(root)}/thread-notification-level`, { body: { level } })

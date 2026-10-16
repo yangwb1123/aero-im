@@ -864,48 +864,11 @@ impl ImService {
             }
         }
 
-        // Filter by mute / DND / snooze, then persist ALL survivors in ONE batch
-        // INSERT (ROADMAP 第三版 方向四 — write amplification). Prefs are read in
-        // TWO batched queries (`= ANY`) instead of three per recipient, then
-        // applied in memory through the same pure helper composition the
-        // single-recipient `should_notify` uses — a 10k-member @everyone is now
-        // O(1) prefs round-trips instead of O(3N). Fail-open like should_notify:
-        // a failed batch lookup degrades to "no suppression" (warn + notify),
-        // never to a dropped notification.
-        let notifiable: Vec<(ParticipantId, NotificationKind)> =
-            if let Some(prefs) = self.prefs.as_ref() {
-                let ids: Vec<ParticipantId> = targets.keys().copied().collect();
-                let muted = match prefs.muted_set(room, &ids).await {
-                    Ok(set) => set,
-                    Err(err) => {
-                        warn!(?err, %room, "batch mute lookup failed; not suppressing");
-                        std::collections::HashSet::new()
-                    }
-                };
-                let dnd_rows = match prefs.dnd_snooze_many(&ids).await {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        warn!(?err, %room, "batch DND/snooze lookup failed; not suppressing");
-                        std::collections::HashMap::new()
-                    }
-                };
-                let now = time::OffsetDateTime::now_utc();
-                targets
-                    .into_iter()
-                    .filter(|(recipient, _)| {
-                        // Absent row == no prefs (DndSnooze::default): always delivers.
-                        let row = dnd_rows.get(recipient).copied().unwrap_or_default();
-                        aero_storage::notification_prefs::should_deliver(
-                            muted.contains(recipient),
-                            row.dnd,
-                            row.snooze_until,
-                            now,
-                        )
-                    })
-                    .collect()
-            } else {
-                targets.into_iter().collect()
-            };
+        // Batched level/mute/DND/snooze filtering preserves the candidate set
+        // and failure policy; durable inbox/outbox/bundle writes stay below.
+        let notifiable = self
+            .filter_room_notification_preferences(room, targets)
+            .await;
         // Split notifiable into mentions (immediate insert) and replies (bundle).
         let (mentions, replies): (Vec<_>, Vec<_>) = notifiable
             .into_iter()

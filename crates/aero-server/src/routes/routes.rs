@@ -138,12 +138,13 @@ pub fn build(state: AppState) -> Router {
         // the caller stops receiving reply notifications for it. The storage +
         // dispatcher half (ThreadMuteRepo + notification suppression) was already
         // wired; these endpoints are the missing user-facing control surface. The
-        // GET lists the muters of this thread (the only listing ThreadMuteRepo
-        // exposes — `muted_by(root)`; there is no per-participant "threads I muted"
-        // query, so no `/api/me/thread-mutes` route is offered).
+        // GET /mute is caller-private; /mutes retains the legacy muter list.
+        // No unbounded per-participant thread inventory is introduced.
         .route(
             "/api/threads/:root_message_id/mute",
-            post(thread_mute).delete(thread_unmute),
+            get(thread_mute_status)
+                .post(thread_mute)
+                .delete(thread_unmute),
         )
         .route("/api/threads/:root_message_id/mutes", get(thread_muters))
         // Blobs
@@ -287,6 +288,7 @@ pub fn build(state: AppState) -> Router {
         // Custom user profile fields (title/pronouns/timezone/phone/status) in a
         // side table — does not touch the participants row or `update_me`.
         .merge(crate::profiles::routes())
+        .merge(crate::participant_cards::routes())
         // Message edit history: read prior versions of an edited message (capture
         // on edit is wired in ImService::edit_message).
         .merge(crate::message_history::routes())

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show, type Accessor, type JSX } from 'solid-js'
+import { createEffect, createSignal, For, Show, untrack, type Accessor, type JSX } from 'solid-js'
 import { IrisButton, IrisDialog, IrisDialogClose, IrisDialogContent, IrisDialogDescription, IrisDialogTitle } from '@iris-ui-kit/solid'
 import type { Message } from '../../api'
 import { messageTime } from '../../message_format'
@@ -18,10 +18,12 @@ export function ThreadPanel(props: {
   const [level, setLevel] = createSignal<ThreadLevel>('all')
   const [notice, setNotice] = createSignal('')
   createEffect(() => { void props.selectedId(); void props.roomId(); setDraft(''); setNotice('') })
-  createEffect(() => { setLevel(state.level()) })
+  let previousLevel: ThreadLevel = 'all'
+  createEffect(() => { const saved = state.level(); untrack(() => { if (level() === previousLevel) setLevel(saved); previousLevel = saved }) })
+  const settingsBlocked = (): boolean => state.saving() || state.loading() || !!state.retry()
   createEffect(() => { props.onDraftChange(!!draft().trim()) })
   const close = (): void => {
-    if (draft().trim() && !window.confirm('关闭线程会丢弃尚未发送的线程草稿，是否继续？')) return
+    if ((draft().trim() || state.retry() || state.saving()) && !window.confirm('关闭线程会丢弃未发送草稿和本地原设置记录；不会撤销服务端可能已执行的设置。继续？')) return
     props.onClose()
   }
   const send = (event: Event): void => {
@@ -47,18 +49,19 @@ export function ThreadPanel(props: {
       </section>}</Show>
       <Show when={state.live()}>
         <div class="thread-actions">
-          <IrisButton size="sm" variant="outline" disabled={state.saving() || state.loading()} onClick={() => { void state.mutate({ kind: 'follow', following: !state.following() }) }}>
+          <IrisButton size="sm" variant="outline" disabled={settingsBlocked()} onClick={() => { void state.mutate({ kind: 'follow', following: !state.following() }) }}>
             {state.following() ? '取消关注线程' : '关注线程'}</IrisButton>
-          <label>线程通知<select aria-label="线程通知级别" value={level()} disabled={state.saving()} onChange={(event) => setLevel(event.currentTarget.value as ThreadLevel)}>
+          <IrisButton size="sm" variant="outline" disabled={settingsBlocked()} onClick={() => { if (window.confirm('切换本人线程静音？不取消关注、不改变通知级别或已读；只抑制后续线程回复通知。')) void state.mutate({ kind: 'mute', muted: !state.muted() }) }}>{state.muted() ? '取消线程静音' : '静音此线程'}</IrisButton>
+          <label>线程通知<select aria-label="线程通知级别" value={level()} disabled={settingsBlocked()} onChange={(event) => setLevel(event.currentTarget.value as ThreadLevel)}>
             <option value="all">全部</option><option value="mentions">仅提及</option><option value="none">不通知</option></select></label>
-          <IrisButton size="sm" variant="ghost" disabled={state.saving() || level() === state.level()} onClick={() => { void state.mutate({ kind: 'level', level: level() }) }}>保存线程通知</IrisButton>
-          <IrisButton size="sm" variant="ghost" disabled={state.saving() || state.loading()} onClick={() => {
+          <IrisButton size="sm" variant="ghost" disabled={settingsBlocked() || level() === state.level()} onClick={() => { void state.mutate({ kind: 'level', level: level() }) }}>保存线程通知</IrisButton>
+          <IrisButton size="sm" variant="ghost" disabled={settingsBlocked()} onClick={() => {
             if (window.confirm('按服务端处理时刻，将此线程的全部历史回复标记已读，包括尚未加载的回复。确认？')) void state.mutate({ kind: 'read' })
           }}>标记线程全部已读</IrisButton>
         </div>
         <p>未读回复 {state.unread()} · 共 {state.summary()?.reply_count ?? 0} 条 · 第 {state.pageNumber()} 页（每页最多 50 条）</p>
-        <p class="muted">通知仍受房间/工作区静音及免打扰限制。修改线程级别不解除独立静音。</p>
-        <Show when={state.retry()}>{(intent) => <IrisButton size="sm" disabled={state.saving()} onClick={() => { if (intent().kind !== 'read' || window.confirm('重试会按新的服务端处理时刻标记全部已读，可能包含新回复。确认？')) void state.mutate(intent()) }}>重试原线程设置</IrisButton>}</Show>
+        <p class="muted">线程独立静音：{state.muted() ? '已静音' : '未静音'}。关注/级别不会解除静音，通知仍受房间/工作区静音及 DND/一次性暂停限制。</p>
+        <Show when={state.retry()}>{(intent) => <IrisButton size="sm" disabled={state.saving()} onClick={() => { if (window.confirm(intent().kind === 'read' ? '重试会按新的服务端处理时刻标记全部已读，可能包含新回复。确认？' : '重试原线程设置？保留原目标/输入，可能覆盖另一设备的新设置。')) void state.mutate(intent()) }}>重试原线程设置</IrisButton>}</Show>
         <ul class="thread-replies"><For each={state.replies()}>{(message) => <li data-thread-message-id={message.id}>
           <header><strong>{props.participantName(message.sender_id)}</strong><time>{messageTime(message.created_at)}</time></header>
           <Show when={!message.deleted_at && !message.recalled_at} fallback={<em>{message.deleted_at ? '消息已删除' : '消息已撤回'}</em>}>

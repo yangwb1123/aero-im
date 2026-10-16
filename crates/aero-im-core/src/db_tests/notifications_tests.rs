@@ -21,6 +21,8 @@ use super::{
     new_participant, notification_service, pending_notify_outbox, pool, side_effect_job_state,
 };
 use crate::service::orig::{notify_delivery_id, NotifyBatchKind};
+#[path = "notification_preferences_tests.rs"]
+mod preference_delivery_tests;
 
 async fn notification_rows(
     pool: &sqlx::PgPool,

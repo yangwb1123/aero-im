@@ -16,3 +16,8 @@
 .attachment-queue li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; font-size: .8rem; }
 .attachment-queue li > span:first-child { flex: 1 1 150px; overflow-wrap: anywhere; }
 .attachment-queue .muted { font-size: .75rem; margin: .5rem 0; }
+.connection-banner { flex-shrink: 0; padding: .6rem 1rem; border-bottom: 1px solid var(--iris-border); font-size: .8rem; overflow-wrap: anywhere; }
+.connection-banner p { margin: .3rem 0; }
+.connection-pending-summary { font-weight: 600; }
+.message-history-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-bottom: .5rem; }
+.composer-queue-hint { flex-basis: 100%; margin: 0; font-size: .75rem; color: var(--iris-muted); }

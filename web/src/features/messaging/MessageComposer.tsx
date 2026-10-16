@@ -4,7 +4,7 @@ import type { Message } from '../../api'
 import { replyPreview } from '../../message_format'
 export function MessageComposer(props: {
   draft: Accessor<string>; replyId: Accessor<string>; replyTarget: Accessor<Message | undefined>
-  participantName: (id: string) => string; disabled: boolean
+  participantName: (id: string) => string; disabled: boolean; queueing?: boolean
   onChange: (text: string) => void; onSubmit: (event: Event) => void; onCancelReply: () => void
 }): JSX.Element {
   return <form class="composer" onSubmit={props.onSubmit}>
@@ -16,6 +16,7 @@ export function MessageComposer(props: {
       onInput={(event) => props.onChange(event.currentTarget.value)} onKeyDown={(event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
-    <IrisButton type="submit" variant="solid" disabled={props.disabled}>发送</IrisButton>
+    <Show when={props.queueing}><p class="composer-queue-hint">连接尚未恢复：提交进入原待发队列，不代表服务器已确认。本地存储警告表示刷新可能丢失。</p></Show>
+    <IrisButton type="submit" variant="solid" disabled={props.disabled}>{props.queueing ? '加入待发送队列' : '发送'}</IrisButton>
   </form>
 }

@@ -10,6 +10,10 @@
 use aero_common::{ParticipantId, WorkspaceId};
 use sqlx::PgPool;
 
+mod authorized;
+#[cfg(test)]
+mod security_tests;
+
 #[derive(Clone)]
 pub struct WorkspaceMuteRepo {
     pub pg: PgPool,

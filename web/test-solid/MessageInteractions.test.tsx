@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'solid-js/web'
 import { ChatShell } from '../src/ChatShell'
+import { cacheHandshake } from '../test-support/cache_handshake'
 
 const mockApi = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
@@ -77,6 +78,7 @@ class FakeWebSocket {
   open(): void {
     this.readyState = FakeWebSocket.OPEN
     this.emit('open')
+    cacheHandshake(this, 'participant-1')
   }
 
   send(raw: string): void { this.sent.push(raw) }
@@ -255,7 +257,6 @@ describe('Solid message actions', () => {
     await waitFor(() => mounted!.container.querySelector('.composer') !== null, 'composer')
     const socket = FakeWebSocket.instances[0]
     socket.open()
-    socket.message({ type: 'welcome', participant: participant.id, capabilities: ['message_ack_v1'] })
     const composer = mounted.container.querySelector<HTMLFormElement>('.composer')!
     setInput(composer.querySelector<HTMLTextAreaElement>('textarea')!, 'Durable send')
     composer.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -298,7 +299,6 @@ describe('Solid message actions', () => {
     await waitFor(() => resolveHistory !== undefined, 'deferred history request')
     const socket = FakeWebSocket.instances[1]
     socket.open()
-    socket.message({ type: 'welcome', participant: participant.id, capabilities: ['message_ack_v1'] })
     await waitFor(() => socket.sent.some((raw) => {
       const frame = JSON.parse(raw) as Record<string, unknown>
       return frame.type === 'send_message' && frame.client_message_id === clientMessageId
@@ -316,7 +316,6 @@ describe('Solid message actions', () => {
     await waitFor(() => mounted!.container.querySelector('.composer') !== null, 'composer')
     const socket = FakeWebSocket.instances[0]
     socket.open()
-    socket.message({ type: 'welcome', participant: participant.id, capabilities: ['message_ack_v1'] })
     const composer = mounted.container.querySelector<HTMLFormElement>('.composer')!
     setInput(composer.querySelector<HTMLTextAreaElement>('textarea')!, 'Retry me')
     composer.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -338,7 +337,6 @@ describe('Solid message actions', () => {
     await waitFor(() => mounted!.container.querySelector('.composer') !== null, 'remounted composer')
     const retrySocket = FakeWebSocket.instances[1]
     retrySocket.open()
-    retrySocket.message({ type: 'welcome', participant: participant.id, capabilities: ['message_ack_v1'] })
     await waitFor(() => mounted!.container.querySelector('[data-testid="message-retry"]') !== null, 'restored failed row')
     const retryFrames = (): Array<Record<string, unknown>> => retrySocket.sent
       .map((raw) => JSON.parse(raw) as Record<string, unknown>)
@@ -393,7 +391,6 @@ describe('Solid message actions', () => {
     await waitFor(() => FakeWebSocket.instances.length === 2, 'reconnected socket')
     const reconnectedSocket = FakeWebSocket.instances[1]
     reconnectedSocket.open()
-    reconnectedSocket.message({ type: 'welcome', participant: participant.id, capabilities: ['message_ack_v1'] })
     await waitFor(() => reconnectedSocket.sent.some((raw) => {
       const sent = JSON.parse(raw) as Record<string, unknown>
       return sent.type === 'send_message' && sent.client_message_id === clientMessageId
@@ -436,6 +433,7 @@ describe('Solid message actions', () => {
     mounted = mountChat()
     await waitFor(() => mounted!.container.textContent?.includes('Secret') === true, 'history')
     const socket = FakeWebSocket.instances[0]
+    socket.open()
     socket.message({ type: 'deleted', room_id: 'room-a', id: own.id })
     await waitFor(() => mounted!.container.textContent?.includes('消息已删除') === true, 'delete event')
     socket.message({
@@ -565,6 +563,7 @@ describe('Solid message actions', () => {
     mounted = mountChat()
     await waitFor(() => mounted!.container.textContent?.includes('Revision one') === true, 'history')
     const socket = FakeWebSocket.instances[0]
+    socket.open()
     socket.message({
       type: 'edited',
       event: { ...original, version: 3, blocks: [{ type: 'text', content: 'Revision three' }] },
@@ -656,6 +655,7 @@ describe('Solid message actions', () => {
       .mockResolvedValueOnce({ [own.id]: [{ emoji: '👀', count: 1, participants: ['participant-2'] }] })
     mounted = mountChat()
     await waitFor(() => mounted!.container.textContent?.includes('Live reaction') === true, 'history')
+    FakeWebSocket.instances[0].open()
     FakeWebSocket.instances[0].message({
       type: 'reaction',
       room_id: 'room-a',
@@ -698,6 +698,7 @@ describe('Solid message actions', () => {
     mockApi.listMessages.mockResolvedValue([parent, child])
     mounted = mountChat()
     await waitFor(() => mounted!.container.textContent?.includes('Original secret') === true, 'reply preview')
+    FakeWebSocket.instances[0].open()
     FakeWebSocket.instances[0].message({
       type: 'recalled',
       message: {

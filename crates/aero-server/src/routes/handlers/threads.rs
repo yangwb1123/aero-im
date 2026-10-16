@@ -2,7 +2,7 @@
 //
 // The storage layer (`aero_storage::ThreadMuteRepo`) and the notification
 // suppression in the dispatcher were already wired; what was missing was any way
-// for a user to CREATE or REMOVE a mute. These three handlers are that control
+// for a user to CREATE or REMOVE a mute. The mutation handlers are that control
 // surface. A thread is identified by its root message id. `ThreadMuteRepo` is
 // constructed inline from the shared pool (`s.pg`), mirroring how other handlers
 // here build repos on demand — no `AppState` change. Resolving the root message's
@@ -27,6 +27,23 @@ async fn assert_thread_room_access(
     s.im.assert_room_access(participant, msg.room_id).await
 }
 
+/// Caller-private mute status; never fetch the public list of other muters.
+async fn thread_mute_status(
+    State(s): State<AppState>,
+    auth: AuthUser,
+    Path(root_str): Path<String>,
+) -> ApiResult<axum::response::Response> {
+    let root = MessageId::from_str(root_str.trim())
+        .map_err(|error| AeroError::Invalid(format!("message id: {error}")))?;
+    assert_thread_room_access(&s, auth.participant_id, root).await?;
+    let muted = aero_storage::ThreadMuteRepo::new(s.pg.clone())
+        .is_muted_authorized(auth.participant_id, root)
+        .await?;
+    Ok(crate::notif_prefs::preference_json(
+        serde_json::json!({"root_message_id":root,"muted":muted}),
+    ))
+}
+
 /// `POST /api/threads/:root_message_id/mute` — mute the thread rooted at this
 /// message for the caller, so they stop receiving reply notifications for it. The
 /// caller must be able to access the root message's room. Idempotent (re-muting is
@@ -35,14 +52,14 @@ async fn thread_mute(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(root_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<axum::response::Response> {
     let root = MessageId::from_str(root_str.trim())
         .map_err(|e| AeroError::Invalid(format!("message id: {e}")))?;
     assert_thread_room_access(&s, auth.participant_id, root).await?;
     aero_storage::ThreadMuteRepo::new(s.pg.clone())
         .mute_authorized(auth.participant_id, root)
         .await?;
-    Ok(Json(
+    Ok(crate::notif_prefs::preference_json(
         serde_json::json!({ "root_message_id": root, "muted": true }),
     ))
 }
@@ -55,14 +72,14 @@ async fn thread_unmute(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(root_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<axum::response::Response> {
     let root = MessageId::from_str(root_str.trim())
         .map_err(|e| AeroError::Invalid(format!("message id: {e}")))?;
     assert_thread_room_access(&s, auth.participant_id, root).await?;
     aero_storage::ThreadMuteRepo::new(s.pg.clone())
         .unmute_authorized(auth.participant_id, root)
         .await?;
-    Ok(Json(
+    Ok(crate::notif_prefs::preference_json(
         serde_json::json!({ "root_message_id": root, "muted": false }),
     ))
 }

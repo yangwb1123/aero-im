@@ -305,7 +305,8 @@ pub(crate) async fn lock_effective_live_thread_root_in_tx(
             FROM messages
            WHERE id = $1
              AND reply_to IS NULL
-             AND deleted_at IS NULL",
+             AND deleted_at IS NULL
+             AND recalled_at IS NULL",
     )
     .bind(root.to_uuid())
     .fetch_optional(&mut **tx)
@@ -321,6 +322,7 @@ pub(crate) async fn lock_effective_live_thread_root_in_tx(
            WHERE id = $1
              AND reply_to IS NULL
              AND deleted_at IS NULL
+             AND recalled_at IS NULL
            FOR SHARE",
     )
     .bind(root.to_uuid())

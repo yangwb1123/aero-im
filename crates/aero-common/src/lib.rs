@@ -12,6 +12,7 @@
 //! Other crates depend on this one and re-export domain-specific types as needed.
 
 pub mod config;
+pub mod embedding;
 pub mod error;
 pub mod ids;
 pub mod live;
@@ -24,6 +25,7 @@ pub mod time;
 pub mod wire_size;
 pub mod workspace;
 
+pub use embedding::{EmbeddingSpace, QueryEmbedding, EMBED_DIM};
 pub use error::{Error, Result};
 pub use ids::{
     ActivityId, AnnouncementId, ApprovalId, AuditId, BanAppealId, BarrierId, BlobId,

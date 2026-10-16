@@ -17,6 +17,7 @@ fn websocket_query_debug_never_formats_the_bearer_token() {
         since: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
         summarize: Some(true),
         cursors: Some("1".to_owned()),
+        cursor_scope: None,
     };
 
     let rendered = format!("{params:?}");
@@ -35,21 +36,27 @@ async fn safe_query(query: Result<Query<WsParams>, QueryRejection>) -> Response 
 async fn malformed_query_error_never_echoes_the_token() {
     let secret = "query-secret-must-not-escape";
     let app = Router::new().route("/", get(safe_query));
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/?token={secret}&summarize=not-a-bool"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), 1024).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert_eq!(body, "invalid websocket query");
-    assert!(!body.contains(secret));
+    for parameter in [
+        "summarize=not-a-bool",
+        "cursor_scope=caller-selected-secret-session",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?token={secret}&{parameter}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(body, "invalid websocket query");
+        assert!(!body.contains(secret));
+        assert!(!body.contains("caller-selected"));
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! Search route handlers.
 use crate::error::ApiResult;
 use crate::routes::helpers::{merge_hits, parse_room_id};
-use crate::state::AppState;
+use crate::state::{AiBackend, AppState};
 use aero_auth::AuthUser;
 use aero_common::{Error as AeroError, MessageId, ParticipantId, Result as AeroResult, RoomId};
 use axum::{
@@ -16,6 +16,17 @@ use std::str::FromStr;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/rooms/:id/search", post(room_search))
+}
+
+/// Shared query-embedding choke point for vector and hybrid REST search.
+pub(crate) async fn embed_search_query(
+    ai: &dyn AiBackend,
+    text: &str,
+    usage_context: aero_ai::usage::UsageContext,
+    operation: &str,
+) -> Result<aero_common::QueryEmbedding, String> {
+    ai.embed_query_with_usage_context(text, usage_context, operation)
+        .await
 }
 
 // ----- Search -----
@@ -58,19 +69,19 @@ pub(crate) async fn room_search(
                 .await
                 .map_err(AeroError::from)?
                 .map(|value| value.to_uuid());
-            let embedding = ai
-                .embed_text_with_usage_context(
-                    &req.query,
-                    crate::ai_usage::request_usage_context(
-                        &headers,
-                        auth.participant_id,
-                        workspace,
-                        &format!("room_search_vector:{room}:{limit}:{}", req.query),
-                    ),
-                    "voyage_room_search_vector",
-                )
-                .await
-                .map_err(|e| AeroError::Upstream(format!("ai embed: {e}")))?;
+            let embedding = embed_search_query(
+                ai.as_ref(),
+                &req.query,
+                crate::ai_usage::request_usage_context(
+                    &headers,
+                    auth.participant_id,
+                    workspace,
+                    &format!("room_search_vector:{room}:{limit}:{}", req.query),
+                ),
+                "voyage_room_search_vector",
+            )
+            .await
+            .map_err(|e| AeroError::Upstream(format!("ai embed: {e}")))?;
             s.messages
                 .search_vector(room, embedding, limit)
                 .await
@@ -89,18 +100,18 @@ pub(crate) async fn room_search(
                 .await
                 .map_err(AeroError::from)?
                 .map(|value| value.to_uuid());
-            let embedding = ai
-                .embed_text_with_usage_context(
-                    &req.query,
-                    crate::ai_usage::request_usage_context(
-                        &headers,
-                        auth.participant_id,
-                        workspace,
-                        &format!("room_search_hybrid:{room}:{limit}:{}", req.query),
-                    ),
-                    "voyage_room_search_hybrid",
-                )
-                .await;
+            let embedding = embed_search_query(
+                ai.as_ref(),
+                &req.query,
+                crate::ai_usage::request_usage_context(
+                    &headers,
+                    auth.participant_id,
+                    workspace,
+                    &format!("room_search_hybrid:{room}:{limit}:{}", req.query),
+                ),
+                "voyage_room_search_hybrid",
+            )
+            .await;
             match embedding {
                 Ok(embedding) => {
                     let vec_hits = s

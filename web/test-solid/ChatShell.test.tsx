@@ -4,6 +4,7 @@ import { render } from 'solid-js/web'
 import { ChatShell } from '../src/ChatShell'
 import { ApiError } from '../src/api'
 import { canvasCreateIntentStorageKey } from '../src/canvas_create_intents.js'
+import { cacheHandshake, fixtureSession, fixtureCache } from '../test-support/cache_handshake'
 
 const mockApi = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
@@ -73,9 +74,10 @@ class FakeWebSocket {
     for (const callback of this.listeners.get(event) ?? []) callback(data)
   }
 
-  open(): void {
+  open(rooms = ['room-a', 'room-b']): void {
     this.readyState = FakeWebSocket.OPEN
     this.emit('open')
+    cacheHandshake(this, 'participant-1', rooms)
   }
 
   message(frame: Record<string, unknown>): void {
@@ -211,11 +213,13 @@ describe('ChatShell collaborative Canvas integration', () => {
   let previousWebSocket: typeof WebSocket | undefined
   let previousConfirm: typeof window.confirm
   let mounted: { container: HTMLElement; unmount: () => void } | undefined
+  let cursorStorage: ReturnType<typeof installCursorStorage>
 
   beforeEach(() => {
     vi.clearAllMocks()
     previousWebSocket = globalThis.WebSocket
     previousConfirm = window.confirm
+    cursorStorage = installCursorStorage()
     try {
       window.sessionStorage.clear()
     } catch {
@@ -277,7 +281,10 @@ describe('ChatShell collaborative Canvas integration', () => {
   afterEach(() => {
     mounted?.unmount()
     mounted = undefined
+    cursorStorage.restore()
     vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     if (previousWebSocket) globalThis.WebSocket = previousWebSocket
     else Reflect.deleteProperty(globalThis, 'WebSocket')
     window.confirm = previousConfirm
@@ -446,18 +453,6 @@ describe('ChatShell collaborative Canvas integration', () => {
     const socket = FakeWebSocket.instances[0]
     socket.open()
     await waitFor(() => roomACalls === 1, 'deferred first room history')
-    socket.message({
-      type: 'welcome',
-      participant: participant.id,
-      capabilities: ['delivery_cursor_v2'],
-    })
-    socket.message({
-      type: 'delivery_ready',
-      rooms: [
-        { room_id: 'room-a', delivery_ordinal: 0 },
-        { room_id: 'room-b', delivery_ordinal: 0 },
-      ],
-    })
 
     socket.message({
       type: 'message',
@@ -498,12 +493,6 @@ describe('ChatShell collaborative Canvas integration', () => {
       socket.open()
       await waitFor(() => mounted!.container.querySelector('.room-item') !== null, 'room list')
       socket.message({
-        type: 'welcome', participant: participant.id, capabilities: ['delivery_cursor_v2'],
-      })
-      socket.message({
-        type: 'delivery_ready', rooms: [{ room_id: 'room-a', delivery_ordinal: 0 }],
-      })
-      socket.message({
         type: 'message',
         seq: 41,
         delivery_ordinal: 1,
@@ -523,7 +512,7 @@ describe('ChatShell collaborative Canvas integration', () => {
         seq: 41,
       }])
       const ledger = JSON.parse(
-        local.storage.getItem('aero_delivery_cursors_v1:participant-1') ?? '{}',
+        local.storage.getItem(`aero_cache_delivery_cursors_v1:participant-1:${fixtureSession}:${fixtureCache}`) ?? '{}',
       ) as { rooms?: Record<string, { message_id: string }> }
       expect(ledger.rooms?.['room-a']?.message_id).toBe('live-cursor')
     } finally {
@@ -540,12 +529,8 @@ describe('ChatShell collaborative Canvas integration', () => {
       mounted = mountChat()
       await waitFor(() => FakeWebSocket.instances.length === 1, 'the room WebSocket')
       const socket = FakeWebSocket.instances[0]
-      socket.open()
+      socket.open([])
       await waitFor(() => mounted!.container.querySelector('.room-item') !== null, 'room list')
-      socket.message({
-        type: 'welcome', participant: participant.id, capabilities: ['delivery_cursor_v2'],
-      })
-      socket.message({ type: 'delivery_ready', rooms: [] })
       socket.message({
         type: 'message',
         seq: 42,
@@ -559,6 +544,7 @@ describe('ChatShell collaborative Canvas integration', () => {
       await vi.advanceTimersByTimeAsync(300)
 
       expect(socket.sent.filter((frame) => frame.type === 'delivery_ack')).toEqual([])
+      expect(local.storage.getItem(`aero_cache_delivery_cursors_v1:participant-1:${fixtureSession}:${fixtureCache}`)).toBeNull()
       expect(local.storage.getItem('aero_delivery_cursors_v1:participant-1')).toBeNull()
     } finally {
       mounted?.unmount()
@@ -1409,6 +1395,53 @@ describe('ChatShell collaborative Canvas integration', () => {
     await waitFor(() => mounted!.container.querySelector('.conversation-header') === null, 'lost-access cache cleanup')
     expect(mounted.container.textContent).not.toContain('Private refresh fixture')
     expect(mounted.container.textContent).toContain('workspace access revoked')
+  })
+
+  it('keeps one socket and force-clears a revoked tenant while mobile navigation is closed', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
+    mockApi.listWorkspaces.mockResolvedValue([{ id: 'tenant-a', name: 'Team', slug: 'team' }])
+    mockApi.listRooms.mockResolvedValue([{ ...roomA, workspace_id: 'tenant-a' }])
+    mockApi.listCanvases.mockResolvedValue([])
+    mockApi.listMessages.mockResolvedValue([message('private-mobile', roomA.id, 'Mobile private history')])
+    window.confirm = vi.fn(() => false)
+    mounted = mountChat(); await flushPromises()
+    await waitFor(() => mounted!.container.textContent?.includes('Mobile private history') === true, 'mobile tenant loaded')
+    input('.composer textarea', 'Private mobile draft', mounted.container)
+    const navigation = mounted.container.querySelector<HTMLElement>('[data-navigation-panel]')!
+    const trigger = mounted.container.querySelector<HTMLButtonElement>('.mobile-navigation-trigger')!
+    expect(navigation.hidden).toBe(true)
+    for (let i = 0; i < 3; i++) {
+      trigger.click(); await vi.advanceTimersByTimeAsync(40)
+      navigation.querySelector<HTMLButtonElement>('[data-navigation-close]')!.click(); await vi.advanceTimersByTimeAsync(40)
+    }
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(mounted.container.querySelector<HTMLTextAreaElement>('.composer textarea')?.value).toBe('Private mobile draft')
+    mockApi.listWorkspaces.mockResolvedValue([]); mockApi.listRooms.mockResolvedValue([])
+    await vi.advanceTimersByTimeAsync(15_000); await flushPromises()
+    expect(navigation.hidden).toBe(true); expect(mounted.container.textContent).not.toContain('Mobile private history')
+    expect(mounted.container.querySelector('.composer textarea')).toBeNull(); expect(window.confirm).not.toHaveBeenCalled()
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it.each([true, false])('shows creation validation/denial inside the mobile drawer (invalid UTF-8: %s)', async (invalid) => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }))
+    mockApi.listWorkspaces.mockResolvedValue([{ id: 'tenant-a', name: 'Team', slug: 'team' }])
+    mockApi.listRooms.mockResolvedValue([{ ...roomA, workspace_id: 'tenant-a' }])
+    mockApi.listCanvases.mockResolvedValue([])
+    mockApi.createRoom.mockRejectedValue(new ApiError(403, null, 'room creation requires manager'))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector('.conversation-header') !== null, 'mobile room ready')
+    mounted.container.querySelector<HTMLButtonElement>('.mobile-navigation-trigger')!.click()
+    mounted.container.querySelector<HTMLButtonElement>('[aria-label="新建房间"]')!.click()
+    input('.new-room-form input', invalid ? '界'.repeat(43) : 'New room', mounted.container)
+    submit('.new-room-form', mounted.container); await flushPromises()
+    const navigation = mounted.container.querySelector<HTMLElement>('[data-navigation-panel]')!
+    expect(navigation.hidden).toBe(false)
+    expect(navigation.querySelector('[role="alert"]')?.textContent).toContain(invalid ? '128 UTF-8' : 'requires manager')
+    expect(navigation.querySelector('input')?.value).toBe(invalid ? '界'.repeat(43) : 'New room')
+    expect(mockApi.createRoom).toHaveBeenCalledTimes(invalid ? 0 : 1)
   })
 
   it('drops a removed room and its history when the refreshed accessible list is empty', async () => {

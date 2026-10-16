@@ -9,6 +9,7 @@ interface DirectoryPanelProps {
   roomId?: string
   onMembers: (entries: DirectoryEntry[]) => void
   onOpenRoom: (room: Room) => Promise<boolean>
+  onViewParticipant?: (id: string) => void
 }
 
 export function DirectoryPanel(props: DirectoryPanelProps): JSX.Element {
@@ -120,7 +121,9 @@ export function DirectoryPanel(props: DirectoryPanelProps): JSX.Element {
       <ul class="directory-list">
         <For each={entries()}>{(entry) => (
           <li>
-            <div><strong>{entry.display_name}</strong><small>{entry.title || entry.kind}</small></div>
+            <div><Show when={props.onViewParticipant} fallback={<strong>{entry.display_name}</strong>}>
+              <button type="button" class="participant-details-trigger" aria-label={`查看 ${entry.display_name} 的身份详情`} onClick={() => props.onViewParticipant?.(entry.participant_id)}>{entry.display_name}</button>
+            </Show><small>{entry.title || entry.kind}</small></div>
             <Show when={entry.participant_id !== props.participantId}>
               <IrisButton size="sm" variant="outline" disabled={Boolean(busy())} onClick={() => void openDm(entry)}
                 aria-label={`与 ${entry.display_name} 私聊`}>私聊</IrisButton>

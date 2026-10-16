@@ -2,7 +2,7 @@
 //!
 //! Extracted from `message/orig.rs` as part of REFACTOR_PLAN.md Step 2.
 
-use aero_common::{ParticipantId, RoomId, WorkspaceId};
+use aero_common::{ParticipantId, QueryEmbedding, RoomId, WorkspaceId};
 use pgvector::Vector;
 
 use super::{MessageRepo, SearchHit};
@@ -64,10 +64,11 @@ impl MessageRepo {
     pub async fn search_vector(
         &self,
         room: RoomId,
-        embedding: Vec<f32>,
+        query: QueryEmbedding,
         limit: i64,
     ) -> Result<Vec<SearchHit>, sqlx::Error> {
         let limit = limit.clamp(1, 100);
+        let (space, embedding) = query.into_parts();
         let v = Vector::from(embedding);
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
@@ -75,20 +76,25 @@ impl MessageRepo {
             .execute(&mut *tx)
             .await?;
         let rows = sqlx::query_as::<_, ScoredMessageRow>(
-            r"SELECT
+            r#"SELECT
                  m.id, m.room_id, m.sender_id, m.blocks, m.reply_to, m.metadata,
                  m.created_at, m.edited_at, m.deleted_at, m.recalled_at, m.recalled_by, m.expires_at, m.version,
                  (1 - (m.embedding <=> $2))::real AS score
                FROM messages m
                WHERE m.room_id = $1
                  AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > now())
-                 AND m.embedding IS NOT NULL
+                 AND m.embedding IS NOT NULL AND m.recalled_at IS NULL
+                 AND m.embedding_space COLLATE "C" = $4 COLLATE "C"
+                 AND m.embedding_version = m.version AND m.embedding_write_id IS NOT NULL
+                 AND m.embedding_input_sha256 COLLATE "C" = encode(sha256(convert_to(m.searchable_text, 'UTF8')), 'hex') COLLATE "C"
+                 AND vector_norm(m.embedding) > 0 AND vector_norm($2) > 0
                ORDER BY m.embedding <=> $2
-               LIMIT $3",
+               LIMIT $3"#,
         )
         .bind(room.to_uuid())
         .bind(v)
         .bind(limit)
+        .bind(space.as_str())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -257,10 +263,11 @@ impl MessageRepo {
         &self,
         pid: ParticipantId,
         ws: WorkspaceId,
-        embedding: Vec<f32>,
+        query: QueryEmbedding,
         limit: i64,
     ) -> Result<Vec<SearchHit>, sqlx::Error> {
         let limit = limit.clamp(1, 100);
+        let (space, embedding) = query.into_parts();
         let v = Vector::from(embedding);
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
@@ -268,7 +275,7 @@ impl MessageRepo {
             .execute(&mut *tx)
             .await?;
         let rows = sqlx::query_as::<_, ScoredMessageRow>(
-            r"SELECT
+            r#"SELECT
                  m.id, m.room_id, m.sender_id, m.blocks, m.reply_to, m.metadata,
                  m.created_at, m.edited_at, m.deleted_at, m.recalled_at, m.recalled_by, m.expires_at, m.version,
                  (1 - (m.embedding <=> $2))::real AS score
@@ -293,14 +300,19 @@ impl MessageRepo {
                  )
                  AND r.workspace_id = $4
                  AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > now())
-                 AND m.embedding IS NOT NULL
+                 AND m.embedding IS NOT NULL AND m.recalled_at IS NULL
+                 AND m.embedding_space COLLATE "C" = $5 COLLATE "C"
+                 AND m.embedding_version = m.version AND m.embedding_write_id IS NOT NULL
+                 AND m.embedding_input_sha256 COLLATE "C" = encode(sha256(convert_to(m.searchable_text, 'UTF8')), 'hex') COLLATE "C"
+                 AND vector_norm(m.embedding) > 0 AND vector_norm($2) > 0
                ORDER BY m.embedding <=> $2
-               LIMIT $3",
+               LIMIT $3"#,
         )
         .bind(pid.to_uuid())
         .bind(v)
         .bind(limit)
         .bind(ws.to_uuid())
+        .bind(space.as_str())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -506,7 +518,16 @@ mod policy_tests {
         );
         // Exercise the vector SQL even though this fixture has no embedding.
         assert!(messages
-            .search_vector_workspace(viewer, workspace, vec![0.0; 1024], 10)
+            .search_vector_workspace(
+                viewer,
+                workspace,
+                aero_common::QueryEmbedding::new(
+                    aero_common::EmbeddingSpace::new("test").unwrap(),
+                    vec![1.0; 1024]
+                )
+                .unwrap(),
+                10
+            )
             .await
             .unwrap()
             .is_empty());

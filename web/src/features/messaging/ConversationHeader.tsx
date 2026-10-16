@@ -2,6 +2,7 @@ import { Show, type JSX } from 'solid-js'
 import { IrisButton } from '@iris-ui-kit/solid'
 import type { ApiError, Room } from '../../api'
 import { WebhookPanel } from '../governance/WebhookPanel'
+import { RoomNotificationPanel } from '../notifications/RoomNotificationPanel'
 import { RoomResearchPanel } from '../research/RoomResearchPanel'
 import { RoomCollaborationPanel } from '../collaboration/RoomCollaborationPanel'
 
@@ -19,6 +20,7 @@ export function ConversationHeader(props: {
       <div class="feature-actions">
         <RoomResearchPanel roomId={props.room.id} onLocate={props.onLocate} />
         <WebhookPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />
+        <RoomNotificationPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />
         <RoomCollaborationPanel roomId={props.room.id} participantId={props.participantId} onLocate={props.onLocate} subscribe={props.subscribe} />
         <IrisButton type="button" size="sm" variant="outline" disabled={props.readDisabled} onClick={props.onRead}>标记当前房间已读</IrisButton>
         <span class="room-id">{props.room.id.slice(0, 12)}…</span>

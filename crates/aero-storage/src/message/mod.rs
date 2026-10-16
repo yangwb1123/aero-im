@@ -16,6 +16,8 @@ pub mod crud;
 pub mod events;
 /// Sender-scoped client-message idempotency ledger.
 pub mod idempotency;
+/// Content snapshots and CAS writes for derived text/vector indexes.
+pub mod index;
 pub mod orig;
 /// Query methods: list_recent, changes_since, list_since, by_sender, etc.
 pub mod query;
@@ -24,6 +26,12 @@ pub mod query;
 mod authorization_tests;
 #[cfg(test)]
 mod barrier_tests;
+#[cfg(test)]
+mod index_fence_tests;
+#[cfg(test)]
+mod index_partition_tests;
+#[cfg(test)]
+mod index_space_tests;
 #[cfg(test)]
 mod recall_index_fence_tests;
 #[cfg(test)]

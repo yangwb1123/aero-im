@@ -26,7 +26,9 @@ use std::collections::{HashMap, HashSet};
 use aero_common::{ParticipantId, RoomId};
 use sqlx::PgPool;
 
+mod account;
 mod authorized;
+pub use account::validate_dnd_bounds;
 
 /// Number of minutes in a day — the modulus for a minutes-of-day clock. Public
 /// so callers validating a DND window can bound minutes to `0..MINUTES_PER_DAY`.

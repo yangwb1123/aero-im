@@ -51,6 +51,36 @@ impl DeliveryMessageRow {
 }
 
 impl MessageRepo {
+    /// Cheap preflight for a user-facing validation error.
+    ///
+    /// Every repository write repeats this check under `FOR KEY SHARE`; the
+    /// composite FK is the final race-proof fence.
+    pub async fn reply_parent_exists_in_room(
+        &self,
+        reply_to: MessageId,
+        room: aero_common::RoomId,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1 AND room_id = $2)",
+        )
+        .bind(reply_to.to_uuid())
+        .bind(room.to_uuid())
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Fetch a single message by id (including soft-deleted, caller must filter).
+    pub async fn get(&self, id: MessageId) -> Result<Option<Message>, sqlx::Error> {
+        let row = sqlx::query_as::<_, MessageRow>(
+            r"SELECT id, room_id, sender_id, blocks, reply_to, metadata, created_at, edited_at, deleted_at, recalled_at, recalled_by, expires_at, version
+               FROM messages WHERE id = $1",
+        )
+        .bind(id.to_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Message::from))
+    }
+
     /// Durable reconnect page ordered by the room's transactional delivery
     /// ordinal. Unlike message ids, this is a cumulative prefix across
     /// concurrent writers and outbox relays. Soft-deleted rows are deliberately
@@ -320,26 +350,46 @@ impl MessageRepo {
         Ok((all, has_more))
     }
 
-    /// Messages missing embeddings (for backfill).
-    pub async fn list_without_embedding(&self, limit: i64) -> Result<Vec<Message>, sqlx::Error> {
+    /// Missing vectors plus opt-in legacy/incompatible-space reindex. Never
+    /// certify an old vector or bypass a durable embedding intent anchor.
+    pub async fn list_without_embedding(
+        &self,
+        space: &aero_common::EmbeddingSpace,
+        reindex: bool,
+        max_attempts: i32,
+        limit: i64,
+    ) -> Result<Vec<Message>, sqlx::Error> {
         let limit = limit.clamp(1, 500);
         let rows = sqlx::query_as::<_, MessageRow>(
-            // `searchable_text <> ''` is REQUIRED, not optional: a text-less message
-            // (e.g. an image/file block with no caption) can never get a meaningful
-            // embedding, so without this filter the 300s backfill loop re-selects and
-            // re-enqueues it every cycle forever — perpetual embedding-API spend. The
-            // message.rs→message/ split dropped this term; restored. `recalled_at IS
-            // NULL` is defense-in-depth: recall clears `searchable_text`/`embedding`
-            // atomically, so recalled rows are already excluded — the explicit fence
-            // keeps the backfill safe if that clear ever changes.
-            r"SELECT id, room_id, sender_id, blocks, reply_to, metadata, created_at, edited_at, deleted_at, recalled_at, recalled_by, expires_at, version
-               FROM messages
-               WHERE embedding IS NULL AND deleted_at IS NULL AND recalled_at IS NULL
+            // Default repairs only already-bound work. Unknown historical work
+            // needs explicit reindex authorization, not a guessed new paid key.
+            // Exclude busy/dead/exhausted anchors BEFORE LIMIT, avoiding starvation.
+            r#"SELECT id, room_id, sender_id, blocks, reply_to, metadata, created_at, edited_at, deleted_at, recalled_at, recalled_by, expires_at, version
+               FROM messages m
+               WHERE (embedding IS NULL OR embedding_space COLLATE "C" IS DISTINCT FROM $3 COLLATE "C"
+                     OR embedding_version IS DISTINCT FROM version
+                     OR embedding_input_sha256 IS DISTINCT FROM encode(sha256(convert_to(searchable_text, 'UTF8')), 'hex')
+                     OR embedding_write_id IS NULL)
+                 AND deleted_at IS NULL AND recalled_at IS NULL
                  AND (expires_at IS NULL OR expires_at > now()) AND searchable_text <> ''
-               ORDER BY created_at ASC
-               LIMIT $1",
+                 AND ($2 OR EXISTS (
+                     SELECT 1 FROM ai_jobs a WHERE a.kind='embed' AND a.target_id=m.id AND a.embedding_key IS NOT NULL
+                     AND (a.payload->>'embedding_space') COLLATE "C" = $3 COLLATE "C"
+                     AND a.payload->>'embedding_body_sha256' = encode(sha256(convert_to(m.blocks::text,'UTF8')),'hex')
+                     AND a.payload->'message_version' = to_jsonb(m.version)))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM ai_jobs a WHERE a.kind='embed' AND a.target_id=m.id AND (
+                       a.status IN ('queued','running') OR (
+                         a.embedding_key IS NOT NULL AND (a.payload->>'embedding_space') COLLATE "C" = $3 COLLATE "C"
+                         AND a.payload->>'embedding_body_sha256' = encode(sha256(convert_to(m.blocks::text,'UTF8')),'hex')
+                         AND a.payload->'message_version' = to_jsonb(m.version)
+                         AND (a.status IN ('dead','failed') OR a.attempts >= $4))))
+               ORDER BY created_at ASC, id ASC LIMIT $1"#,
         )
         .bind(limit)
+        .bind(reindex)
+        .bind(space.as_str())
+        .bind(max_attempts.max(1))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Message::from).collect())

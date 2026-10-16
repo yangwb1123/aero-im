@@ -195,7 +195,10 @@ impl ImService {
                 let (kind, payload) = match job.kind {
                     MessageSideEffectKind::Embed => (
                         AiJobKind::Embed,
-                        serde_json::json!({"room_id": message.room_id.to_string()}),
+                        serde_json::json!({
+                            "room_id": message.room_id.to_string(),
+                            "message_version": message.version,
+                        }),
                     ),
                     MessageSideEffectKind::Moderate => {
                         (AiJobKind::Moderate, serde_json::json!({"text": text}))

@@ -71,68 +71,10 @@ pub const MAX_ATTEMPTS: i32 = 5;
 const BATCH_SIZE: i32 = 8;
 const IDLE_SLEEP: Duration = Duration::from_secs(1);
 
-/// Tunables for the AI worker, sourced from `AERO__AI__*` env vars.
-///
-/// Follows the project's `AERO__SECTION__KEY` double-underscore convention:
-/// - `AERO__AI__MAX_CONCURRENCY` — max jobs processed in parallel (default 4).
-/// - `AERO__AI__MAX_CALLS_PER_WINDOW` — global paid-call ceiling per window (default 120).
-/// - `AERO__AI__MAX_CALLS_PER_WINDOW_PER_WS` — per-workspace paid-call ceiling per
-///   window (default 120 — same as global, i.e. permissive until tightened).
-/// - `AERO__AI__BUDGET_WINDOW_SECS` — rolling window length in seconds (default 60).
-#[derive(Debug, Clone, Copy)]
-pub struct WorkerConfig {
-    /// Maximum number of jobs processed concurrently within one worker process.
-    pub max_concurrency: usize,
-    /// Global ceiling on paid-API-bearing jobs admitted per [`Self::budget_window`].
-    pub max_calls_per_window: u32,
-    /// Per-workspace ceiling per window. Bounds any single tenant's share so one
-    /// busy/abusive workspace cannot consume the whole global window. A job whose
-    /// workspace has hit this is *deferred* to the next window, not dropped.
-    pub max_calls_per_window_per_workspace: u32,
-    /// Length of the rolling budget window.
-    pub budget_window: Duration,
-}
-
-impl Default for WorkerConfig {
-    fn default() -> Self {
-        Self {
-            max_concurrency: 4,
-            max_calls_per_window: 120,
-            max_calls_per_window_per_workspace: 120,
-            budget_window: Duration::from_secs(60),
-        }
-    }
-}
-
-impl WorkerConfig {
-    /// Load tunables from the environment, falling back to [`Default`] for any
-    /// unset or unparseable key. Never fails — a misconfigured value degrades to
-    /// the safe default rather than panicking the worker at startup.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let d = Self::default();
-        Self {
-            max_concurrency: env_parse::<usize>("AERO__AI__MAX_CONCURRENCY")
-                .filter(|&n| n >= 1)
-                .unwrap_or(d.max_concurrency),
-            max_calls_per_window: env_parse::<u32>("AERO__AI__MAX_CALLS_PER_WINDOW")
-                .filter(|&n| n >= 1)
-                .unwrap_or(d.max_calls_per_window),
-            max_calls_per_window_per_workspace: env_parse::<u32>(
-                "AERO__AI__MAX_CALLS_PER_WINDOW_PER_WS",
-            )
-            .filter(|&n| n >= 1)
-            .unwrap_or(d.max_calls_per_window_per_workspace),
-            budget_window: env_parse::<u64>("AERO__AI__BUDGET_WINDOW_SECS")
-                .filter(|&n| n >= 1)
-                .map_or(d.budget_window, Duration::from_secs),
-        }
-    }
-}
-
-fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
-    std::env::var(key).ok()?.trim().parse().ok()
-}
+mod config;
+mod embedding;
+mod summary;
+pub use config::WorkerConfig;
 
 /// Outcome of processing one job — drives the queue state machine.
 #[derive(Debug)]
@@ -254,119 +196,6 @@ impl AiWorker {
             AiJobKind::Moderate => self.handle_moderate(&job).await,
             AiJobKind::Answer => self.handle_answer(&job).await,
         }
-    }
-
-    async fn handle_embed(&self, job: &AiJob) -> Result<serde_json::Value> {
-        let target = job
-            .target_id
-            .ok_or_else(|| AiError::Invalid("embed job missing target_id".into()))?;
-        let id = MessageId::from_uuid(target);
-        let msg = self
-            .svc
-            .messages()
-            .get(id)
-            .await?
-            .ok_or_else(|| AiError::NotFound(format!("message {id}")))?;
-
-        let text = msg.searchable_text();
-
-        // Idempotency / no-op guard: a message with nothing to embed (deleted,
-        // file-only, or already-cleared) must NOT burn a paid embedding call.
-        // A degenerate vector would never be selected (`search_vector` filters
-        // NULL embeddings and we skip writing one), so skipping is cheaper and
-        // semantically a no-op. The decision is a pure, unit-tested function.
-        if should_skip_embed(&text) {
-            tracing::debug!(message_id = %id, "embed: nothing to embed, skipping paid call (idempotent no-op)");
-            return Ok(serde_json::json!({ "skipped": "empty", "updated": false }));
-        }
-
-        // Stronger idempotency: a message that ALREADY has a stored embedding
-        // must NOT be re-embedded — that would re-pay the embedder for a vector
-        // we already have. A duplicate Embed job (re-enqueue, retry, replay) is
-        // therefore a paid-call-free no-op. `edit` / `update_voice_transcript`
-        // null the column when content changes, so a present embedding is by
-        // construction still current. Checked AFTER the empty-text guard so an
-        // (impossible) empty-but-embedded row still short-circuits cheaply.
-        if self.svc.messages().has_embedding(id).await? {
-            tracing::debug!(message_id = %id, "embed: already embedded, skipping paid call (idempotent no-op)");
-            return Ok(serde_json::json!({ "skipped": "already_embedded", "updated": false }));
-        }
-
-        // 方向三-2 file content search: if this message carries an extractable
-        // document (PDF / docx / xlsx / pptx, or plain-text), fold its *body
-        // text* into what we index + embed, so the document's CONTENTS — not just
-        // its file name — are full-text- and semantically searchable. Reuses the
-        // existing doc_extract + blob read (same path as `read_attachment`); no
-        // new extractor. Strictly FAIL-OPEN: any failure leaves `text` unchanged
-        // so the indexing job never crashes on a bad/oversized/binary attachment.
-        let text = match self.svc.extract_attachment_text(&msg).await {
-            Some(doc) => {
-                let folded = crate::service::fold_searchable_with_document(&text, &doc);
-                if folded != text {
-                    // Persist the augmented searchable_text so FTS (the STORED
-                    // `search_tsv` generated column over searchable_text) also
-                    // matches the document body. Fail-open: a write failure is
-                    // logged but we still embed the folded text below.
-                    match self
-                        .svc
-                        .messages()
-                        .update_searchable_text(id, &folded)
-                        .await
-                    {
-                        Ok(updated) => tracing::debug!(
-                            message_id = %id, updated, doc_len = doc.len(),
-                            "embed: folded attachment text into searchable_text"
-                        ),
-                        Err(e) => tracing::warn!(
-                            error = %e, message_id = %id,
-                            "embed: persisting folded searchable_text failed (fail-open, still embedding)"
-                        ),
-                    }
-                }
-                folded
-            }
-            None => text,
-        };
-
-        let usage_context = crate::usage::UsageContext::for_job(job.id, job.workspace_id);
-        let embedding = self
-            .svc
-            .embed_text_with_context(&text, usage_context, "voyage_embed_document")
-            .await?;
-        let dim = embedding.len();
-        let model = self.svc.embedder().model_id().to_string();
-
-        let updated = self.svc.messages().update_embedding(id, embedding).await?;
-        if !updated {
-            // Message may have been deleted between get() and update — not an error.
-            tracing::debug!(message_id = %id, "embed: row missing or deleted at update");
-        }
-        Ok(serde_json::json!({
-            "dim": dim,
-            "model": model,
-            "updated": updated,
-            "paid_provider": self.svc.embedder().is_paid_provider(),
-            "usage_accounted": true,
-        }))
-    }
-
-    async fn handle_summarize(&self, job: &AiJob) -> Result<serde_json::Value> {
-        let p: SummarizePayload = serde_json::from_value(job.payload.clone())?;
-        let room = parse_room_id(&p.room_id)?;
-        let last_n = p.last_n.unwrap_or(50);
-        let usage_context = crate::usage::UsageContext::for_job(job.id, job.workspace_id);
-        let (summary, usage) = self
-            .svc
-            .summarize_room_with_usage_context(room, last_n, usage_context)
-            .await?;
-        let mut result = serde_json::json!({
-            "summary": summary,
-            "anthropic": self.svc.has_anthropic(),
-            "last_n": last_n,
-            "usage_accounted": true,
-        });
-        attach_usage(&mut result, usage);
-        Ok(result)
     }
 
     async fn handle_moderate(&self, job: &AiJob) -> Result<serde_json::Value> {
@@ -586,7 +415,10 @@ fn was_paid(kind: AiJobKind, result: &serde_json::Value) -> bool {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or_else(|| {
                 result.get("skipped").is_none()
-                    && result.get("model").and_then(serde_json::Value::as_str) != Some("hash-1024")
+                    && !matches!(
+                        result.get("model").and_then(serde_json::Value::as_str),
+                        Some("hash-1024" | "hash-sha256-v1-1024")
+                    )
             }),
     }
 }

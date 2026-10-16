@@ -9,6 +9,8 @@ use std::{
 use aero_storage::{AiJobRepo, MessageRepo, RoomRepo};
 
 use super::*;
+#[path = "tests/embedding_replay.rs"]
+mod embedding_replay;
 use crate::embed::{Embedder, HashEmbedder, VoyageEmbedder, EMBED_DIM};
 use crate::transcribe::{StubTranscriber, Transcriber};
 use crate::usage::{
@@ -410,7 +412,7 @@ async fn voyage_retry_success_is_one_accounted_operation() {
         .embed_query_with_context("hello", UsageContext::new(None), "voyage_query")
         .await
         .expect("retry should recover the provider call");
-    assert_eq!(values.len(), EMBED_DIM);
+    assert_eq!(values.values().len(), EMBED_DIM);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(sink.finalized.load(Ordering::Relaxed), 1);
     assert_eq!(sink.cancelled.load(Ordering::Relaxed), 0);

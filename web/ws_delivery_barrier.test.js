@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WsClient } from './ws.js';
+import { beginBrowserClose } from './test-support/browser_close.js';
 
 class MemoryStorage {
   constructor() { this.values = new Map(); }
@@ -29,7 +30,7 @@ function withSockets(run) {
     addEventListener(event, fn) { this.handlers.set(event, fn); }
     emit(event, payload = {}) { return this.handlers.get(event)?.(payload); }
     send(raw) { this.frames.push(JSON.parse(raw)); }
-    close(code, reason) { this.closes.push({ code, reason }); }
+    close(code, reason) { beginBrowserClose(this, code); this.closes.push({ code, reason }); }
   }
   globalThis.WebSocket = FakeSocket;
   globalThis.location = { protocol: 'https:', host: 'example.test' };
@@ -45,8 +46,9 @@ function withSockets(run) {
   }
 }
 
-const welcome = () => JSON.stringify({
-  type: 'welcome', participant: 'participant-a', capabilities: ['delivery_cursor_v2'],
+const welcome = (dynamic = false) => JSON.stringify({
+  type: 'welcome', participant: 'participant-a',
+  capabilities: ['delivery_cursor_v2', ...(dynamic ? ['delivery_room_ready_v1'] : [])],
 });
 
 function barrier(rooms) {
@@ -57,14 +59,147 @@ function messageFrame(seq, ordinal, id, roomId = 'room-a') {
   return JSON.stringify({ type: 'message', seq, delivery_ordinal: ordinal, message: { id, room_id: roomId } });
 }
 
-function authorizedClient(storage, sockets) {
+function authorizedClient(storage, sockets, dynamic = false) {
   const client = new WsClient({ cursorStorage: storage });
   client.connect('token-a', 'participant-a');
-  const socket = sockets[0];
-  socket.emit('message', { data: welcome() });
+  const socket = sockets.at(-1);
+  socket.emit('message', { data: welcome(dynamic) });
   socket.emit('message', { data: barrier([{ room_id: 'room-a', delivery_ordinal: 0 }]) });
   return { client, socket };
 }
+
+function scopedBarrier(roomId = 'room-b', ordinal = 2) {
+  return JSON.stringify({ type: 'delivery_room_ready', room_id: roomId, delivery_ordinal: ordinal });
+}
+
+test('a dynamically joined room waits for its own barrier without resetting established cursors or seqs', () => {
+  withSockets((sockets) => {
+    const storage = new MemoryStorage();
+    const { client, socket } = authorizedClient(storage, sockets, true);
+    socket.emit('message', { data: messageFrame(1, 1, 'a-1') });
+    client._flushDeliveryAcks();
+    client.joinRoom('room-b');
+    socket.emit('message', { data: messageFrame(10, 2, 'b-2', 'room-b') });
+    socket.emit('message', { data: messageFrame(null, 1, 'b-1', 'room-b') });
+    socket.emit('message', { data: messageFrame(2, 2, 'a-2') });
+    client._flushDeliveryAcks();
+    assert.equal(client._deliveryLedger.rooms.has('room-b'), false, 'no premature durable B cursor');
+    assert.equal(socket.frames.some((frame) => frame.type === 'delivery_ack' && frame.room_id === 'room-b'), false);
+    const aCursor = { ...client._deliveryLedger.rooms.get('room-a') };
+    socket.emit('message', { data: scopedBarrier() });
+    assert.deepEqual(client._deliveryLedger.rooms.get('room-a'), aCursor);
+    assert.equal(client._deliveryLedger.rooms.get('room-b')?.delivery_ordinal, 2);
+    assert.equal(client._seqGate.high('r:room-b'), 10);
+    assert.ok(socket.frames.some((frame) => frame.type === 'delivery_ack' && frame.room_id === 'room-b' && frame.message_id === 'b-2'));
+    assert.equal(client._deliveryAuthorizedRooms.has('room-a'), true);
+    assert.equal(client._deliveryAuthorizedRooms.has('room-b'), true);
+    assert.equal(sockets.length, 1, 'no reconnect is needed to enroll the room');
+    client.close();
+  });
+});
+
+test('an empty dynamic room can acknowledge its first later live message', () => {
+  withSockets((sockets) => {
+    const { client, socket } = authorizedClient(new MemoryStorage(), sockets, true);
+    socket.emit('message', { data: scopedBarrier('room-b', 0) });
+    assert.equal(client._deliveryLedger.rooms.has('room-b'), false);
+    socket.emit('message', { data: messageFrame(1, 1, 'b-1', 'room-b') });
+    client._flushDeliveryAcks();
+    assert.ok(socket.frames.some((frame) => frame.type === 'delivery_ack' && frame.room_id === 'room-b'));
+    client.close();
+  });
+});
+
+test('a scoped barrier requires a completed initial barrier and the explicit capability', () => {
+  withSockets((sockets) => {
+    const client = new WsClient({ cursorStorage: new MemoryStorage() });
+    client.connect('token-a', 'participant-a');
+    const socket = sockets[0];
+    socket.emit('message', { data: welcome(true) });
+    socket.emit('message', { data: scopedBarrier() });
+    assert.equal(client._deliveryReady, false);
+    assert.equal(client._deliveryAuthorizedRooms.size, 0);
+    client.close();
+    const legacy = authorizedClient(new MemoryStorage(), sockets);
+    legacy.socket.emit('message', { data: scopedBarrier() });
+    legacy.socket.emit('message', { data: messageFrame(1, 1, 'b-1', 'room-b') });
+    legacy.client._flushDeliveryAcks();
+    assert.equal(legacy.client._deliveryAuthorizedRooms.has('room-b'), false);
+    assert.equal(legacy.client._deliveryLedger.rooms.has('room-b'), false);
+    legacy.client.close();
+  });
+});
+
+test('malformed scoped barriers cannot widen the authorized room set', () => {
+  withSockets((sockets) => {
+    const { client, socket } = authorizedClient(new MemoryStorage(), sockets, true);
+    for (const [room, ordinal] of [[null, 1], ['', 1], ['x'.repeat(129), 1], ['room-b', -1], ['room-b', 1.5], ['room-b', '1']]) {
+      socket.emit('message', { data: scopedBarrier(room, ordinal) });
+    }
+    assert.deepEqual([...client._deliveryAuthorizedRooms], ['room-a']);
+    client.close();
+  });
+});
+
+test('a malformed global barrier cannot enable later scoped cursor restoration', () => {
+  withSockets((sockets) => {
+    const { client, socket } = authorizedClient(new MemoryStorage(), sockets, true);
+    socket.emit('message', { data: JSON.stringify({ type: 'delivery_ready', rooms: {} }) });
+    socket.emit('message', { data: messageFrame(1, 1, 'b-1', 'room-b') });
+    socket.emit('message', { data: scopedBarrier() });
+    client._flushDeliveryAcks();
+    assert.equal(client._deliveryReady, false);
+    assert.equal(client._deliveryAuthorizedRooms.size, 0);
+    assert.equal(client._deliveryLedger.rooms.has('room-b'), false);
+    assert.deepEqual(socket.frames, []);
+    client.close();
+  });
+});
+
+test('failed scoped barrier application leaves its cursor unchanged and fences the connection', () => {
+  withSockets((sockets) => {
+    const { client, socket } = authorizedClient(new MemoryStorage(), sockets, true);
+    client.on('msg:delivery_room_ready', () => { throw new Error('cannot apply scoped barrier'); });
+    socket.emit('message', { data: messageFrame(1, 1, 'b-1', 'room-b') });
+    socket.emit('message', { data: scopedBarrier() });
+    client._flushDeliveryAcks();
+    assert.equal(client._deliveryLedger.rooms.has('room-b'), false);
+    assert.equal(client._deliveryAuthorizedRooms.has('room-b'), false);
+    assert.equal(client._deliveryFailedRooms.has('room-b'), true);
+    assert.deepEqual(socket.closes, [{ code: 4002, reason: 'message application failed' }]);
+    assert.equal(socket.readyState, 2, 'actual asynchronous browser close');
+    client.close();
+  });
+});
+
+test('scoped cursor enrollment still persists before ACK and fails closed on storage errors', () => {
+  withSockets((sockets) => {
+    const storage = new MemoryStorage();
+    const { client, socket } = authorizedClient(storage, sockets, true);
+    socket.emit('message', { data: messageFrame(1, 1, 'a-1') });
+    client._flushDeliveryAcks();
+    const oldValue = storage.getItem('aero_delivery_cursors_v1:participant-a');
+    storage.setItem = () => { throw new Error('quota'); };
+    socket.emit('message', { data: messageFrame(1, 1, 'b-1', 'room-b') });
+    socket.emit('message', { data: scopedBarrier() });
+    client._flushDeliveryAcks();
+    assert.equal(storage.getItem('aero_delivery_cursors_v1:participant-a'), oldValue);
+    assert.equal(client._deliveryLedger.rooms.has('room-b'), false);
+    assert.equal(socket.frames.some((frame) => frame.type === 'delivery_ack' && frame.room_id === 'room-b'), false);
+    client.close();
+  });
+});
+
+test('unregistered room buffering is bounded and never authorizes unsolicited live rooms', () => {
+  withSockets((sockets) => {
+    const { client, socket } = authorizedClient(new MemoryStorage(), sockets, true);
+    for (let i = 0; i < 600; i += 1) socket.emit('message', { data: messageFrame(null, 1, 'message', `unregistered-${i}`) });
+    assert.ok(client._preReadyDeliveryAcks.size <= 512);
+    assert.deepEqual([...client._deliveryAuthorizedRooms], ['room-a']);
+    assert.equal(client._deliveryLedger.rooms.size, 0);
+    client.close();
+  });
+});
 
 test('a failed delivery_ready handler cannot restore or acknowledge persisted cursors', () => {
   withSockets((sockets) => {
@@ -97,11 +232,12 @@ test('a failed delivery_ready handler cannot restore or acknowledge persisted cu
     assert.equal(client._deliveryAuthorizedRooms.size, 0);
     assert.equal(client._pendingDeliveryAcks.has('room-a'), false,
       'a fenced connection queues no ACK');
-    // A barrier frame carries no room identity, so the fence is the 1011 close
-    // below: the post-barrier frame stays buffered instead of being committed.
-    assert.ok(client._preReadyDeliveryAcks.has('room-a'));
+    // A roomless failure freezes the WHOLE socket before asynchronous close:
+    // even a late room frame cannot create another prefix candidate.
+    assert.equal(client._preReadyDeliveryAcks.size, 0);
     assert.equal(storage.values.get(key), persisted, 'failed barrier cannot change the durable ledger');
-    assert.deepEqual(socket.closes, [{ code: 1011, reason: 'message application failed' }]);
+    assert.deepEqual(socket.closes, [{ code: 4002, reason: 'message application failed' }]);
+    assert.equal(socket.readyState, 2, 'actual asynchronous browser close');
     client.close();
   });
 });

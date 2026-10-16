@@ -17,6 +17,9 @@ use crate::state::{AiAnswer, AiBackend, AiChannelRec, AiExpert, AiPersonRec, AiS
 /// returned top-k so a deep-but-relevant author can still surface.
 const EXPERT_POOL: usize = 60;
 
+#[cfg(test)]
+mod tests;
+
 pub struct AiServiceAdapter {
     inner: Arc<AiService>,
 }
@@ -176,6 +179,18 @@ impl AiBackend for AiServiceAdapter {
     ) -> Result<Vec<f32>, String> {
         self.inner
             .embed_text_with_context(text, usage_context, operation)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn embed_query_with_usage_context(
+        &self,
+        text: &str,
+        usage_context: aero_ai::usage::UsageContext,
+        operation: &str,
+    ) -> Result<aero_common::QueryEmbedding, String> {
+        self.inner
+            .embed_query_with_context(text, usage_context, operation)
             .await
             .map_err(|error| error.to_string())
     }

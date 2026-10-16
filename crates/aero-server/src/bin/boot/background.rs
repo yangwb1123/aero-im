@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+mod embedding;
+
 pub(crate) fn spawn_all(
     tracker: &TaskTracker,
     state: &AppState,
@@ -294,55 +296,8 @@ pub(crate) fn spawn_all(
         });
     }
 
-    // Embedding backfill
-    {
-        let msgs = MessageRepo::new(state.pg.clone());
-        let jobs = aero_storage::AiJobRepo::new(state.pg.clone());
-        let rooms = aero_storage::RoomRepo::new(state.pg.clone());
-        let cancel = ai_shutdown.clone();
-        tracker.spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    _ = tick.tick() => {}
-                }
-                match msgs.list_without_embedding(200).await {
-                    Ok(batch) if !batch.is_empty() => {
-                        let mut enqueued = 0u32;
-                        for m in &batch {
-                            let ws = rooms
-                                .room_workspace(m.room_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .map(|w| w.to_uuid());
-                            match jobs
-                                .enqueue_unique(
-                                    aero_storage::AiJobKind::Embed,
-                                    m.id.to_uuid(),
-                                    ws,
-                                    serde_json::json!({"room_id": m.room_id.to_string(), "backfill": true}),
-                                )
-                                .await
-                            {
-                                Ok(Some(_)) => enqueued += 1,
-                                Ok(None) => {}
-                                Err(e) => tracing::warn!(error = %e, msg = %m.id, "embed backfill enqueue failed"),
-                            }
-                        }
-                        if enqueued > 0 {
-                            tracing::info!(enqueued, scanned = batch.len(), "embedding backfill enqueued");
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "embed backfill scan failed"),
-                }
-            }
-        });
-    }
+    // Embedding backfill: same lifecycle/budgets, explicit legacy reindex gate.
+    embedding::spawn(tracker, state, ai_shutdown, ai_service);
 
     // L1 auth.login.failure aggregation (B5-1 auth slice): closed-bucket scan
     // over login_failures → one governance outbox row per bucket (class

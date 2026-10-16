@@ -5,7 +5,7 @@ use aero_common::{Error as AeroError, WorkspaceId};
 use aero_storage::{WorkspaceMuteRepo, WorkspaceRepo};
 use axum::{
     extract::{Path, State},
-    Json,
+    response::Response,
 };
 use std::str::FromStr;
 
@@ -22,7 +22,7 @@ pub(super) async fn mute_workspace(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let workspace = parse_workspace_for_mute(&id_str)?;
     let ws_repo = WorkspaceRepo::new(s.pg.clone());
     if ws_repo
@@ -38,10 +38,10 @@ pub(super) async fn mute_workspace(
         .into());
     }
     workspace_mute_repo(&s)
-        .mute(auth.participant_id, workspace)
+        .mute_authorized(auth.participant_id, workspace)
         .await?;
-    Ok(Json(
-        serde_json::json!({ "workspace_id": workspace, "muted": true }),
+    Ok(crate::notif_prefs::preference_json(
+        serde_json::json!({ "participant_id": auth.participant_id, "workspace_id": workspace, "muted": true }),
     ))
 }
 
@@ -50,13 +50,13 @@ pub(super) async fn unmute_workspace(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let workspace = parse_workspace_for_mute(&id_str)?;
     workspace_mute_repo(&s)
-        .unmute(auth.participant_id, workspace)
+        .unmute_authorized(auth.participant_id, workspace)
         .await?;
-    Ok(Json(
-        serde_json::json!({ "workspace_id": workspace, "muted": false }),
+    Ok(crate::notif_prefs::preference_json(
+        serde_json::json!({ "participant_id": auth.participant_id, "workspace_id": workspace, "muted": false }),
     ))
 }
 
@@ -64,12 +64,12 @@ pub(super) async fn workspace_mute_status(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(id_str): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let workspace = parse_workspace_for_mute(&id_str)?;
     let muted = workspace_mute_repo(&s)
-        .is_muted(auth.participant_id, workspace)
+        .status_authorized(auth.participant_id, workspace)
         .await?;
-    Ok(Json(
-        serde_json::json!({ "workspace_id": workspace, "muted": muted }),
+    Ok(crate::notif_prefs::preference_json(
+        serde_json::json!({ "participant_id": auth.participant_id, "workspace_id": workspace, "muted": muted }),
     ))
 }

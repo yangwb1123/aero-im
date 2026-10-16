@@ -2,3 +2,8 @@
 .notification-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .5rem; }
 .notification-list { list-style: none; padding: 0; display: grid; gap: .6rem; }
 .notification-list li { display: grid; gap: .4rem; padding: .6rem; border: 1px solid var(--iris-border); border-radius: .4rem; overflow-wrap: anywhere; }
+.notification-preferences-dialog, .room-notification-dialog, .workspace-notification-dialog { width: min(720px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; overflow-wrap: anywhere; }
+.notification-preferences-dialog fieldset, .room-notification-dialog fieldset { display: grid; gap: .65rem; min-width: 0; margin-block: .7rem; padding: .8rem; border: 1px solid var(--iris-border); border-radius: .4rem; }
+.notification-preferences-dialog label, .room-notification-dialog label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.notification-preferences-dialog input:not([type=checkbox]), .notification-preferences-dialog select, .room-notification-dialog select { max-width: 100%; min-width: 0; padding: .5rem; border: 1px solid var(--iris-border); background: var(--iris-surface); color: var(--iris-text); border-radius: .3rem; }
+.notification-saved-state { padding: .5rem; border: 1px solid var(--iris-border); border-radius: .4rem; }

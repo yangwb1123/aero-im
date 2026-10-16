@@ -1,0 +1,8 @@
+.participant-details-trigger { appearance: none; border: 0; padding: .2rem 0; background: transparent; color: inherit; font: inherit; font-weight: 600; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
+.participant-details-trigger:hover { text-decoration: underline; }
+.participant-details-trigger:focus-visible { outline: 2px solid var(--iris-primary); outline-offset: 3px; border-radius: .2rem; }
+.participant-card-dialog { width: min(580px, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto; overflow-wrap: anywhere; }
+.participant-card-data dl { display: grid; gap: .7rem; }
+.participant-card-data dl > div { display: grid; grid-template-columns: minmax(4rem, .3fr) minmax(0, 1fr); gap: .5rem; }
+.participant-card-data dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.participant-card-data p { white-space: pre-wrap; }

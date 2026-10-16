@@ -101,9 +101,8 @@ pub trait AiBackend: Send + Sync + 'static {
         self.answer_question_workspace(participant, workspace, question, k)
             .await
     }
-    /// Compute an embedding for the given text. Used by the search route's
-    /// `mode=vector` path. Falls back to a deterministic local hash embedder
-    /// when no remote API key is configured.
+    /// Compute a document-side embedding. Asymmetric retrieval must use the
+    /// explicit query API below; a shared dimension does not make roles equal.
     async fn embed_text(&self, text: &str) -> Result<Vec<f32>, String>;
     async fn embed_text_with_usage_context(
         &self,
@@ -112,6 +111,16 @@ pub trait AiBackend: Send + Sync + 'static {
         _operation: &str,
     ) -> Result<Vec<f32>, String> {
         self.embed_text(text).await
+    }
+    /// Query-side embedding with the original accounting identity. Backends
+    /// must explicitly support it; never silently substitute a document vector.
+    async fn embed_query_with_usage_context(
+        &self,
+        _text: &str,
+        _usage_context: aero_ai::usage::UsageContext,
+        _operation: &str,
+    ) -> Result<aero_common::QueryEmbedding, String> {
+        Err("AI backend does not support query embeddings".into())
     }
     /// Translate text into `target_lang`. Used for live call captions (P3).
     /// Echoes the source text when no LLM is configured.

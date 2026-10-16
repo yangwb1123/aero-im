@@ -4,12 +4,12 @@
 //! - [`VoyageEmbedder`] — calls Voyage AI's `voyage-3` model (1024-dim).
 //!   Used in production when `VOYAGE_API_KEY` is set.
 //! - [`HashEmbedder`] — deterministic local fallback that hashes tokens into a
-//!   fixed-size dense vector. Pure CPU, zero dependencies, useful for dev/tests
+//!   fixed-size dense vector. Pure CPU, zero network calls, useful for dev/tests
 //!   where we want a 1024-dim vector in the DB without requiring a network call.
 //!
-//! The embedding dimension is fixed at 1024 across implementations so the
-//! `messages.embedding` column (pgvector) has a single, stable size and Voyage
-//! results are directly substitutable for fallback hashes after a backfill.
+//! The shared 1024-dim schema does NOT make different providers/models
+//! interchangeable. Paid replay is bound to an explicit space identity; stored
+//! vector provenance and search-side space isolation are a separate concern.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,7 @@ use crate::retry::{is_retryable, retry_with_backoff, AttemptError};
 ///
 /// `voyage-3` returns 1024-dim vectors. The hash fallback matches this so DB
 /// rows stay valid when callers swap implementations.
-pub const EMBED_DIM: usize = 1024;
+pub use aero_common::EMBED_DIM;
 
 const ENV_VOYAGE_KEY: &str = "VOYAGE_API_KEY";
 const ENV_VOYAGE_MODEL: &str = "VOYAGE_MODEL";
@@ -53,6 +53,20 @@ pub trait Embedder: Send + Sync {
     /// Human-readable model identifier — recorded on completed Embed jobs so
     /// operators can tell which model produced which row.
     fn model_id(&self) -> &str;
+
+    /// Stable-for-instance provider/model space for paid replay AND retrieval.
+    /// An implementation must
+    /// change this identity whenever its tokenization/model/pipeline changes.
+    /// The default includes the implementation type, model name and dimension,
+    /// so an identically named model in another provider is not compatible.
+    fn space_id(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            std::any::type_name::<Self>(),
+            self.model_id(),
+            self.dim()
+        )
+    }
 
     /// Whether a successful call incurs an external provider charge.
     fn is_paid_provider(&self) -> bool {
@@ -123,7 +137,7 @@ impl VoyageEmbedder {
         if text.is_empty() {
             // Voyage rejects empty input — return a deterministic zero vector
             // so the DB column stays populated. Zero-vector cosine similarity
-            // is undefined but never selected since we filter on non-NULL.
+            // is undefined; storage excludes zero-norm query/corpus vectors.
             return Ok(vec![0.0; EMBED_DIM]);
         }
 
@@ -205,6 +219,10 @@ impl Embedder for VoyageEmbedder {
         &self.model
     }
 
+    fn space_id(&self) -> String {
+        format!("voyage:asymmetric-v1:{}:{EMBED_DIM}", self.model)
+    }
+
     fn is_paid_provider(&self) -> bool {
         true
     }
@@ -232,8 +250,8 @@ struct VoyageEmbedding {
 
 /// Deterministic local embedder.
 ///
-/// Tokenizes on Unicode whitespace, lower-cases ASCII, hashes each token into
-/// a bucket via `DefaultHasher`, and L2-normalizes the result. The output is
+/// Splits on non-alphanumeric Unicode characters, lower-cases, hashes tokens into
+/// a bucket via SHA-256, and L2-normalizes the result. The output is
 /// 1024-dim like `voyage-3` so DB rows produced by either embedder share a
 /// schema.
 ///
@@ -260,19 +278,13 @@ impl Default for HashEmbedder {
 #[async_trait]
 impl Embedder for HashEmbedder {
     async fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
+        use sha2::{Digest, Sha256};
 
         let mut v = vec![0.0f32; self.dim];
         for token in tokenize(text) {
-            let mut hasher = DefaultHasher::new();
-            token.hash(&mut hasher);
-            let h = hasher.finish();
-            // Wrap into bucket index — truncation is intentional (hash collision is fine).
-            #[allow(clippy::cast_possible_truncation)]
-            let bucket = (h as usize) % self.dim;
-            // Sign derived from a different bit so collisions partially cancel.
-            let sign = if (h >> 32) & 1 == 0 { 1.0f32 } else { -1.0f32 };
+            let hash = Sha256::digest(token.as_bytes());
+            let bucket = usize::from(u16::from_be_bytes([hash[0], hash[1]])) % self.dim;
+            let sign = if hash[2] & 1 == 0 { 1.0f32 } else { -1.0f32 };
             v[bucket] += sign;
         }
         // L2 normalize so cosine == dot product, matching pgvector's `<=>` semantics.
@@ -290,7 +302,17 @@ impl Embedder for HashEmbedder {
     }
 
     fn model_id(&self) -> &'static str {
-        "hash-1024"
+        "hash-sha256-v1-1024"
+    }
+
+    fn space_id(&self) -> String {
+        // Tokenization/casing use std's Unicode tables; a compiler update must
+        // not silently certify a changed vocabulary as the old model space.
+        let (major, minor, patch) = std::char::UNICODE_VERSION;
+        format!(
+            "aero:hash-sha256-v1:unicode-{major}.{minor}.{patch}:{}",
+            self.dim
+        )
     }
 }
 
@@ -313,7 +335,7 @@ pub fn default_embedder() -> Arc<dyn Embedder + Send + Sync> {
         return v;
     }
     tracing::info!(
-        model = "hash-1024",
+        model = "hash-sha256-v1-1024",
         "ai: using local hash embedder (no VOYAGE_API_KEY)"
     );
     Arc::new(HashEmbedder::new())
@@ -445,9 +467,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hash_embedding_has_stable_sha256_bucket_sign_and_versioned_space() {
+        let e = HashEmbedder::new();
+        let mut expected = vec![0.0; EMBED_DIM];
+        expected[242] = -1.0; // SHA256("hello"): first bytes 2c f2 4d.
+        assert_eq!(e.embed_one("Hello").await.unwrap(), expected);
+        assert!(e.space_id().starts_with("aero:hash-sha256-v1:unicode-"));
+        assert_ne!(
+            e.space_id(),
+            VoyageEmbedder::new("unused", "voyage-3").space_id()
+        );
+    }
+
+    #[tokio::test]
     async fn hash_embedder_model_id_stable() {
         let e = HashEmbedder::new();
-        assert_eq!(e.model_id(), "hash-1024");
+        assert_eq!(e.model_id(), "hash-sha256-v1-1024");
     }
 
     #[tokio::test]
