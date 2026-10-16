@@ -234,6 +234,14 @@ caller cannot bypass it by nulling only the redundant key half.
 > constraint/index/trigger onto `messages_partitioned`. `LIKE` remains a one-time
 > snapshot: every future column added to live `messages` must update the shadow,
 > backfill projection, final sync, and §5 verification in the same change.
+>
+> **0253 update (local fragment verification only):** space/version/input digest/
+> write fence are mirrored; the final sync now reconciles recall fields and uses
+> a second vector/provenance pass after body invalidation, followed by full-row/
+> key-set parity. The exact sync/parity fragment is PG-tested, NOT the complete
+> FK rewrite/table exchange/rollback. The 0176 historical rehearsal is not current
+> cutover acceptance. Re-derive current catalog objects and rehearse the FULL
+> script before any window; see [embedding-space runbook](embedding-spaces.md).
 
 > ⚠️ **Older-than-(this month − 1) history needs partitions pre-created.**
 > `ensure_messages_partitions(ahead)` only creates `[this month − 1 .. + ahead]`.

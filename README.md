@@ -2,6 +2,8 @@
 
 AI-Native 即时通讯 + 直播平台,Rust 实现。
 
+> **当前集成边界**：独立批处理代码已按用户授权合入当前工作树，但缓存恢复整体验收仍为 **FAIL**；初始回放查询失败的恢复、显式存储重试遇协商拒绝后的策略仍待修复。本次不是发布/部署放行，详见[集成交接](docs/sprint/BATCH_INTEGRATION.md)。
+
 - 设计:[`docs/specs/2026-05-22-aero-im-design.md`](docs/specs/2026-05-22-aero-im-design.md)
 - 状态：功能矩阵中的服务端、Web SPA、协议栈与可靠性链路均已落地，并由 workspace 单测、PG 门控集成测试和静态门禁持续校验。持久 call-leg generation 已在一次性数据库由当前二进制应用；真实 Chrome 双客户端在两个本机独立 gateway 间连续通过 call-bridge 双向 RTP、late-subscriber、跨 gateway 重连和旧连接延迟清理验收，真实旧 v3 / 当前 v4 二进制混跑也通过双向音视频与协议降级验收。Chrome WHEP 播放、Firefox SFU 双向音视频、本机 coturn 强制 relay-only、真实 OBS RTMP 和 ffmpeg RTMP / WHIP / 加密 SRT（含 post-handshake SEK 轮换）均已通过。本机 MinIO S3、Mailpit SMTP、mock OIDC（RS256 / JWKS）、Jaeger OTLP trace、ClamAV、OTel collector metrics 同样已通过。仍待跨主机 / 公网 NAT / 防火墙 / 公网 TURN、物理设备、Safari，以及真实外部 S3/KMS、FCM/APNs、SMTP/OIDC/OTLP 等供应商凭据往返；本机或 mock 结果不得外推为生产服务商验收。SAML 是单独的 fail-closed 安全 seam：默认 ACS 不接受 assertion，不能归入“仅缺真实凭据”。
 
@@ -38,11 +40,11 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **互动细节** | 谁点了表情(reaction detail, Wave 12) / 默认频道自动加入(Wave 12) | ✅ |
 | **频道治理** | 公开·私有 / 加入·退出 / 归档 / topic / 发言策略(公告频道) / 侧边栏分组 / 收藏 | ✅ |
 | **用户组 @-usergroups** | 工作区命名成员集，`@handle` 提及扇出到全组(Wave 10) | ✅ |
-| **个性化** | 自定义状态+presence / 资料字段(title·pronouns·tz·phone, Wave 10) / 自定义表情 / 收藏 / 通知偏好(频道静音+DND) / 关键词提醒(Wave 10) | ✅ |
+| **个性化** | 自定义状态+presence / 资料字段(title·pronouns·tz·phone, Wave 10) / 自定义表情 / 收藏 / 通知偏好 / 关键词提醒(Wave 10)。当前 Solid 已接房间级别、独立工作区/房间/线程静音、UTC 每日 DND/绝对期限暂停、消息与目录统一最小身份卡，首批本机通过；`all` 保留原通知候选，不为每条普通消息通知。完整个性化入口仍待 | ✅ 服务端；⚠️ 当前 UI 首批 |
 | **消息生命周期** | 定时发送 / 提醒(消息锚定) / 编辑历史(Wave 10) / 留存策略 / 链接预览(unfurl) / 撤回(作者限时,房主/管理员不受限) | ✅ |
 | **消息可靠性** | 创建/编辑/删除按消息聚合版本写入事务 outbox，严格顺序发布；提交前按 `AERO_OUTBOX_MAX_PAYLOAD_BYTES`（镜像 broker `max_payload`，默认 1 MiB）校验房间事件线上大小，超限直接 `400 invalid`、不落库；relay 重试有界（12 次租约声明 ≈ 24 min），耗尽后写入 `dead_at` 终态并计入 `aero_event_outbox_dead_total` / `aero_message_side_effect_dead_total`（**进程内计数，真正的 ground truth 是 `dead_at IS NOT NULL OR attempts >= 12` 谓词**）；死信行意味着该消息对已越过它的投递游标永久缺席于实时链路（REST 历史与游标回补仍可读）；通知/AI 等后置工作走 durable side-effect jobs；外发 consumer 以 `(consumer,event_id)` receipt 防重；回复及定时/草稿回复由数据库约束固定在同一房间 | ✅ |
 | **事务 / 资源围栏** | 定时与周期消息、MLS 不透明中继、关键词提醒、预测、置顶、直播治理、目标和预约直播均在数据库提交点复检 actor、租户/房间/stream 归属、生命周期与配额，raw SQL 不能绕过关键边界 | ✅ |
-| **离线投递** | 每房事务分配 `delivery_ordinal`；服务端按 `(participant,room)` 持久游标，完整分页回放后发 `delivery_ready` barrier，客户端应用成功后再单调 ACK | ✅ |
+| **离线投递** | 每房事务分配 `delivery_ordinal`；当前 WS/Web 在 verified session 内按易失 cache 凭据隔离 floor，空/重载缓存不借旧进度，丢失后显式新实例/latest50；保留 session/participant 兼容协议。完整分页/动态屏障后应用、写台账再 ACK，资格 ABA 绑定不可变证书并关闭/重连；不是设备认证/持久正文/完整修改流，见 [cache](docs/runbooks/cache-delivery-cursors.md) / [session](docs/runbooks/session-delivery-cursors.md) / [资格代际](docs/runbooks/delivery-eligibility-epochs.md)；当前两项恢复阻塞见[集成交接](docs/sprint/BATCH_INTEGRATION.md) | ⚠️ 已实现首批；恢复未闭环 |
 | **搜索** | 房间内 + 跨房间成员边界 + 高级操作符；高级搜索签发短期 impression 作为点击反馈证明；保存搜索支持有界后台监控、首次启用基线、复合游标与幂等通知 | ✅ |
 | **会话** | JWT + 稳定 `sid` 会话行 + 原位刷新令牌轮换 + 即时单会话/全局吊销；无 `sid` access JWT fail-closed | ✅ |
 | **频道角色** | 查看成员角色 / 改角色 / 转让频道所有权(owner-only, Wave 15) | ✅ |
@@ -223,6 +225,8 @@ pnpm run build        # 输出 web/dist/
 pnpm run dev          # http://127.0.0.1:5177，代理 API/WS 到 :3030
 ```
 
+当前入口已接桌面侧栏/持久移动导航、独立消息记录/操作控制器、离线队列提示与原连接手动重试、重连后的当前页权限复检。关闭抽屉仍复检权限，支持基本键盘/焦点与子弹窗协调；入队/连接恢复不算服务器发送确认，当前页刷新不等于完整修改流。首批本机验证不代表完整移动/弱网/可访问性验收，首次动态入房已在原连接经独立屏障登记游标，登录 session 独立 floor/轮换/撤销已完成首批本机回归，session 再加入/停用恢复资格证书与保守重连、同 session 独立易失 cache 凭据/floor 及丢失初始化已有首批本机回归，设备认证/持久正文/完整修改流仍待；索引内容 CAS/付费重放绑定、逐行声明空间与受控 reindex 已完成首批本机回归；完整历史重建/真实模型质量与部署演练仍待，范围见 [交付台账](docs/sprint/FRONTEND_DELIVERY.md)。
+
 如果希望由 Rust gateway 托管构建产物：
 
 ```bash
@@ -235,7 +239,8 @@ AERO__SERVER__WEB_DIR=./web/dist cargo run --bin aero-server
 |---|---|
 | `ANTHROPIC_API_KEY` | 启用真实 LLM 摘要 / 问答 / 字幕翻译 / 内容审核(否则启发式 fallback) |
 | `ANTHROPIC_MODEL` | 默认 `claude-sonnet-4-6` |
-| `VOYAGE_API_KEY` | 启用 Voyage embeddings(1024 维);否则用确定性 HashEmbedder |
+| `VOYAGE_API_KEY` | 启用 Voyage embeddings(1024 维);否则用确定性 HashEmbedder；两者空间不兼容 |
+| `AERO_AI_REINDEX_LEGACY` | 默认 0；1 显式授权预算内历史/新模型重建，不绕过原付费回执；见[空间 runbook](docs/runbooks/embedding-spaces.md) |
 | `AERO_BLOCKED_WORDS` | 逗号分隔,关键词审核(同步预审) |
 | `AERO_RECALL_WINDOW_SECS` | 消息撤回时间窗(默认 86400=24h;`0` 不限,无效值回落默认);仅作者受窗口约束,房主/管理员撤回(审核路径)不受限 |
 | `AERO_OUTBOX_MAX_PAYLOAD_BYTES` | 房间事件总线载荷预算,**镜像 broker 的 `max_payload`**(默认 1048576);必须**严格小于** broker 上限(relay 的 `event_id`/`aggregate_version`/`seq`/`traceparent` 需要约 650 B,校验预留 1024 B)。单下划线 plain env,不读 `AERO__` 配置段。四档行为:未设置→`info!` 用默认;无法解析/为 0/负数→`warn!` 回落 1 MiB(fail-safe,只会多拒不会放行);低于 ≈1.5 KiB 可行下限→`error!` **拒绝启动**(否则 100% 发送返回 `400 invalid`,表象像校验 bug);可行但 < 64 KiB→`warn!` |
@@ -401,7 +406,9 @@ ffmpeg -re -i sample.mp4 -c:v libx264 -c:a aac -f flv rtmp://localhost/live/<str
 
 客户端帧:`join_room` `send_message` `edit_message` `delete_message` `react` `mark_read` `delivery_ack` `typing` `call_invite` `call_answer` `call_ice` `call_end` `call_caption` `call_join` `call_leave` `call_offer` `call_sfu_offer` `call_sfu_ice` `call_sfu_subscribe` `watch_stream` `unwatch_stream` `stream_chat` `stream_gift` `ping`
 
-服务端帧:`welcome`（含 `delivery_cursor_v2`、`call_sfu_v2` capability）`presence` `message`（含 `delivery_ordinal`）`delivery_ready` `edited` `deleted` `reaction` `read` `typing` `call`(`op`: `invite`/`answer`/`ice`/`end`/`caption`/`join`/`leave`/`roster`/`offer`)`call_sfu_answer` `call_sfu_ice_ack` `call_sfu_renegotiate` `call_sfu_subscribed` `stream_event`(`chat`/`gift`/`viewers`/`status`)`error` `pong`
+当前 Web 请求 `cursors=1&cursor_scope=cache`；已验证 JWT 决定 session，同 socket 的有界 `delivery_cache_register`/`delivery_cache_resume` 验证易失缓存凭据，再应用 `delivery_cache_scope` 并 `delivery_cache_accept` 才回放。ACK 字段不选择 session/cache。缺新 capability 不降级；原 session/legacy 兼容协议不获得独立缓存保证。范围/丢失初始化及部署边界见 [易失缓存 runbook](docs/runbooks/cache-delivery-cursors.md)。
+
+服务端帧:`welcome`（含 `delivery_cursor_v2`、`delivery_room_ready_v1`、`delivery_session_cursor_v1`、`delivery_cache_cursor_v1`、`call_sfu_v2` capability）`delivery_scope`（verified session、回放前）`delivery_cache_scope`（cache 模式、协商后）`presence` `message`（含 `delivery_ordinal`）`delivery_ready` `delivery_room_ready` `edited` `deleted` `reaction` `read` `typing` `call`(`op`: `invite`/`answer`/`ice`/`end`/`caption`/`join`/`leave`/`roster`/`offer`)`call_sfu_answer` `call_sfu_ice_ack` `call_sfu_renegotiate` `call_sfu_subscribed` `stream_event`(`chat`/`gift`/`viewers`/`status`)`error` `pong`
 
 ## 验证
 
