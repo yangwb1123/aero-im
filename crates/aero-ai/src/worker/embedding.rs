@@ -48,7 +48,10 @@ impl AiWorker {
             }
         }
         let text = msg.searchable_text();
-        if should_skip_embed(&text) || should_skip_embed(snapshot.indexed_text()) {
+        // An empty historical FTS source does not imply an empty current body.
+        // Rebuild it below through the existing content CAS before deciding
+        // whether the persisted provider input is empty.
+        if should_skip_embed(&text) {
             return Ok(serde_json::json!({"skipped": "empty", "updated": false}));
         }
         if snapshot.has_embedding_for_space(&space) {

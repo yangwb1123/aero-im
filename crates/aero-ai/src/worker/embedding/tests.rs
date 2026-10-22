@@ -153,6 +153,9 @@ struct Fixture {
 
 impl Fixture {
     async fn create(label: &str) -> Self {
+        Self::create_in_bucket(label, true).await
+    }
+    async fn create_in_bucket(label: &str, workspace_job: bool) -> Self {
         let url = std::env::var("DATABASE_URL")
             .expect("DATABASE_URL must name a migrated THROWAWAY database");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -211,7 +214,7 @@ impl Fixture {
             .enqueue(
                 AiJobKind::Embed,
                 Some(message.to_uuid()),
-                Some(workspace.to_uuid()),
+                workspace_job.then(|| workspace.to_uuid()),
                 serde_json::json!({"room_id": room.to_string()}),
             )
             .await
@@ -245,7 +248,7 @@ impl Fixture {
         .with_usage_sink(Arc::new(PgDrillSink(AiUsageRepo::new(self.pool.clone()))))
     }
     fn usage_id(&self) -> uuid::Uuid {
-        UsageContext::for_job(self.job.id, Some(self.workspace.to_uuid()))
+        UsageContext::for_job(self.job.id, self.job.workspace_id)
             .operation_id("voyage_embed_document")
     }
     async fn usage_state(&self) -> (String, Option<String>, i64) {
