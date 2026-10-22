@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { confirmedTitles, previewTitles, validPreview, validTally } from '../src/features/collaboration/contracts'
+import { confirmedTitles, editPatch, previewTitles, toLocalInput, validPreview, validTally } from '../src/features/collaboration/contracts'
 import { clearWriteIntent, loadWriteIntent, stageWriteIntent } from '../src/features/collaboration/write_intent'
 import { createMemoryStorage } from '../test-support/memory_storage'
 const previousStorage = Object.getOwnPropertyDescriptor(window, 'localStorage')
@@ -53,5 +53,42 @@ describe('confirmed collaboration contracts', () => {
     expect(() => stageWriteIntent(actor, room, { kind: 'vote', pollId: actor, options: [0, 0] })).toThrow('输入无效')
     expect(() => stageWriteIntent(actor, room, { kind: 'vote', pollId: actor, options: [10] })).toThrow('输入无效')
     expect(localStorage.length).toBe(0)
+  })
+  it('keeps an edit intent local, scoped and free of server idempotency keys', () => {
+    const intent = stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, title: 'edited title', due_at: '2026-08-01T10:30:00.000Z' })
+    expect(loadWriteIntent(actor, room)).toEqual(intent)
+    expect(loadWriteIntent(other, room)).toBeNull()
+    expect(localStorage.getItem(localStorage.key(0)!)!).not.toContain('client_create_id')
+    expect(JSON.parse(localStorage.getItem(localStorage.key(0)!)!)).toMatchObject({ kind: 'edit', taskId: actor, title: 'edited title' })
+    clearWriteIntent(actor, room, intent.id)
+    expect(loadWriteIntent(actor, room)).toBeNull()
+    const dueOnly = stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, due_at: '2026-08-01T10:30:00.000Z' })
+    expect(loadWriteIntent(actor, room)).toEqual(dueOnly)
+    expect(JSON.parse(localStorage.getItem(localStorage.key(0)!)!).title).toBeUndefined()
+    clearWriteIntent(actor, room, dueOnly.id)
+    expect(loadWriteIntent(actor, room)).toBeNull()
+  })
+  it('rejects malformed edit intents before any request', () => {
+    expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: 'not-an-id', title: 'x' })).toThrow('输入无效')
+    expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, title: '   ' })).toThrow('输入无效')
+    expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: actor })).toThrow('输入无效')
+    expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, title: '字'.repeat(171) })).toThrow('输入无效')
+    expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, title: 'ok', due_at: 'not-a-date' })).toThrow('输入无效')
+    expect(localStorage.length).toBe(0)
+  })
+  it('whitelists edit patches, preserves untouched precision and refuses undefined null-clear', () => {
+    const micros = '2026-07-14T01:00:00.123456Z'
+    expect(toLocalInput(undefined)).toBe('')
+    expect(Number.isFinite(Date.parse(toLocalInput(micros)))).toBe(true)
+    expect(editPatch({ title: 'old title', due_at: micros }, '  new title  ', toLocalInput(micros))).toEqual({ title: 'new title' })
+    expect(editPatch({ title: 'old title', due_at: micros }, 'old title', toLocalInput(micros))).toEqual({})
+    expect(editPatch({ title: 'old title' }, 'old title', '')).toEqual({})
+    const duePatch = editPatch({ title: 'old title' }, 'old title', '2026-08-01T10:30')
+    expect(duePatch).toEqual({ due_at: new Date('2026-08-01T10:30').toISOString() })
+    expect(() => editPatch({ title: 'old title', due_at: micros }, 'old title', '')).toThrow('清空')
+    expect(() => editPatch({ title: 'old title' }, 'old title', 'not-a-date')).toThrow('截止时间无效')
+    expect(() => editPatch({ title: 'old title' }, '   ', '')).toThrow('512')
+    expect(editPatch({ title: 'old title' }, 'a'.repeat(512), '')).toEqual({ title: 'a'.repeat(512) })
+    expect(() => editPatch({ title: 'old title' }, '字'.repeat(171), '')).toThrow('512')
   })
 })

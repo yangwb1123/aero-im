@@ -4,18 +4,21 @@ import {
   IrisDialogTitle, IrisDialogTrigger, IrisInput, IrisTextarea,
 } from '@iris-ui-kit/solid'
 import { createRoomCollaboration } from './createRoomCollaboration'
-import { confirmedTitles, isId, utf8Length } from './contracts'
-import { TaskList } from './TaskList'
+import { confirmedTitles, editPatch, isId, toLocalInput, utf8Length } from './contracts'
+import { TaskList, type TaskEditDraft } from './TaskList'
+import type { Task } from './api'
 import { PollBallot } from './PollBallot'
 import type { WriteIntent } from './write_intent'
 import './collaboration.css'
 
+interface EditBaseline { title: string; due_at?: string | null }
 function intentLabel(intent: WriteIntent): string {
   switch (intent.kind) {
     case 'task': return `创建任务：${intent.body.title}`
     case 'batch': return `确认 ${intent.titles.length} 条任务：${intent.titles.join('；')}`
     case 'poll': return `创建投票：${intent.body.question}（${intent.body.options.join('；')}）`
     case 'status': return `更新任务 ${intent.taskId} 为 ${intent.status}`
+    case 'edit': return `编辑任务 ${intent.taskId.slice(0, 8)}：${intent.title ?? '仅截止时间'}${intent.due_at ? `（截止 ${new Date(intent.due_at).toLocaleString()}）` : ''}`
     case 'delete': return `删除任务 ${intent.taskId}`
     case 'vote': return `投票 ${intent.pollId}，选项序号 ${intent.options.map((n) => n + 1).join('、')}`
     case 'close': return `关闭投票 ${intent.pollId}`
@@ -26,6 +29,7 @@ export function RoomCollaborationPanel(props: {
   subscribe: (event: string, callback: (frame: { room_id?: string }) => void) => () => void
 }): JSX.Element {
   const roomId = createMemo(() => props.roomId)
+  const participantId = createMemo(() => props.participantId)
   const [open, setOpen] = createSignal(false)
   const [title, setTitle] = createSignal('')
   const [assignee, setAssignee] = createSignal('')
@@ -36,27 +40,61 @@ export function RoomCollaborationPanel(props: {
   const [multi, setMulti] = createSignal(false)
   const [anonymous, setAnonymous] = createSignal(false)
   const [inputError, setInputError] = createSignal('')
+  const [editTaskId, setEditTaskId] = createSignal('')
+  const [editTitle, setEditTitle] = createSignal('')
+  const [editDue, setEditDue] = createSignal('')
+  const [editError, setEditError] = createSignal('')
+  const [editBaseline, setEditBaseline] = createSignal<EditBaseline | null>(null)
   let locateRevision = 0
   onCleanup(() => { locateRevision += 1 })
-  createEffect(() => { void roomId(); void open(); locateRevision += 1 })
-  const state = createRoomCollaboration({ participantId: props.participantId, roomId, open, subscribe: props.subscribe,
+  createEffect(() => { void roomId(); void open(); void props.participantId; locateRevision += 1 })
+  const state = createRoomCollaboration({ participantId, roomId, open, subscribe: props.subscribe,
     onConfirmed: (kind) => {
       if (kind === 'task') { setTitle(''); setAssignee(''); setSource(''); setDue('') }
       if (kind === 'poll') { setQuestion(''); setOptions('') }
     },
   })
+  const editDraft = createMemo<TaskEditDraft | null>(() => editTaskId()
+    ? { taskId: editTaskId(), title: editTitle(), due: editDue(), error: editError() } : null)
+  const cancelEdit = (): void => {
+    setEditTaskId(''); setEditTitle(''); setEditDue(''); setEditError(''); setEditBaseline(null)
+  }
+  createEffect(() => { if (state.forbidden()) cancelEdit() })
   const disabled = (): boolean => state.writing() || !!state.pending() || state.storageError() || state.forbidden()
+  const startEdit = (task: Task): void => {
+    if (disabled() || editTaskId() === task.id) return
+    if (editTaskId() && !window.confirm('放弃另一个任务上未保存的编辑？')) return
+    setInputError(''); setEditError('')
+    setEditBaseline({ title: task.title, ...(task.due_at === undefined ? {} : { due_at: task.due_at }) })
+    setEditTaskId(task.id); setEditTitle(task.title); setEditDue(toLocalInput(task.due_at))
+  }
+  const saveEdit = (): void => {
+    setInputError(''); setEditError('')
+    const id = editTaskId(); const baseline = editBaseline()
+    if (!id || !baseline) return
+    if (!state.tasks().some((task) => task.id === id)) {
+      setEditError('任务已不在当前列表中；请刷新核对，不会改换目标')
+      return
+    }
+    try {
+      const patch = editPatch(baseline, editTitle(), editDue())
+      if (patch.title === undefined && patch.due_at === undefined) { setEditError('没有需要保存的修改'); return }
+      if (!window.confirm(`保存任务“${baseline.title}”的标题/截止时间修改？`)) return
+      if (state.write({ kind: 'edit', taskId: id, ...patch })) cancelEdit()
+      else setEditError(state.error() || '修改尚未发送')
+    } catch (e) { setEditError(e instanceof Error ? e.message : '修改无效') }
+  }
   createEffect(() => {
-    void roomId(); setOpen(false); setTitle(''); setAssignee(''); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError('')
+    void roomId(); void props.participantId; setOpen(false); setTitle(''); setAssignee(''); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError(''); cancelEdit()
   })
   const locate = async (id: string): Promise<void> => {
-    const revision = locateRevision; const scope = roomId()
+    const revision = locateRevision; const scope = roomId(); const actor = participantId()
     try {
       const located = await props.onLocate(id)
-      if (revision !== locateRevision || scope !== roomId() || !open()) return
+      if (revision !== locateRevision || scope !== roomId() || actor !== participantId() || !open()) return
       if (located) setOpen(false)
       else setInputError('无法定位原消息：访问权限或消息状态已变化。')
-    } catch { if (revision === locateRevision && open()) setInputError('原消息加载失败，请重试') }
+    } catch { if (revision === locateRevision && scope === roomId() && actor === participantId() && open()) setInputError('原消息加载失败，请重试') }
   }
   const task = (event: Event): void => {
     event.preventDefault(); setInputError('')
@@ -90,7 +128,7 @@ export function RoomCollaborationPanel(props: {
       if (window.confirm(`将当前编辑的 ${titles.length} 条列表创建为任务？不会再次调用 AI；负责人和日期需另行填写。`)) state.write({ kind: 'batch', titles })
     } catch (e) { setInputError(e instanceof Error ? e.message : '确认列表无效') }
   }
-  return <IrisDialog open={open()} onOpenChange={(value) => { setInputError(''); setOpen(value) }}>
+  return <IrisDialog open={open()} onOpenChange={(value) => { setInputError(''); if (!value) cancelEdit(); setOpen(value) }}>
     <IrisDialogTrigger class="session-trigger">任务与投票</IrisDialogTrigger>
     <IrisDialogContent class="collaboration-dialog">
       <IrisDialogTitle>当前房间协作</IrisDialogTitle>
@@ -101,9 +139,12 @@ export function RoomCollaborationPanel(props: {
       <Show when={state.notice()}><p role="status">{state.notice()}</p></Show>
       <Show when={!state.forbidden()} fallback={<p>当前访问不可用，已清理私有内容。请恢复权限后刷新。</p>}>
         <Show when={state.pending()}>{(intent) => <section aria-label="未确认的原操作">
-          <p>{intentLabel(intent())}</p><p>原输入和键已保存在此账户/房间；重载后仍可重试。不会自动发送。</p>
-          <div class="collaboration-actions"><IrisButton size="sm" disabled={state.writing()} onClick={() => { void state.replayWrite(intent()) }}>重试原写入</IrisButton>
+          <p>{intentLabel(intent())}</p><p>{intent().kind === 'edit'
+            ? '原目标与输入已保存在此账户/房间；重载后仍可重试。编辑没有创建回执或 exactly-once 保证；结果不明时先刷新核对，再手动重试。'
+            : '原输入和键已保存在此账户/房间；重载后仍可重试。不会自动发送。'}</p>
+          <div class="collaboration-actions"><IrisButton size="sm" disabled={state.writing() || (intent().kind === 'edit' && state.editNeedsRecheck())} onClick={() => { void state.replayWrite(intent()) }}>重试原写入</IrisButton>
             <IrisButton size="sm" variant="ghost" disabled={state.writing()} onClick={state.abandon}>放弃本地重试</IrisButton></div>
+          <Show when={intent().kind === 'edit' && state.editNeedsRecheck()}><p role="status">编辑结果尚未核对：请先刷新协作列表；刷新成功前重试按钮不会发送请求。</p></Show>
         </section>}</Show>
         <Show when={state.storageError()}><IrisButton size="sm" variant="ghost" onClick={state.abandon}>放弃损坏的本地记录</IrisButton></Show>
         <section aria-label="行动项预览"><h3>AI 行动项</h3>
@@ -127,7 +168,10 @@ export function RoomCollaborationPanel(props: {
             <label>截止时间（本机时区）<input aria-label="任务截止时间" type="datetime-local" value={due()} disabled={disabled()} onInput={(event) => setDue(event.currentTarget.value)} /></label>
             <IrisButton type="submit" size="sm" disabled={disabled() || !title().trim()}>创建任务</IrisButton>
           </form>
-          <TaskList tasks={state.tasks()} participantId={props.participantId} disabled={disabled()} pending={state.pending()} write={state.write} onLocate={(id) => { void locate(id) }} />
+          <TaskList tasks={state.tasks()} participantId={props.participantId} disabled={disabled()} pending={state.pending()} write={state.write}
+            edit={editDraft()} onEditStart={startEdit} onEditCancel={cancelEdit} onEditSave={saveEdit}
+            onEditChange={(field, value) => { if (field === 'title') setEditTitle(value); else setEditDue(value) }}
+            onLocate={(id) => { void locate(id) }} />
         </section>
         <section aria-label="投票管理"><h3>投票</h3>
           <form class="collaboration-form" onSubmit={poll}>

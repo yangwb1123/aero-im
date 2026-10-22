@@ -5,6 +5,7 @@ type Input = { kind: 'task'; body: TaskInput }
   | { kind: 'batch'; titles: string[] }
   | { kind: 'poll'; body: PollInput }
   | { kind: 'status'; taskId: string; status: TaskStatus }
+  | { kind: 'edit'; taskId: string; title?: string; due_at?: string }
   | { kind: 'delete'; taskId: string }
   | { kind: 'vote'; pollId: string; options: number[] }
   | { kind: 'close'; pollId: string }
@@ -22,6 +23,11 @@ function validInput(value: WriteIntent): boolean {
       && value.body.options.length >= 2 && value.body.options.length <= 10 && value.body.options.every((s) => title(s, 256))
       && typeof value.body.multi === 'boolean' && typeof value.body.anonymous === 'boolean'
     case 'status': return isId(value.taskId) && ['open', 'in_progress', 'done'].includes(value.status)
+    case 'edit':
+      return isId(value.taskId)
+        && (value.title !== undefined || value.due_at !== undefined)
+        && (value.title === undefined || title(value.title, 512))
+        && (value.due_at === undefined || (typeof value.due_at === 'string' && value.due_at.length <= 64 && Number.isFinite(Date.parse(value.due_at))))
     case 'delete': return isId(value.taskId)
     case 'vote': return isId(value.pollId) && Array.isArray(value.options) && value.options.length >= 1 && value.options.length <= 10
       && new Set(value.options).size === value.options.length && value.options.every((n) => Number.isInteger(n) && n >= 0 && n < 10)
@@ -32,6 +38,8 @@ function validInput(value: WriteIntent): boolean {
 /** One pending, immutable, user-confirmed write per account/room. Store BEFORE
  * sending. Closing/reloading never mints a new key for an uncertain operation.
  * This is local intent recovery, not a second transport/outbox or authorization.
+ * Edit retries reuse the same original target and input; the local id is never
+ * sent as a server idempotency key and grants no exactly-once guarantee.
  */
 export function loadWriteIntent(participantId: string, roomId: string): WriteIntent | null {
   try {

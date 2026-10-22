@@ -32,6 +32,34 @@ export function validPreview(preview: ActionItemsPreview): boolean {
   return !!preview && typeof preview.action_items === 'string' && preview.action_items.length <= 128000
     && Array.isArray(preview.citations) && preview.citations.length <= 100 && preview.citations.every(isId)
 }
+const pad = (value: number): string => String(value).padStart(2, '0')
+/** Render an RFC3339 instant as the local `datetime-local` input value, seconds
+ * only when present. Unchanged drafts compare equal, so a title-only edit never
+ * rewrites the stored due date at reduced precision. */
+export function toLocalInput(value?: string | null): string {
+  if (!value) return ''
+  const parsed = new Date(value)
+  if (!Number.isFinite(parsed.getTime())) return ''
+  const seconds = parsed.getSeconds() === 0 && parsed.getMilliseconds() === 0 ? '' : `:${pad(parsed.getSeconds())}`
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}${seconds}`
+}
+export interface TaskEditPatch { title?: string; due_at?: string }
+/** Whitelist an edit draft down to the PATCH fields this UI may change: the
+ * trimmed title and a non-empty due date. Omitted fields keep their stored
+ * value; clearing a due date has no server semantics and is refused. */
+export function editPatch(task: { title: string; due_at?: string | null }, draftTitle: string, draftDue: string): TaskEditPatch {
+  const title = draftTitle.trim()
+  if (!title || utf8Length(title) > 512) throw new Error('任务标题必填且不超过 512 UTF-8 字节')
+  const patch: TaskEditPatch = {}
+  if (title !== task.title) patch.title = title
+  if (draftDue !== toLocalInput(task.due_at)) {
+    if (!draftDue) throw new Error('暂不支持清空截止时间；请填写新的截止时间或取消编辑')
+    const parsed = new Date(draftDue)
+    if (!Number.isFinite(parsed.getTime())) throw new Error('截止时间无效')
+    patch.due_at = parsed.toISOString()
+  }
+  return patch
+}
 /** Only bullet-shaped lines, never model prose / headings / hidden JSON. */
 export function previewTitles(markdown: string): { titles: string[]; truncated: boolean } {
   const titles = markdown.split(/\r?\n/).flatMap((line) => {
