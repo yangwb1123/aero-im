@@ -400,7 +400,7 @@ impl AuditClient {
 
     /// Signature plane (D6: runs before the claims plane on every token that
     /// will be used for a POST). JWKS-off → `Ok(())` unconditionally.
-    /// JWKS-on: alg must be RS256 or EdDSA, the key source must resolve the
+    /// JWKS-on: alg must be RS256 or `EdDSA`, the key source must resolve the
     /// header's `kid`, and the signature must verify under an explicit `Validation`
     /// whose time/audience/spec-claim checks are all disabled — those belong
     /// to the claims plane (F1: jsonwebtoken 9.3.1 defaults `validate_aud`/
