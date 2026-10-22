@@ -1,4 +1,5 @@
 import { request } from '../../core/api/http'
+import { createInvitationBody, DEFAULT_INVITATION_OPTIONS, type InvitationOptions } from './contracts'
 import type {
   AcceptedInvitation, CreatedInvitation, DirectoryEntry, Room,
   Workspace, WorkspaceMember, WorkspaceRole,
@@ -41,9 +42,9 @@ export const workspaceApi = {
     const params = new URLSearchParams({ q: query.trim(), limit: '50', offset: String(Math.max(0, offset)) })
     return request('GET', `/api/workspaces/${encodeURIComponent(workspaceId)}/directory?${params}`)
   },
-  createInvitation(workspaceId: string): Promise<CreatedInvitation> {
+  createInvitation(workspaceId: string, options: InvitationOptions = DEFAULT_INVITATION_OPTIONS): Promise<CreatedInvitation> {
     return request('POST', `/api/workspaces/${encodeURIComponent(workspaceId)}/invitations`, {
-      body: { role: 'member', max_uses: 1, expires_in_secs: 72 * 60 * 60 },
+      body: createInvitationBody(options),
     })
   },
   acceptInvitation(token: string): Promise<AcceptedInvitation> {

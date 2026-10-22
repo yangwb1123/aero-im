@@ -51,6 +51,25 @@ test('workspace adapters encode scope, trim inputs, and do not put invitation cr
   });
 });
 
+test('invitation creation only maps the bounded use and expiry choices', async () => {
+  await withTransport(async (api, calls) => {
+    await api.createInvitation('workspace /#1', { maxUses: 2, expiresInHours: 24 });
+    assert.deepEqual(JSON.parse(calls[0].body), { role: 'member', max_uses: 2, expires_in_secs: 86400 });
+    for (const invalid of [
+      { maxUses: 0, expiresInHours: 24 },
+      { maxUses: 3, expiresInHours: 24 },
+      { maxUses: 2, expiresInHours: 1 },
+      { maxUses: 2, expiresInHours: 168 },
+      { maxUses: 2, expiresInHours: 24, role: 'owner' },
+      { maxUses: '2', expiresInHours: 24 },
+      null,
+    ]) {
+      assert.throws(() => api.createInvitation('workspace /#1', invalid));
+    }
+    assert.equal(calls.length, 1);
+  });
+});
+
 test('room creation/listing preserve workspace scope and history uses a backward keyset', async () => {
   await withTransport(async (api, calls) => {
     await api.listRooms('workspace /#1');

@@ -47,6 +47,15 @@ describe('bounded administrator invitation management', () => {
     button('刷新邀请 / 最新页').click(); await flush(); button('更早邀请').click(); await flush()
     expect(document.body.textContent).toContain('归属或游标无效')
   })
+  it('shows the server-driven use cap and exhaustion for multi-use invitations', async () => {
+    api.listInvitations.mockResolvedValueOnce([
+      { ...row(100), max_uses: 2, use_count: 0, expires_at: '2026-06-02T00:00:00Z' },
+      { ...row(99), max_uses: 2, use_count: 2 },
+    ])
+    mount(); await flush()
+    expect(document.body.textContent).toContain('已使用 0/2')
+    expect(document.body.textContent).toContain('已用尽')
+  })
   it('does not revive a late list from the previous workspace', async () => {
     let finish!: (value: ReturnType<typeof row>[]) => void
     api.listInvitations.mockReturnValueOnce(new Promise((resolve) => { finish = resolve })).mockResolvedValueOnce([])

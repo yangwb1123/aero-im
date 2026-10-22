@@ -3,7 +3,11 @@ import { IrisButton } from '@iris-ui-kit/solid'
 import { api, ApiError } from '../../api'
 import { isCount, isDate, isUlid } from '../../core/api/validation'
 import type { InvitationInfo } from './api'
-function validInvitation(row: InvitationInfo, workspace: string): boolean {
+/**
+ * Strict, single-source row validation for both the list and the panel's bounded
+ * exact-ID recheck: workspace scope, ULID ordering fields, no token/token_hash leak.
+ */
+export function validInvitation(row: InvitationInfo, workspace: string): boolean {
   return !!row && isUlid(row.id) && row.workspace_id === workspace && ['owner', 'admin', 'member', 'guest'].includes(row.role)
     && (row.email === null || (typeof row.email === 'string' && row.email.length <= 320))
     && (row.created_by === null || isUlid(row.created_by)) && isCount(row.use_count)
@@ -20,7 +24,7 @@ export function InvitationList(props: { workspaceId: string; revision: number; o
   const [notice, setNotice] = createSignal('')
   const [cursor, setCursor] = createSignal<string | undefined>()
   const [hasOlder, setHasOlder] = createSignal(false)
-  let generation = 0; let listRevision = 0; let disposed = false
+  let generation = 0; let listRevision = 0; let disposed = false; let workspaceScope = ''
   let timer: ReturnType<typeof setInterval> | undefined
   const active = (attempt: number, workspace: string): boolean => !disposed && attempt === generation && workspace === props.workspaceId
   const failure = (reason: unknown): void => {
@@ -36,13 +40,20 @@ export function InvitationList(props: { workspaceId: string; revision: number; o
       if (!Array.isArray(page) || page.length > 50 || !page.every((row, i) => validInvitation(row, workspace)
         && (!before || row.id < before) && (i === 0 || row.id < page[i - 1].id))) throw new Error('邀请列表响应、归属或游标无效')
       setRows(page); setCursor(before); setHasOlder(page.length === 50)
+      // A row observed revoked (here or in another session) fences the parent's late create result too.
+      for (const row of page) if (row.revoked_at) props.onRevoked(row.id)
     } catch (e) { if (active(attempt, workspace) && revision === listRevision) { setRows([]); setHasOlder(false); failure(e) } }
     finally { if (active(attempt, workspace) && revision === listRevision) setLoading(false) }
   }
   createEffect(() => {
-    void props.workspaceId; void props.revision
-    generation += 1; listRevision += 1
-    setRows([]); setCursor(undefined); setRetryId(''); setError(''); setNotice(''); setLoading(false); setRevoking(false); setHasOlder(false)
+    const workspace = props.workspaceId
+    void props.revision
+    const workspaceChanged = workspace !== workspaceScope
+    if (workspaceChanged) { workspaceScope = workspace; generation += 1 }
+    listRevision += 1
+    setRows([]); setCursor(undefined); setRetryId(''); setError(''); setNotice(''); setLoading(false); setHasOlder(false)
+    // A plain list refresh must not invalidate an in-flight revocation for this workspace.
+    if (workspaceChanged) setRevoking(false)
     untrack(() => { void load() })
   })
   const revoke = async (id: string): Promise<void> => {
