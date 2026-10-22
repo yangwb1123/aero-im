@@ -18,3 +18,9 @@
 .webhook-list li { display: grid; gap: .4rem; border: 1px solid var(--iris-border); padding: .6rem; overflow-wrap: anywhere; min-width: 0; }
 .webhook-dialog p, .webhook-list span { overflow-wrap: anywhere; }
 .webhook-list pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow: auto; }
+.join-request-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85dvh; overflow: auto; }
+.join-request-dialog p, .join-request-list li { overflow-wrap: anywhere; }
+.join-request-list { list-style: none; padding: 0; display: grid; gap: .6rem; }
+.join-request-list li { display: grid; gap: .4rem; border: 1px solid var(--iris-border); padding: .6rem; min-width: 0; }
+.join-request-list time, .join-request-list small { color: var(--iris-muted); }
+.join-request-uncertain { border: 1px solid var(--iris-border); padding: .6rem; }

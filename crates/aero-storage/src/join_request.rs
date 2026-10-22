@@ -19,9 +19,10 @@
 //!
 //! [`create_authorized`]: JoinRequestRepo::create_authorized
 
-use aero_common::{JoinRequestId, ParticipantId, RoomId, WorkspaceRole};
+use aero_common::{JoinRequestId, ParticipantId, RoomId, WorkspaceId, WorkspaceRole};
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// One channel join request — a member's request to join a channel, pending an
 /// owner's / admin's decision.
@@ -91,6 +92,8 @@ pub enum JoinRequestWriteError {
     Forbidden,
     #[error("decision status must be approved or denied")]
     InvalidStatus,
+    #[error("request has already been decided; recheck the original id")]
+    AlreadyDecided,
 }
 
 async fn effective_role(
@@ -99,38 +102,103 @@ async fn effective_role(
     participant: ParticipantId,
 ) -> Result<Option<WorkspaceRole>, sqlx::Error> {
     let role = sqlx::query_scalar::<_, String>(
-        r"SELECT membership.role
-            FROM workspace_members membership
-            JOIN workspaces workspace
-              ON workspace.id = membership.workspace_id
-            JOIN participants participant
-              ON participant.id = membership.participant_id
-             AND participant.deleted_at IS NULL
-           WHERE membership.workspace_id = $1
-             AND membership.participant_id = $2
-             AND NOT EXISTS (
-                 SELECT 1
-                   FROM workspace_deactivations deactivated
-                  WHERE deactivated.workspace_id = membership.workspace_id
-                    AND deactivated.participant_id = membership.participant_id
-             )
-             AND (
-                 participant.kind <> 'human'
-                 OR NOT workspace.require_2fa
-                 OR EXISTS (
-                     SELECT 1
-                       FROM totp_secrets totp
-                      WHERE totp.participant_id = membership.participant_id
-                        AND totp.activated
-                 )
-             )
-           FOR SHARE OF membership, workspace, participant",
+        "SELECT role FROM workspace_members
+          WHERE workspace_id = $1 AND participant_id = $2 FOR SHARE",
     )
     .bind(workspace)
     .bind(participant.to_uuid())
     .fetch_optional(&mut **tx)
     .await?;
+    if !crate::workspace::members::effective_workspace_access_in_tx(
+        tx,
+        WorkspaceId::from_uuid(workspace),
+        participant,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     Ok(role.and_then(|value| WorkspaceRole::from_db_str(&value)))
+}
+
+/// Exclusive keyset: full `PostgreSQL` timestamp precision plus UUID tie-break.
+#[derive(Debug, Clone)]
+pub struct JoinRequestCursor {
+    pub created_at: OffsetDateTime,
+    pub id: JoinRequestId,
+}
+
+impl JoinRequestCursor {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.len() > 100 {
+            return None;
+        }
+        let (date, id) = value.split_once('|')?;
+        Some(Self {
+            created_at: OffsetDateTime::parse(date, &Rfc3339).ok()?,
+            id: id.parse().ok()?,
+        })
+    }
+
+    fn encode(row: &JoinRequest) -> String {
+        format!(
+            "{}|{}",
+            row.created_at.format(&Rfc3339).expect("PG timestamp"),
+            row.id
+        )
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinRequestPage {
+    pub room_id: RoomId,
+    pub workspace_id: WorkspaceId,
+    pub requests: Vec<JoinRequest>,
+    pub next_cursor: Option<String>,
+}
+
+// Caller enters the global governance root before any child row lock.
+async fn lock_channel(
+    tx: &mut Transaction<'_, Postgres>,
+    room: RoomId,
+) -> Result<(uuid::Uuid, uuid::Uuid), JoinRequestWriteError> {
+    let workspace =
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT workspace_id FROM rooms WHERE id = $1")
+            .bind(room.to_uuid())
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(JoinRequestWriteError::NotFound)?;
+    sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+        .bind(workspace)
+        .fetch_one(&mut **tx)
+        .await?;
+    let (current, creator) = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
+        "SELECT workspace_id, created_by FROM rooms WHERE id = $1 AND kind = 'channel' FOR UPDATE",
+    )
+    .bind(room.to_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(JoinRequestWriteError::NotFound)?;
+    if current != workspace {
+        return Err(JoinRequestWriteError::NotFound);
+    }
+    Ok((workspace, creator))
+}
+
+async fn authorize_decider(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: uuid::Uuid,
+    creator: uuid::Uuid,
+    actor: ParticipantId,
+) -> Result<(), JoinRequestWriteError> {
+    let role = effective_role(tx, workspace, actor)
+        .await?
+        .ok_or(JoinRequestWriteError::Forbidden)?;
+    if actor.to_uuid() != creator && !role.can_administer() {
+        return Err(JoinRequestWriteError::Forbidden);
+    }
+    Ok(())
 }
 
 /// Repository over the `channel_join_requests` table (request-to-join lifecycle).
@@ -161,16 +229,8 @@ impl JoinRequestRepo {
         requester: ParticipantId,
     ) -> Result<JoinRequestId, JoinRequestWriteError> {
         let mut tx = self.pool.begin().await?;
-        let workspace = sqlx::query_scalar::<_, uuid::Uuid>(
-            "SELECT workspace_id
-               FROM rooms
-              WHERE id = $1 AND kind = 'channel'
-              FOR SHARE",
-        )
-        .bind(room.to_uuid())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(JoinRequestWriteError::NotFound)?;
+        crate::ownership::lock_membership_governance(&mut tx).await?;
+        let (workspace, _) = lock_channel(&mut tx, room).await?;
         effective_role(&mut tx, workspace, requester)
             .await?
             .ok_or(JoinRequestWriteError::RequesterNotMember)?;
@@ -205,9 +265,85 @@ impl JoinRequestRepo {
         Ok(JoinRequestId::from_uuid(stored))
     }
 
+    /// Read a bounded pending page on the primary under current authority.
+    /// The governance fence is held through the data read, not just preflight.
+    ///
+    /// # Errors
+    /// Returns storage errors, missing channel, or lost management authority.
+    pub async fn list_authorized(
+        &self,
+        room: RoomId,
+        actor: ParticipantId,
+        limit: u32,
+        before: Option<JoinRequestCursor>,
+    ) -> Result<JoinRequestPage, JoinRequestWriteError> {
+        let mut tx = self.pool.begin().await?;
+        crate::ownership::lock_membership_governance(&mut tx).await?;
+        let (workspace, creator) = lock_channel(&mut tx, room).await?;
+        authorize_decider(&mut tx, workspace, creator, actor).await?;
+        let limit = limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let limit = limit as usize;
+        let sql = format!(
+            "SELECT {COLUMNS} FROM channel_join_requests
+            WHERE room_id = $1 AND status = 'pending'
+              AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+            ORDER BY created_at DESC, id DESC LIMIT $4"
+        );
+        let rows = sqlx::query_as::<_, Row>(&sql)
+            .bind(room.to_uuid())
+            .bind(before.as_ref().map(|c| c.created_at))
+            .bind(before.as_ref().map(|c| c.id.to_uuid()))
+            .bind(fetch_limit)
+            .fetch_all(&mut *tx)
+            .await?;
+        let more = rows.len() > limit;
+        let requests: Vec<_> = rows.into_iter().take(limit).map(row_to_model).collect();
+        let next_cursor = if more {
+            requests.last().map(JoinRequestCursor::encode)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(JoinRequestPage {
+            room_id: room,
+            workspace_id: WorkspaceId::from_uuid(workspace),
+            requests,
+            next_cursor,
+        })
+    }
+
+    /// Reconcile the original id, including terminal states. Absence from the
+    /// pending page is never evidence of approval or denial.
+    ///
+    /// # Errors
+    /// Returns storage errors, a missing scoped request, or lost authority.
+    pub async fn get_authorized(
+        &self,
+        room: RoomId,
+        id: JoinRequestId,
+        actor: ParticipantId,
+    ) -> Result<JoinRequest, JoinRequestWriteError> {
+        let mut tx = self.pool.begin().await?;
+        crate::ownership::lock_membership_governance(&mut tx).await?;
+        let (workspace, creator) = lock_channel(&mut tx, room).await?;
+        authorize_decider(&mut tx, workspace, creator, actor).await?;
+        let sql =
+            format!("SELECT {COLUMNS} FROM channel_join_requests WHERE id = $1 AND room_id = $2");
+        let row = sqlx::query_as::<_, Row>(&sql)
+            .bind(id.to_uuid())
+            .bind(room.to_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(JoinRequestWriteError::NotFound)?;
+        tx.commit().await?;
+        Ok(row_to_model(row))
+    }
+
+    /// Legacy internal inventory, bounded to 100 rows; HTTP uses authorized keysets.
     /// List join requests for `room`, newest first. When `status` is `Some`, only
     /// rows in that status are returned (e.g. `Some("pending")` for the approval
-    /// queue); `None` returns every request regardless of status.
+    /// queue); `None` includes any status, still capped at 100 rows.
     ///
     /// # Errors
     /// Propagates any [`sqlx::Error`] from the query.
@@ -220,7 +356,7 @@ impl JoinRequestRepo {
             let sql = format!(
                 "SELECT {COLUMNS} FROM channel_join_requests
                   WHERE room_id = $1 AND status = $2
-                  ORDER BY created_at DESC, id DESC"
+                  ORDER BY created_at DESC, id DESC LIMIT 100"
             );
             sqlx::query_as::<_, Row>(&sql)
                 .bind(room.to_uuid())
@@ -231,7 +367,7 @@ impl JoinRequestRepo {
             let sql = format!(
                 "SELECT {COLUMNS} FROM channel_join_requests
                   WHERE room_id = $1
-                  ORDER BY created_at DESC, id DESC"
+                  ORDER BY created_at DESC, id DESC LIMIT 100"
             );
             sqlx::query_as::<_, Row>(&sql)
                 .bind(room.to_uuid())
@@ -267,31 +403,45 @@ impl JoinRequestRepo {
         status: &str,
         decider: ParticipantId,
     ) -> Result<JoinRequest, JoinRequestWriteError> {
+        self.decide_in_room_authorized(id, status, decider, None)
+            .await
+    }
+
+    /// Bind the current UI's original room as well as the stored request id.
+    ///
+    /// # Errors
+    /// Returns storage, authorization, tenancy, or terminal-state conflicts.
+    pub async fn decide_in_room_authorized(
+        &self,
+        id: JoinRequestId,
+        status: &str,
+        decider: ParticipantId,
+        expected_room: Option<RoomId>,
+    ) -> Result<JoinRequest, JoinRequestWriteError> {
         if !matches!(status, "approved" | "denied") {
             return Err(JoinRequestWriteError::InvalidStatus);
         }
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, uuid::Uuid, uuid::Uuid)>(
-            r"SELECT request.room_id, request.requester_id, request.status,
-                     room.workspace_id, room.created_by
-                FROM channel_join_requests request
-                JOIN rooms room ON room.id = request.room_id
-               WHERE request.id = $1
-               FOR UPDATE OF request, room",
+        crate::ownership::lock_membership_governance(&mut tx).await?;
+        // Discover without a child lock: root -> workspace -> room -> request.
+        let room_id = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT room_id FROM channel_join_requests WHERE id = $1",
         )
         .bind(id.to_uuid())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(JoinRequestWriteError::NotFound)?;
-        let (room_id, requester_id, current_status, workspace, creator) = row;
-        if current_status != "pending" {
+        let room = RoomId::from_uuid(room_id);
+        if expected_room.is_some_and(|expected| expected != room) {
             return Err(JoinRequestWriteError::NotFound);
         }
-        let role = effective_role(&mut tx, workspace, decider)
-            .await?
-            .ok_or(JoinRequestWriteError::Forbidden)?;
-        if decider.to_uuid() != creator && !role.can_administer() {
-            return Err(JoinRequestWriteError::Forbidden);
+        let (workspace, creator) = lock_channel(&mut tx, room).await?;
+        authorize_decider(&mut tx, workspace, creator, decider).await?;
+        let (requester_id, current_status) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+            "SELECT requester_id, status FROM channel_join_requests WHERE id = $1 AND room_id = $2 FOR UPDATE",
+        ).bind(id.to_uuid()).bind(room_id).fetch_optional(&mut *tx).await?.ok_or(JoinRequestWriteError::NotFound)?;
+        if current_status != "pending" {
+            return Err(JoinRequestWriteError::AlreadyDecided);
         }
         let requester = ParticipantId::from_uuid(requester_id);
         effective_role(&mut tx, workspace, requester)
@@ -460,7 +610,7 @@ mod db_tests {
         assert_eq!(approved.status, "approved");
         assert!(matches!(
             repo.decide_authorized(id, "approved", admin).await,
-            Err(JoinRequestWriteError::NotFound)
+            Err(JoinRequestWriteError::AlreadyDecided)
         ));
         let admitted = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (

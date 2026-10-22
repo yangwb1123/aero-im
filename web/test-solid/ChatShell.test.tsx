@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'solid-js/web'
+import { createSignal } from 'solid-js'
+import { Blob as NodeBlob } from 'node:buffer'
+import { ConversationHeader } from '../src/features/messaging/ConversationHeader'
+import { governanceApi, type ChannelJoinRequest } from '../src/features/governance/api'
+import { joinRequestPage } from '../src/features/governance/contracts'
 import { ChatShell } from '../src/ChatShell'
 import { ApiError } from '../src/api'
 import { canvasCreateIntentStorageKey } from '../src/canvas_create_intents.js'
@@ -25,6 +30,9 @@ const mockApi = vi.hoisted(() => ({
   getCanvas: vi.fn(),
   listCanvasOps: vi.fn(),
   appendCanvasOp: vi.fn(),
+  listJoinRequests: vi.fn(),
+  getJoinRequest: vi.fn(),
+  decideJoinRequest: vi.fn(),
   refresh: vi.fn(),
 }))
 
@@ -196,10 +204,10 @@ function installCursorStorage(): { storage: Storage; restore: () => void } {
   }
 }
 
-function mountChat(onLogout: () => Promise<void> = async () => {}): { container: HTMLElement; unmount: () => void } {
+function mountChat(onLogout: () => Promise<void> = async () => {}, currentParticipant = participant): { container: HTMLElement; unmount: () => void } {
   const container = document.createElement('div')
   document.body.appendChild(container)
-  const dispose = render(() => <ChatShell participant={participant} onLogout={onLogout} />, container)
+  const dispose = render(() => <ChatShell participant={currentParticipant} onLogout={onLogout} />, container)
   return {
     container,
     unmount: () => {
@@ -214,6 +222,303 @@ describe('ChatShell collaborative Canvas integration', () => {
   let previousConfirm: typeof window.confirm
   let mounted: { container: HTMLElement; unmount: () => void } | undefined
   let cursorStorage: ReturnType<typeof installCursorStorage>
+
+  // J15: scoped port of the accepted private D15 queue tests, not its mixed tree.
+  it('J15 exposes the current channel approval queue through the actual ChatShell header', async () => {
+    const room = { ...roomB, id: '01K00000000000000000000001', workspace_id: '01K00000000000000000000002' }
+    const actor = { ...participant, id: '01K00000000000000000000003' }
+    mockApi.listRooms.mockResolvedValue([room])
+    mockApi.listJoinRequests.mockResolvedValue({ room_id: room.id, workspace_id: room.workspace_id, requests: [], next_cursor: null })
+    mounted = mountChat(undefined, actor)
+    await waitFor(() => !!mounted!.container.querySelector('.conversation-header'), 'current channel')
+    const trigger = [...mounted.container.querySelectorAll('button')].find((button) => button.textContent === '加入申请')
+    expect(trigger, 'current Solid channel must expose the queue').toBeDefined()
+    trigger!.click()
+    await waitFor(() => document.body.textContent?.includes('当前页没有待审申请。') === true, 'authorized empty page')
+    expect(mockApi.listJoinRequests).toHaveBeenCalledWith(room.id, undefined, expect.any(AbortSignal))
+  })
+
+  const uid = (number: number): string => '01K00000000000000000000000'.slice(0, 24)
+    + '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[Math.floor(number / 32)] + '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[number % 32]
+  const dRoom = { id: uid(1), workspace_id: uid(2), kind: 'channel', name: 'D15 channel' }
+  const dOther = { ...dRoom, id: uid(5), name: 'D15 other' }
+  const dActor = { ...participant, id: uid(3) }
+  const dRow = (id = uid(100)): ChannelJoinRequest => ({
+    id, room_id: dRoom.id, requester_id: uid(400), status: 'pending',
+    created_at: '2026-10-18T12:00:00.123456Z', decided_at: null, decided_by: null,
+  })
+  const dPage = (rows = [dRow()], next: string | null = null) => ({ room_id: dRoom.id, workspace_id: dRoom.workspace_id, requests: rows, next_cursor: next })
+  const terminal = (status: 'approved' | 'denied', row = dRow()) => ({ ...row, status, decided_at: '2026-10-18T13:00:00Z', decided_by: dActor.id })
+  const dButton = (text: string): HTMLButtonElement => {
+    const button = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent === text)
+    if (!button) throw new Error(`Missing D15 button: ${text}`)
+    return button
+  }
+  const dMount = async (value: unknown = dPage()): Promise<void> => {
+    mockApi.listRooms.mockResolvedValue([dRoom, dOther])
+    mockApi.listJoinRequests.mockResolvedValue(value)
+    mockApi.getJoinRequest.mockResolvedValue({ request: dRow() })
+    mockApi.decideJoinRequest.mockResolvedValue({ approved: true, request: terminal('approved') })
+    window.confirm = vi.fn(() => true)
+    mounted = mountChat(undefined, dActor)
+    await waitFor(() => !!mounted!.container.querySelector('.conversation-header'), 'D15 current channel')
+    expect(mockApi.listJoinRequests).not.toHaveBeenCalled()
+    dButton('加入申请').click()
+    await flushPromises()
+  }
+
+  describe('J15 authorized current-channel queue', () => {
+    it('shows loading then a legal empty page, and retries a failed read without retaining PII', async () => {
+      let resolve!: (value: unknown) => void
+      await dMount(new Promise((done) => { resolve = done }))
+      expect(document.body.textContent).toContain('重新鉴权读取加入申请')
+      resolve(dPage([])); await flushPromises()
+      expect(document.body.textContent).toContain('当前页没有待审申请。')
+      mockApi.listJoinRequests.mockRejectedValueOnce(new Error('read lost'))
+      dButton('刷新待审页').click(); await flushPromises()
+      expect(document.body.textContent).toContain('没有可用的当前队列')
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      mockApi.listJoinRequests.mockResolvedValue(dPage())
+      dButton('刷新待审页').click(); await flushPromises()
+      expect(document.body.querySelector('[data-join-request-id]')).not.toBeNull()
+    })
+
+    it('requires explicit approval confirmation, binds the original id/room/decision and admits only one write', async () => {
+      await dMount()
+      window.confirm = vi.fn(() => false)
+      dButton('批准加入').click()
+      expect(mockApi.decideJoinRequest).not.toHaveBeenCalled()
+      let resolve!: (value: unknown) => void
+      mockApi.decideJoinRequest.mockReturnValue(new Promise((done) => { resolve = done }))
+      window.confirm = vi.fn(() => true)
+      dButton('批准加入').click(); dButton('拒绝加入').click()
+      expect(mockApi.decideJoinRequest).toHaveBeenCalledExactlyOnceWith(dRoom.id, dRow().id, 'approved', expect.any(AbortSignal))
+      resolve({ approved: true, request: terminal('approved') }); await flushPromises()
+      expect(document.body.textContent).toContain('服务器已确认批准并授予成员访问')
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      expect(mockApi.getJoinRequest).not.toHaveBeenCalled()
+    })
+
+    it('after an unknown denial first checks the original id, and only manually retries that same denial if pending', async () => {
+      await dMount()
+      mockApi.decideJoinRequest.mockRejectedValueOnce(new ApiError(0, null, 'lost'))
+      dButton('拒绝加入').click(); await flushPromises()
+      expect(mockApi.getJoinRequest).toHaveBeenCalledExactlyOnceWith(dRoom.id, dRow().id, expect.any(AbortSignal))
+      expect(mockApi.decideJoinRequest).toHaveBeenCalledTimes(1)
+      expect(document.body.textContent).toContain('原申请仍待审')
+      mockApi.decideJoinRequest.mockResolvedValueOnce({ denied: true, request: terminal('denied') })
+      dButton('重新确认原决定').click(); await flushPromises()
+      expect(mockApi.decideJoinRequest.mock.calls.map((call) => call.slice(0, 3))).toEqual([[dRoom.id, dRow().id, 'denied'], [dRoom.id, dRow().id, 'denied']])
+      expect(document.body.textContent).toContain('拒绝且未授予成员访问')
+    })
+
+    it.each([0, 409, 503])('reconciles a terminal denial after write failure %s, never revives or reverses it', async (status) => {
+      await dMount()
+      mockApi.decideJoinRequest.mockRejectedValueOnce(new ApiError(status, null, 'uncertain or competing'))
+      mockApi.getJoinRequest.mockResolvedValueOnce({ request: terminal('denied') })
+      dButton('批准加入').click(); await flushPromises()
+      expect(document.body.textContent).toContain('原申请已拒绝；已终结')
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      expect(mockApi.decideJoinRequest).toHaveBeenCalledTimes(1)
+      expect(document.body.textContent).not.toContain('重新确认原决定')
+    })
+
+    it('a missing original id or bad receipt remains unknown and cannot be retried as a write', async () => {
+      await dMount()
+      mockApi.decideJoinRequest.mockResolvedValueOnce({ approved: true, request: { ...terminal('approved'), id: uid(101) } })
+      mockApi.getJoinRequest.mockRejectedValueOnce(new ApiError(404, null, 'missing'))
+      dButton('批准加入').click(); await flushPromises()
+      expect(document.body.textContent).toContain('原申请结果仍不明')
+      expect(dButton('重新确认原决定').disabled).toBe(true)
+      expect(mockApi.decideJoinRequest).toHaveBeenCalledTimes(1)
+      mockApi.getJoinRequest.mockResolvedValueOnce({ request: terminal('approved') })
+      dButton('核对原申请状态').click(); await flushPromises()
+      expect(document.body.textContent).toContain('原申请已批准；已终结')
+      expect(mockApi.decideJoinRequest).toHaveBeenCalledTimes(1)
+    })
+
+    it('uses the exact full-precision keyset, replaces the page, and first-page navigation removes the cursor', async () => {
+      const rows = Array.from({ length: 50 }, (_, index) => dRow(uid(200 - index)))
+      const cursor = `${rows[49].created_at}|${rows[49].id}`
+      await dMount(dPage(rows, cursor))
+      mockApi.listJoinRequests.mockResolvedValueOnce(dPage([{ ...dRow(uid(150)), created_at: '2026-10-18T12:00:00.123455Z' }]))
+      dButton('更早加入申请').click(); await flushPromises()
+      expect(mockApi.listJoinRequests).toHaveBeenLastCalledWith(dRoom.id, cursor, expect.any(AbortSignal))
+      expect(document.body.querySelectorAll('[data-join-request-id]')).toHaveLength(1)
+      mockApi.listJoinRequests.mockResolvedValueOnce(dPage([]))
+      dButton('返回待审首批').click(); await flushPromises()
+      expect(mockApi.listJoinRequests).toHaveBeenLastCalledWith(dRoom.id, undefined, expect.any(AbortSignal))
+    })
+
+    it('rejects wrong tenants, duplicate/unordered pages and bad continuations without rounding timestamps', () => {
+      const row = dRow(); const newer = { ...dRow(uid(99)), created_at: '2026-10-18T12:00:00.123457Z' }
+      expect(() => joinRequestPage(dPage([newer, row]), dRoom.id, dRoom.workspace_id)).not.toThrow()
+      for (const value of [dPage([row, newer]), dPage([row, row]), { ...dPage(), workspace_id: uid(9) }, dPage([row], `${row.created_at}|${row.id}`), dPage([{ ...row, status: 'approved' }])]) {
+        expect(() => joinRequestPage(value, dRoom.id, dRoom.workspace_id)).toThrow()
+      }
+      expect(() => joinRequestPage(dPage([row]), dRoom.id, dRoom.workspace_id, `${row.created_at}|${row.id}`)).toThrow()
+    })
+
+    it('a management-only 403 clears queue PII but does not clear the parent room or its private history', async () => {
+      mockApi.listMessages.mockResolvedValue([message('d15-message', dRoom.id, 'D15 retained room history')])
+      await dMount()
+      mockApi.listJoinRequests.mockRejectedValueOnce(new ApiError(403, null, 'demoted manager'))
+      dButton('刷新待审页').click(); await flushPromises()
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      expect(document.body.textContent).toContain('当前无待审管理权限')
+      expect(mounted!.container.querySelector('.conversation-header')).not.toBeNull()
+      expect(mounted!.container.textContent).toContain('D15 retained room history')
+      expect(mockSession.clear).not.toHaveBeenCalled()
+    })
+
+    it('does not misreport a requester-eligibility write403 as proof that the manager or whole room lost access', async () => {
+      await dMount()
+      mockApi.decideJoinRequest.mockRejectedValueOnce(new ApiError(403, { msg: 'requester is not an active workspace member' }, 'requester ineligible'))
+      dButton('批准加入').click(); await flushPromises()
+      expect(document.body.textContent).toContain('申请者资格')
+      expect(document.body.textContent).not.toContain('当前无待审管理权限')
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      expect(mounted!.container.querySelector('.conversation-header')).not.toBeNull()
+      expect(mockApi.getJoinRequest).not.toHaveBeenCalled()
+      expect(mockSession.clear).not.toHaveBeenCalled()
+    })
+
+    it('a late successful write and its finally cannot install the old intent after close/reopen', async () => {
+      await dMount()
+      let resolve!: (value: unknown) => void
+      mockApi.decideJoinRequest.mockReturnValueOnce(new Promise((done) => { resolve = done }))
+      dButton('批准加入').click()
+      const signal = mockApi.decideJoinRequest.mock.calls[0][3] as AbortSignal
+      dButton('关闭').click(); dButton('加入申请').click(); await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(document.body.textContent).not.toContain(dRow().requester_id)
+      resolve({ approved: true, request: terminal('approved') }); await flushPromises()
+      expect(document.body.textContent).not.toContain('服务器已确认批准')
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      mockApi.listJoinRequests.mockResolvedValueOnce(dPage([]))
+      dButton('刷新待审页').click(); await flushPromises()
+      expect(document.body.textContent).toContain('当前页没有待审申请。')
+    })
+
+    it.each([401, 403])('clears queue and uncertain intent if the original-id recheck loses authority with %s', async (status) => {
+      await dMount()
+      mockApi.decideJoinRequest.mockRejectedValueOnce(new ApiError(0, null, 'response lost'))
+      mockApi.getJoinRequest.mockRejectedValueOnce(new ApiError(status, null, 'authority lost'))
+      dButton('批准加入').click(); await flushPromises()
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      expect(document.body.textContent).not.toContain('重新确认原决定')
+      expect(mounted!.container.querySelector('.conversation-header')).not.toBeNull()
+      expect(mockSession.clear).not.toHaveBeenCalled()
+    })
+
+    it('closing aborts the read and fences a late success and finally after reopening', async () => {
+      let resolve!: (value: unknown) => void
+      await dMount(new Promise((done) => { resolve = done }))
+      const signal = mockApi.listJoinRequests.mock.calls[0][2] as AbortSignal
+      dButton('关闭').click(); expect(signal.aborted).toBe(true)
+      dButton('加入申请').click(); await flushPromises()
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(1) // aborted slot not yet settled
+      expect(document.body.textContent).toContain('上一次操作正在结束')
+      resolve(dPage()); await flushPromises()
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+      mockApi.listJoinRequests.mockResolvedValueOnce(dPage([]))
+      dButton('刷新待审页').click(); await flushPromises()
+      expect(document.body.textContent).toContain('当前页没有待审申请。')
+    })
+
+    it('switching channels and ABA aborts and clears PII without applying a late 401 or reopening the panel', async () => {
+      let reject!: (value: unknown) => void
+      await dMount(new Promise((_, fail) => { reject = fail }))
+      const signal = mockApi.listJoinRequests.mock.calls[0][2] as AbortSignal
+      const select = (name: string): void => [...mounted!.container.querySelectorAll<HTMLButtonElement>('.room-item')].find((button) => button.textContent?.includes(name))!.click()
+      select('D15 other'); await flushPromises(); select('D15 channel'); await flushPromises()
+      expect(signal.aborted).toBe(true)
+      reject(new ApiError(401, null, 'old owner')); await flushPromises()
+      expect(document.body.querySelector('.join-request-dialog')).toBeNull()
+      expect(mockSession.clear).not.toHaveBeenCalled()
+      expect(mounted!.container.querySelector('.conversation-header')).not.toBeNull()
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(1)
+    })
+
+    it('aborts and clears the uncertain original operation on unmount; a late write cannot start reconciliation', async () => {
+      await dMount()
+      let reject!: (value: unknown) => void
+      mockApi.decideJoinRequest.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+      dButton('批准加入').click()
+      const signal = mockApi.decideJoinRequest.mock.calls[0][3] as AbortSignal
+      mounted!.unmount(); mounted = undefined
+      expect(signal.aborted).toBe(true)
+      reject(new ApiError(0, null, 'late network error')); await flushPromises()
+      expect(mockApi.getJoinRequest).not.toHaveBeenCalled()
+      expect(document.body.querySelector('[data-join-request-id]')).toBeNull()
+    })
+
+    it('keeps the queue open across same-scope room metadata snapshots without resetting its current page', async () => {
+      const [room, setRoom] = createSignal(dRoom)
+      mockApi.listJoinRequests.mockResolvedValueOnce(dPage())
+      const container = document.createElement('div'); document.body.appendChild(container)
+      const dispose = render(() => <ConversationHeader room={room()} participantId={dActor.id} readDisabled={true} onRead={() => {}} readNotice="" readError="" onLocate={async () => false} subscribe={() => () => {}} />, container)
+      mounted = { container, unmount: () => { dispose(); container.remove() } }
+      dButton('加入申请').click(); await flushPromises()
+      expect(document.body.querySelector('[data-join-request-id]')).not.toBeNull()
+      setRoom({ ...dRoom, name: 'D15 renamed snapshot' }); await flushPromises()
+      expect(document.body.querySelector('.join-request-dialog')).not.toBeNull()
+      expect(document.body.querySelector('[data-join-request-id]')).not.toBeNull()
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(1)
+    })
+
+    it('the header independently fences account ABA synchronously, even if a stale request ignores abort', async () => {
+      const [actor, setActor] = createSignal(dActor.id)
+      let resolve!: (value: unknown) => void
+      mockApi.listJoinRequests.mockReturnValueOnce(new Promise((done) => { resolve = done }))
+      const container = document.createElement('div'); document.body.appendChild(container)
+      const dispose = render(() => <ConversationHeader room={dRoom} participantId={actor()} readDisabled={true} onRead={() => {}} readNotice="" readError="" onLocate={async () => false} subscribe={() => () => {}} />, container)
+      mounted = { container, unmount: () => { dispose(); container.remove() } }
+      dButton('加入申请').click(); const signal = mockApi.listJoinRequests.mock.calls[0][2] as AbortSignal
+      setActor(uid(4)); setActor(dActor.id)
+      expect(signal.aborted).toBe(true)
+      resolve(dPage()); await flushPromises()
+      expect(document.body.querySelector('.join-request-dialog')).toBeNull()
+      expect(document.body.textContent).not.toContain(dRow().requester_id)
+    })
+
+    it('rechecks only while visible/open and never overlaps an existing 15-second read', async () => {
+      vi.useFakeTimers(); await dMount()
+      let resolve!: (value: unknown) => void
+      mockApi.listJoinRequests.mockReturnValueOnce(new Promise((done) => { resolve = done }))
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(2)
+      resolve(dPage()); await flushPromises()
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(2)
+      hidden.mockReturnValue(false)
+      dButton('关闭').click(); await vi.advanceTimersByTimeAsync(15_000)
+      expect(mockApi.listJoinRequests).toHaveBeenCalledTimes(2)
+    })
+
+    it('uses the existing shared HTTP adapter and enforces response byte budgets', async () => {
+      vi.stubGlobal('Blob', NodeBlob)
+      const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(dPage()), { headers: { 'Content-Type': 'application/json' } }))
+      vi.stubGlobal('fetch', fetch)
+      const signal = new AbortController().signal
+      const cursor = `${dRow().created_at}|${dRow().id}`
+      await governanceApi.listJoinRequests(dRoom.id, cursor, signal)
+      const url = new URL(fetch.mock.calls[0][0] as string, 'https://local.invalid')
+      expect(url.searchParams.get('before')).toBe(cursor); expect(url.searchParams.get('limit')).toBe('50')
+      expect(fetch.mock.calls[0][1].signal).toBe(signal)
+      fetch.mockResolvedValueOnce(new Response('{}', { headers: { 'Content-Type': 'application/json' } }))
+      await governanceApi.decideJoinRequest(dRoom.id, dRow().id, 'denied', signal)
+      expect(fetch.mock.calls[1][0]).toBe(`/api/join-requests/${dRow().id}/deny`)
+      expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ room_id: dRoom.id })
+      fetch.mockResolvedValueOnce(new Response(' ', { headers: { 'content-length': '65537', 'Content-Type': 'application/json' } }))
+      await expect(governanceApi.listJoinRequests(dRoom.id, undefined, signal)).rejects.toMatchObject({ status: 413 })
+      fetch.mockResolvedValueOnce(new Response(' ', { headers: { 'content-length': '8193', 'Content-Type': 'application/json' } }))
+      await expect(governanceApi.getJoinRequest(dRoom.id, dRow().id, signal)).rejects.toMatchObject({ status: 413 })
+    })
+  })
 
   beforeEach(() => {
     vi.clearAllMocks()

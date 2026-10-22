@@ -1,5 +1,5 @@
 import { isDate, isUlid } from '../../core/api/validation'
-import type { AuditEvent, AuditFilters } from './api'
+import type { AuditEvent, AuditFilters, ChannelJoinRequest, JoinDecision, JoinRequestPage } from './api'
 export interface AuditDraft { action: string; actor: string; target: string; after: string; until: string }
 export const emptyAuditDraft = (): AuditDraft => ({ action: '', actor: '', target: '', after: '', until: '' })
 const bytes = (value: string): number => new TextEncoder().encode(value).length
@@ -36,6 +36,50 @@ export function auditPage(value: unknown, workspace: string, filters: Readonly<A
     previous = row.id
   }
   return value as AuditEvent[]
+}
+
+// Never round a keyset timestamp through JS Date (which loses PG microseconds).
+function joinKey(date: string, id: string): { at: bigint; id: string } {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(?:Z|\+00:00)$/.exec(date)
+  if (!match || !isDate(date) || !isUlid(id) || id[0] > '7') throw new Error('申请时间或 ID 无效')
+  const base = Date.parse(`${match[1]}Z`)
+  if (new Date(base).toISOString().slice(0, 19) !== match[1]) throw new Error('申请日期无效')
+  return { at: BigInt(base) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0')), id }
+}
+function joinCursor(cursor: string): ReturnType<typeof joinKey> {
+  if (typeof cursor !== 'string' || cursor.length > 100) throw new Error('申请游标无效')
+  const parts = cursor.split('|'); if (parts.length !== 2) throw new Error('申请游标无效')
+  return joinKey(parts[0], parts[1])
+}
+const olderJoinKey = (a: ReturnType<typeof joinKey>, b: ReturnType<typeof joinKey>): boolean => a.at < b.at || (a.at === b.at && a.id < b.id)
+export function joinRequestRow(value: unknown, room: string, original?: ChannelJoinRequest): ChannelJoinRequest {
+  const row = value as ChannelJoinRequest | null
+  if (!row || !isUlid(row.id) || !isUlid(row.requester_id) || row.room_id !== room
+    || !['pending', 'approved', 'denied'].includes(row.status)) throw new Error('申请响应或房间归属无效')
+  joinKey(row.created_at, row.id)
+  if (row.status === 'pending' ? row.decided_at !== null || row.decided_by !== null
+    : !isDate(row.decided_at) || !isUlid(row.decided_by)) throw new Error('申请终态回执无效')
+  if (original && (row.id !== original.id || row.requester_id !== original.requester_id || row.created_at !== original.created_at)) throw new Error('不是原申请的核对结果')
+  return row
+}
+export function joinRequestPage(value: unknown, room: string, workspace: string, before?: string): JoinRequestPage {
+  const page = value as JoinRequestPage | null
+  if (!page || page.room_id !== room || page.workspace_id !== workspace || !Array.isArray(page.requests) || page.requests.length > 50) throw new Error('申请分页或工作区归属无效')
+  let previous = before ? joinCursor(before) : undefined
+  for (const value of page.requests) {
+    const row = joinRequestRow(value, room); const key = joinKey(row.created_at, row.id)
+    if (row.status !== 'pending' || (previous && !olderJoinKey(key, previous))) throw new Error('申请排序、状态或独占游标无效')
+    previous = key
+  }
+  const last = page.requests.at(-1)
+  if (page.next_cursor !== null && (page.requests.length !== 50 || !last || page.next_cursor !== `${last.created_at}|${last.id}`)) throw new Error('申请续页游标无效')
+  return page
+}
+export function joinDecisionReceipt(value: unknown, room: string, original: ChannelJoinRequest, decision?: JoinDecision): ChannelJoinRequest {
+  const receipt = value as { request?: unknown; approved?: boolean; denied?: boolean } | null
+  const row = joinRequestRow(receipt?.request, room, original)
+  if (decision && (receipt?.[decision === 'approved' ? 'approved' : 'denied'] !== true || row.status !== decision)) throw new Error('决定回执未确认原操作')
+  return row
 }
 
 export function detailPreview(detail: unknown): { text: string; truncated: boolean } {
