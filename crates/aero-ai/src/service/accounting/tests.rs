@@ -9,6 +9,12 @@ use std::{
 use aero_storage::{AiJobRepo, MessageRepo, RoomRepo};
 
 use super::*;
+#[path = "tests/completion_fixture.rs"]
+mod completion_fixture;
+#[path = "tests/completion_replay.rs"]
+mod completion_replay;
+#[path = "tests/completion_replay_pg.rs"]
+mod completion_replay_pg;
 #[path = "tests/embedding_replay.rs"]
 mod embedding_replay;
 use crate::embed::{Embedder, HashEmbedder, VoyageEmbedder, EMBED_DIM};
@@ -634,23 +640,42 @@ fn production_service_modules_cannot_bypass_accounting_boundary() {
         ".transcribe(",
     ];
     let mut violations = Vec::new();
-    for entry in std::fs::read_dir(service_dir).expect("read service source directory") {
-        let path = entry.expect("service directory entry").path();
-        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs")
-            || path.file_name().and_then(std::ffi::OsStr::to_str) == Some("accounting.rs")
-        {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).expect("read service source");
-        for needle in forbidden {
-            if source.contains(needle) {
-                violations.push(format!("{} contains {needle}", path.display()));
+    // Follow production submodules too: extracting the completion wrapper must
+    // not silently exempt every future nested service module from this guard.
+    let mut directories = vec![service_dir.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("read service source directory") {
+            let path = entry.expect("service directory entry").path();
+            let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+            if path.is_dir() {
+                if name != Some("tests") {
+                    directories.push(path);
+                }
+                continue;
+            }
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs")
+                || name == Some("tests.rs")
+            {
+                continue;
+            }
+            let relative = path.strip_prefix(&service_dir).unwrap().to_str();
+            if matches!(
+                relative,
+                Some("accounting.rs" | "accounting/completion.rs" | "accounting/embedding.rs")
+            ) {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read service source");
+            for needle in forbidden {
+                if source.contains(needle) {
+                    violations.push(format!("{} contains {needle}", path.display()));
+                }
             }
         }
     }
     assert!(
         violations.is_empty(),
-        "raw provider calls must stay in service/accounting.rs:\n{}",
+        "raw provider calls must stay in the explicit service/accounting wrappers:\n{}",
         violations.join("\n")
     );
 }

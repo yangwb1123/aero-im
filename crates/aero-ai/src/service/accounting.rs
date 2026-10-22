@@ -29,17 +29,12 @@ const AGENT_TURN_OUTCOME: &str = "anthropic_agent_turn_v1";
 const TRANSCRIPT_OUTCOME: &str = "transcript_v1";
 const STREAM_OUTCOME: &str = "anthropic_stream_v1";
 
+mod completion;
 mod embedding;
 
 enum ProviderReservation {
     Acquired(UsageReservation),
     Replayed(UsageOutcome),
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CompletionOutcome {
-    text: String,
-    usage: Usage,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -456,84 +451,6 @@ impl AiService {
         } else {
             measured
         }
-    }
-
-    // Internal accounting helper with a fixed signature; grouping params into a
-    // struct would churn the single caller for no behavioral gain.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn complete_accounted(
-        &self,
-        client: &AnthropicClient,
-        context: UsageContext,
-        operation: &str,
-        kind: &str,
-        fallback_micros: u64,
-        system: &str,
-        messages: &[ChatMsg],
-        max_tokens: u32,
-    ) -> Result<(String, Usage)> {
-        self.complete_model_accounted(
-            client,
-            context,
-            operation,
-            kind,
-            fallback_micros,
-            None,
-            system,
-            messages,
-            max_tokens,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn complete_model_accounted(
-        &self,
-        client: &AnthropicClient,
-        context: UsageContext,
-        operation: &str,
-        kind: &str,
-        fallback_micros: u64,
-        model: Option<&str>,
-        system: &str,
-        messages: &[ChatMsg],
-        max_tokens: u32,
-    ) -> Result<(String, Usage)> {
-        let reservation = match self
-            .reserve_provider_micros(
-                context,
-                operation,
-                kind,
-                fallback_micros,
-                COMPLETION_OUTCOME,
-            )
-            .await?
-        {
-            ProviderReservation::Acquired(reservation) => reservation,
-            ProviderReservation::Replayed(outcome) => {
-                let saved: CompletionOutcome =
-                    Self::decode_provider_outcome(outcome, COMPLETION_OUTCOME)?;
-                return Ok((saved.text, saved.usage));
-            }
-        };
-        let (text, tokens) = match client
-            .complete_with_usage_model(model, system, messages, max_tokens)
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => return Err(self.settle_provider_error(reservation, error).await),
-        };
-        let micros = Self::anthropic_micros(tokens, fallback_micros);
-        let outcome = Self::encode_provider_outcome(
-            COMPLETION_OUTCOME,
-            &CompletionOutcome {
-                text: text.clone(),
-                usage: tokens,
-            },
-        )?;
-        self.finalize_provider_micros(reservation, context, kind, micros, outcome)
-            .await?;
-        Ok((text, tokens))
     }
 
     #[allow(clippy::too_many_arguments)]
