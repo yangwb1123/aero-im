@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSignal } from 'solid-js'
+import { Blob as NodeBlob } from 'node:buffer'
 import { render } from 'solid-js/web'
 import { RoomCollaborationPanel } from '../src/features/collaboration/RoomCollaborationPanel'
 import { ApiError } from '../src/api'
-import type { Poll, Task } from '../src/features/collaboration/api'
+import { checkedMemberPage, collaborationApi, type Poll, type RoomMemberPage, type Task } from '../src/features/collaboration/api'
 import { toLocalInput } from '../src/features/collaboration/contracts'
 import { loadWriteIntent } from '../src/features/collaboration/write_intent'
 const api = vi.hoisted(() => ({
-  listTasks: vi.fn(), listPolls: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
+  listTasks: vi.fn(), listPolls: vi.fn(), listRoomMembers: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
   extractActionItems: vi.fn(), confirmTaskBatch: vi.fn(), createPoll: vi.fn(), pollDetail: vi.fn(), votePoll: vi.fn(), closePoll: vi.fn(),
 }))
 vi.mock('../src/api', async () => ({ ...(await vi.importActual('../src/api')), api }))
@@ -65,6 +66,7 @@ beforeEach(() => {
   Object.defineProperty(window, 'localStorage', { configurable: true, value: localStorage })
   vi.resetAllMocks(); localStorage.clear(); vi.spyOn(window, 'confirm').mockReturnValue(true)
   api.listTasks.mockResolvedValue([]); api.listPolls.mockResolvedValue([])
+  api.listRoomMembers.mockImplementation(async (room: string) => ({ room_id: room, members: [{ id: actor, display_name: 'Current member' }, { id: otherActor, display_name: 'Other member' }], next_after: null }))
   api.createTask.mockImplementation(async (_room, input) => task(input.title))
   api.updateTask.mockImplementation(async (id, input) => ({ ...task(input.title ?? 'existing task'), id, ...(input.due_at ? { due_at: input.due_at } : {}) }))
   api.createPoll.mockResolvedValue(poll())
@@ -76,9 +78,176 @@ beforeEach(() => {
 })
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
-  vi.restoreAllMocks(); vi.useRealTimers()
+  vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals()
   if (previousStorage) Object.defineProperty(window, 'localStorage', previousStorage)
   else Reflect.deleteProperty(window, 'localStorage')
+})
+
+function selectAssignee(id: string): void {
+  const select = document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')!
+  select.value = id; select.dispatchEvent(new Event('change', { bubbles: true }))
+}
+function memberPage(room = roomId, ids = [actor, otherActor], next_after: string | null = null): RoomMemberPage {
+  return { room_id: room, members: ids.map((id) => ({ id, display_name: `Member ${id.slice(-6)}` })), next_after }
+}
+
+describe('bounded current-room assignee picker', () => {
+  it('selects only a returned member, offers explicit clear, and omits a cleared assignee', async () => {
+    mount(); await open()
+    expect(document.querySelector('input[aria-label="任务负责人 ID"]')).toBeNull()
+    const signal = api.listRoomMembers.mock.calls[0][2] as AbortSignal
+    expect(api.listRoomMembers).toHaveBeenCalledWith(roomId, null, signal)
+    expect(signal.aborted).toBe(false)
+    selectAssignee(otherActor)
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe(otherActor)
+    button('清除负责人选择').click()
+    input('新任务标题', 'no assignee'); button('创建任务').click(); await flush()
+    expect(api.createTask.mock.calls[0][1]).toEqual({ title: 'no assignee' })
+    selectAssignee(otherActor)
+    input('新任务标题', 'chosen member'); button('创建任务').click(); await flush()
+    expect(api.createTask.mock.calls[1][1]).toEqual({ title: 'chosen member', assignee_id: otherActor })
+  })
+  it('keeps the self shortcut but only selects an identity returned on the current authorized page', async () => {
+    api.listRoomMembers.mockResolvedValueOnce(memberPage(roomId, [otherActor]))
+    mount(); await open()
+    expect(button('分配给我').disabled).toBe(true)
+    button('分配给我').click()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+    button('重新读取成员首页').click(); await flush()
+    expect(button('分配给我').disabled).toBe(false)
+    button('分配给我').click()
+    input('新任务标题', 'verified self'); button('创建任务').click(); await flush()
+    expect(api.createTask.mock.calls[0][1]).toEqual({ title: 'verified self', assignee_id: actor })
+  })
+  it('replaces pages without accumulating a directory, retaining at most one selected identity', async () => {
+    api.listRoomMembers.mockResolvedValueOnce(memberPage(roomId, [actor], actor))
+    api.listRoomMembers.mockResolvedValueOnce(memberPage(roomId, [otherActor]))
+    mount(); await open(); selectAssignee(actor)
+    button('成员下一页').click(); await flush()
+    expect(api.listRoomMembers.mock.calls[0][2].aborted).toBe(true)
+    expect(api.listRoomMembers.mock.calls[1].slice(0, 2)).toEqual([roomId, actor])
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')!
+    expect(select.options.length).toBe(3) // empty + selected + current page
+    expect(select.value).toBe(actor)
+    selectAssignee(otherActor)
+    expect(select.options.length).toBe(2)
+    expect(button('成员下一页').disabled).toBe(true)
+    api.listRoomMembers.mockResolvedValueOnce(memberPage(roomId, []))
+    button('重新读取成员首页').click(); await flush()
+    expect(document.body.textContent).toContain('本页暂无可选成员')
+    expect(select.options.length).toBe(2) // empty + one selection, no old page
+    button('清除负责人选择').click()
+    expect(select.options.length).toBe(1)
+  })
+  it('never promotes an arbitrary or cross-room response into a selection', async () => {
+    api.listRoomMembers.mockResolvedValueOnce(memberPage(otherRoom))
+    mount(); await open()
+    expect(document.body.textContent).toContain('响应无效')
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')!
+    expect(select.options.length).toBe(1)
+    selectAssignee(otherActor)
+    input('新任务标题', 'not a directory'); button('创建任务').click(); await flush()
+    expect(api.createTask.mock.calls[0][1]).toEqual({ title: 'not a directory' })
+  })
+  it('aborts on room change, ignores late old success and finally, and does not accept ABA pages', async () => {
+    let finish!: (page: RoomMemberPage) => void
+    api.listRoomMembers.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    const view = mount(); await open()
+    const oldSignal = api.listRoomMembers.mock.calls[0][2] as AbortSignal
+    view.setRoom(otherRoom); await flush(); expect(oldSignal.aborted).toBe(true)
+    let current!: (page: RoomMemberPage) => void
+    api.listRoomMembers.mockReturnValueOnce(new Promise((resolve) => { current = resolve }))
+    await open()
+    finish(memberPage()); await flush()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.disabled).toBe(true)
+    expect(document.body.textContent).toContain('正在读取房间成员')
+    expect(document.querySelectorAll('select[aria-label="任务负责人"] option').length).toBe(1)
+    current(memberPage(otherRoom, [])); await flush()
+    expect(document.body.textContent).toContain('本页暂无可选成员')
+    view.setRoom(roomId); await flush(); await open()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+  })
+  it('clears selection and cancels reading on close, owner change, forbidden access and unmount', async () => {
+    const view = mount(); await open(); selectAssignee(otherActor)
+    const first = api.listRoomMembers.mock.calls[0][2] as AbortSignal
+    button('关闭').click(); await flush(); expect(first.aborted).toBe(true)
+    await open()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+    selectAssignee(otherActor); view.setParticipant(otherActor); await flush(); await open()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+    selectAssignee(actor)
+    api.listTasks.mockRejectedValueOnce(new ApiError(403, null, 'revoked'))
+    button('刷新协作列表').click(); await flush()
+    expect(document.querySelector('select[aria-label="任务负责人"]')).toBeNull()
+    expect(api.listRoomMembers.mock.calls.at(-1)![2].aborted).toBe(true)
+    button('刷新协作列表').click(); await flush()
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+    const signal = api.listRoomMembers.mock.calls.at(-1)![2] as AbortSignal
+    unmount(view); expect(signal.aborted).toBe(true)
+  })
+  it('ignores a late error after close/reopen, including its stale finally', async () => {
+    let fail!: (error: Error) => void
+    api.listRoomMembers.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject }))
+    mount(); await open(); button('关闭').click(); await flush()
+    let finish!: (page: RoomMemberPage) => void
+    api.listRoomMembers.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    await open(); fail(new ApiError(403, null, 'old revoked')); await flush()
+    expect(document.body.textContent).not.toContain('成员访问不可用')
+    expect(document.body.textContent).toContain('正在读取房间成员')
+    finish(memberPage()); await flush()
+    expect(document.querySelectorAll('select[aria-label="任务负责人"] option').length).toBe(3)
+  })
+  it('clears current selection on member read denial without auto-retrying the read', async () => {
+    mount(); await open(); selectAssignee(otherActor)
+    api.listRoomMembers.mockRejectedValueOnce(new ApiError(403, null, 'current revoked'))
+    button('重新读取成员首页').click(); await flush()
+    expect(document.body.textContent).toContain('已清除选择')
+    expect(document.querySelectorAll('select[aria-label="任务负责人"] option').length).toBe(1)
+    expect(api.listRoomMembers).toHaveBeenCalledTimes(2)
+  })
+  it('keeps the original assignee, body and UUID after a lost response even when the draft selection is cleared', async () => {
+    api.createTask.mockRejectedValueOnce(new ApiError(0, null, 'response lost'))
+    mount(); await open(); selectAssignee(otherActor)
+    input('新任务标题', 'fixed assignee'); button('创建任务').click(); await flush()
+    const original = api.createTask.mock.calls[0]
+    button('清除负责人选择').click(); await flush()
+    expect(loadWriteIntent(actor, roomId)).toMatchObject({ kind: 'task', id: original[2], body: { title: 'fixed assignee', assignee_id: otherActor } })
+    button('关闭').click(); await flush(); await open()
+    expect(api.createTask).toHaveBeenCalledTimes(1)
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="任务负责人"]')?.value).toBe('')
+    button('重试原写入').click(); await flush()
+    expect(api.createTask.mock.calls[1]).toEqual(original)
+  })
+  it('treats a selected member as input and keeps a removal rejection visible, not a successful creation', async () => {
+    api.createTask.mockRejectedValueOnce(new ApiError(400, null, 'assignee is not an effective member'))
+    mount(); await open(); selectAssignee(otherActor)
+    input('新任务标题', 'removed member'); button('创建任务').click(); await flush()
+    expect(api.createTask.mock.calls[0][1].assignee_id).toBe(otherActor)
+    expect(document.body.textContent).toContain('assignee is not an effective member')
+    expect(document.body.textContent).not.toContain('服务器已确认原操作')
+    expect(api.createTask).toHaveBeenCalledTimes(1)
+  })
+  it('validates bounded minimal identities and advancing cursors before rendering', () => {
+    const valid = memberPage()
+    expect(checkedMemberPage(valid, roomId, null)).toEqual(valid)
+    for (const bad of [memberPage(otherRoom), { ...valid, members: Array(31).fill(valid.members[0]) },
+      { ...valid, members: [...valid.members].reverse() }, { ...valid, next_after: sourceId },
+      { ...valid, members: [{ id: actor, display_name: 'x'.repeat(81) }] },
+      { ...valid, members: [{ ...valid.members[0], avatar_url: 'https://remote.invalid' }] }]) {
+      expect(() => checkedMemberPage(bad, roomId, null)).toThrow()
+    }
+    expect(() => checkedMemberPage(valid, roomId, actor)).toThrow()
+  })
+  it('uses the shared request with an abort signal, explicit picker mode, and a 32 KiB success budget', async () => {
+    vi.stubGlobal('Blob', NodeBlob)
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify(memberPage()), { headers: { 'Content-Type': 'application/json' } }))
+    const controller = new AbortController()
+    await collaborationApi.listRoomMembers(roomId, actor, controller.signal)
+    expect(fetch.mock.calls[0][0]).toBe(`/api/rooms/${roomId}/members/list?picker=true&limit=30&after=${actor}`)
+    expect(fetch.mock.calls[0][1]?.signal).toBe(controller.signal)
+    fetch.mockResolvedValueOnce(new Response('x'.repeat(32 * 1024 + 1)))
+    await expect(collaborationApi.listRoomMembers(roomId, null, controller.signal)).rejects.toMatchObject({ status: 413 })
+  })
 })
 
 describe('current room collaboration UI', () => {

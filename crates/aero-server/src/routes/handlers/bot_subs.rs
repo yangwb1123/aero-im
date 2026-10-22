@@ -303,17 +303,82 @@ async fn search_participants(
     Ok(Json(serde_json::to_value(list).map_err(AeroError::from)?))
 }
 
+#[derive(Default, Deserialize)]
+struct MemberListQuery {
+    #[serde(default)]
+    picker: bool,
+    limit: Option<i64>,
+    after: Option<String>,
+}
+
+impl MemberListQuery {
+    fn picker_page(&self) -> Result<Option<(Option<ParticipantId>, i64)>, AeroError> {
+        if !self.picker {
+            if self.limit.is_some() || self.after.is_some() {
+                return Err(AeroError::Invalid(
+                    "member pagination requires picker=true".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        let limit = self.limit.unwrap_or(30);
+        if !(1..=aero_storage::room::MAX_MEMBER_PAGE_SIZE).contains(&limit) {
+            return Err(AeroError::Invalid(
+                "member page limit must be between 1 and 50".into(),
+            ));
+        }
+        let after = self
+            .after
+            .as_deref()
+            .map(|raw| {
+                if raw.len() != 26 {
+                    return Err(AeroError::Invalid("invalid member cursor".into()));
+                }
+                ParticipantId::from_str(raw)
+                    .map_err(|_| AeroError::Invalid("invalid member cursor".into()))
+            })
+            .transpose()?;
+        Ok(Some((after, limit)))
+    }
+}
+
 async fn list_room_members(
     State(s): State<AppState>,
     auth: AuthUser,
     Path(room_str): Path<String>,
+    Query(query): Query<MemberListQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let room = parse_room_id(&room_str)?;
     // Tenant guard (workspace + room membership) — supersedes the prior bare
     // room-membership check before listing the room's members.
     s.im.assert_room_access(auth.participant_id, room).await?;
+    if let Some((after, limit)) = query.picker_page()? {
+        // Do not use the read router or the legacy full-participant list. This
+        // primary transaction rechecks canonical access after any lock wait.
+        let page = aero_storage::RoomRepo::new(s.pg.clone())
+            .member_picker_page(room, auth.participant_id, after, limit)
+            .await
+            .map_err(|error| match error {
+                aero_storage::room::MemberPageError::Forbidden => {
+                    AeroError::Forbidden("room access required".into())
+                }
+                aero_storage::room::MemberPageError::InvalidLimit => {
+                    AeroError::Invalid(error.to_string())
+                }
+                aero_storage::room::MemberPageError::Database(error) => AeroError::from(error),
+            })?;
+        let value = serde_json::to_value(page).map_err(AeroError::from)?;
+        // The SQL name/page caps fit under this budget even for JSON escapes.
+        if serde_json::to_vec(&value).map_err(AeroError::from)?.len() > 32 * 1024 {
+            return Err(
+                AeroError::Invalid("member page response exceeds byte budget".into()).into(),
+            );
+        }
+        return Ok(Json(value));
+    }
     let ids = s.rooms.members(room).await.map_err(AeroError::from)?;
-    // Resolve to full Participant objects.
+    // No-parameter legacy callers retain their complete array and projection.
+    // The bounded picker never calls this compatibility path.
     let mut out = Vec::with_capacity(ids.len());
     for pid in ids {
         if let Ok(Some(p)) = s.participants.get(pid).await {
@@ -326,6 +391,31 @@ async fn list_room_members(
 #[cfg(test)]
 mod bot_subscription_input_tests {
     use super::*;
+
+    #[test]
+    fn room_member_picker_requires_explicit_mode_and_bounded_page() {
+        assert!(MemberListQuery::default().picker_page().unwrap().is_none());
+        let query = |picker, limit, after| MemberListQuery {
+            picker,
+            limit,
+            after,
+        };
+        assert!(query(false, Some(1), None).picker_page().is_err());
+        for limit in [0, -1, 51, i64::MAX] {
+            assert!(query(true, Some(limit), None).picker_page().is_err());
+        }
+        assert!(query(true, None, None).picker_page().unwrap().is_some());
+        assert!(query(true, Some(50), Some("bad".into()))
+            .picker_page()
+            .is_err());
+        let id = ParticipantId::new();
+        assert_eq!(
+            query(true, Some(1), Some(id.to_string()))
+                .picker_page()
+                .unwrap(),
+            Some((Some(id), 1))
+        );
+    }
 
     #[test]
     fn event_type_is_canonical_and_bounded() {

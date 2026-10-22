@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack, type JSX } from 'solid-js'
 import {
   IrisButton, IrisDialog, IrisDialogClose, IrisDialogContent, IrisDialogDescription,
   IrisDialogTitle, IrisDialogTrigger, IrisInput, IrisTextarea,
@@ -6,7 +6,8 @@ import {
 import { createRoomCollaboration } from './createRoomCollaboration'
 import { confirmedTitles, editPatch, isId, toLocalInput, utf8Length } from './contracts'
 import { TaskList, type TaskEditDraft } from './TaskList'
-import type { Task } from './api'
+import { api, ApiError } from '../../api'
+import { checkedMemberPage, type RoomMemberIdentity, type Task } from './api'
 import { PollBallot } from './PollBallot'
 import type { WriteIntent } from './write_intent'
 import './collaboration.css'
@@ -32,7 +33,11 @@ export function RoomCollaborationPanel(props: {
   const participantId = createMemo(() => props.participantId)
   const [open, setOpen] = createSignal(false)
   const [title, setTitle] = createSignal('')
-  const [assignee, setAssignee] = createSignal('')
+  const [assignee, setAssignee] = createSignal<RoomMemberIdentity | null>(null)
+  const [members, setMembers] = createSignal<RoomMemberIdentity[]>([])
+  const [nextMember, setNextMember] = createSignal<string | null>(null)
+  const [membersLoading, setMembersLoading] = createSignal(false)
+  const [membersError, setMembersError] = createSignal('')
   const [source, setSource] = createSignal('')
   const [due, setDue] = createSignal('')
   const [question, setQuestion] = createSignal('')
@@ -50,10 +55,43 @@ export function RoomCollaborationPanel(props: {
   createEffect(() => { void roomId(); void open(); void props.participantId; locateRevision += 1 })
   const state = createRoomCollaboration({ participantId, roomId, open, subscribe: props.subscribe,
     onConfirmed: (kind) => {
-      if (kind === 'task') { setTitle(''); setAssignee(''); setSource(''); setDue('') }
+      if (kind === 'task') { setTitle(''); setAssignee(null); setSource(''); setDue('') }
       if (kind === 'poll') { setQuestion(''); setOptions('') }
     },
   })
+  let memberGeneration = 0
+  let memberAbort: AbortController | undefined
+  let memberDisposed = false
+  const loadMembers = async (after: string | null): Promise<void> => {
+    if (memberDisposed || !open() || state.forbidden()) return
+    memberAbort?.abort()
+    const controller = new AbortController(); memberAbort = controller
+    const revision = ++memberGeneration; const room = roomId(); const actor = participantId()
+    const current = (): boolean => !memberDisposed && !controller.signal.aborted && revision === memberGeneration
+      && room === roomId() && actor === participantId() && open() && !state.forbidden()
+    setMembers([]); setNextMember(null); setMembersLoading(true); setMembersError('')
+    try {
+      const value = await api.listRoomMembers(room, after, controller.signal)
+      if (!current()) return
+      const page = checkedMemberPage(value, room, after)
+      setMembers(page.members); setNextMember(page.next_after)
+    } catch (error) {
+      if (!current()) return
+      setAssignee(null); setMembers([]); setNextMember(null)
+      setMembersError(error instanceof ApiError && [401, 403, 404].includes(error.status)
+        ? '当前房间成员访问不可用，已清除选择；请恢复权限后重新读取。'
+        : '房间成员读取失败或响应无效，请重新读取；未提交选择已清除。')
+    } finally { if (current()) setMembersLoading(false) }
+  }
+  createEffect(() => {
+    void roomId(); void participantId()
+    const active = open() && !state.forbidden()
+    memberGeneration += 1; memberAbort?.abort(); memberAbort = undefined
+    setMembers([]); setNextMember(null); setAssignee(null); setMembersLoading(false); setMembersError('')
+    if (active) untrack(() => { void loadMembers(null) })
+    onCleanup(() => { memberGeneration += 1; memberAbort?.abort() })
+  })
+  onCleanup(() => { memberDisposed = true; memberGeneration += 1; memberAbort?.abort() })
   const editDraft = createMemo<TaskEditDraft | null>(() => editTaskId()
     ? { taskId: editTaskId(), title: editTitle(), due: editDue(), error: editError() } : null)
   const cancelEdit = (): void => {
@@ -85,7 +123,7 @@ export function RoomCollaborationPanel(props: {
     } catch (e) { setEditError(e instanceof Error ? e.message : '修改无效') }
   }
   createEffect(() => {
-    void roomId(); void props.participantId; setOpen(false); setTitle(''); setAssignee(''); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError(''); cancelEdit()
+    void roomId(); void props.participantId; setOpen(false); setTitle(''); setAssignee(null); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError(''); cancelEdit()
   })
   const locate = async (id: string): Promise<void> => {
     const revision = locateRevision; const scope = roomId(); const actor = participantId()
@@ -101,12 +139,11 @@ export function RoomCollaborationPanel(props: {
     try {
       const name = title().trim()
       if (!name || utf8Length(name) > 512) throw new Error('任务标题必填且不超过 512 UTF-8 字节')
-      if (assignee().trim() && !isId(assignee().trim())) throw new Error('负责人 ID 无效，请使用当前房间成员 ID')
       if (source().trim() && !isId(source().trim())) throw new Error('来源消息 ID 无效')
       const dueAt = due() ? new Date(due()).toISOString() : undefined
       if (!window.confirm(`创建任务“${name}”？`)) return
       state.write({ kind: 'task', body: { title: name,
-        ...(assignee().trim() ? { assignee_id: assignee().trim() } : {}),
+        ...(assignee() ? { assignee_id: assignee()!.id } : {}),
         ...(source().trim() ? { source_message_id: source().trim() } : {}), ...(dueAt ? { due_at: dueAt } : {}),
       } })
     } catch (e) { setInputError(e instanceof Error ? e.message : '输入无效') }
@@ -162,8 +199,26 @@ export function RoomCollaborationPanel(props: {
         <section aria-label="任务管理"><h3>任务</h3>
           <form class="collaboration-form" onSubmit={task}>
             <IrisInput aria-label="新任务标题" placeholder="新任务标题" value={title()} disabled={disabled()} onInput={(event) => setTitle(event.currentTarget.value)} />
-            <IrisInput aria-label="任务负责人 ID" placeholder="可选：当前房间成员 ID" value={assignee()} disabled={disabled()} onInput={(event) => setAssignee(event.currentTarget.value)} />
-            <IrisButton type="button" size="sm" variant="ghost" disabled={disabled()} onClick={() => setAssignee(props.participantId)}>分配给我</IrisButton>
+            <label>任务负责人（可选）<select aria-label="任务负责人" value={assignee()?.id ?? ''} disabled={disabled() || membersLoading()}
+              onChange={(event) => {
+                const id = event.currentTarget.value
+                setAssignee(members().find((member) => member.id === id) ?? (assignee()?.id === id ? assignee() : null))
+              }}>
+              <option value="" selected={!assignee()}>不指定负责人</option>
+              <Show when={assignee() && !members().some((member) => member.id === assignee()?.id)}><option value={assignee()!.id} selected>{assignee()!.display_name || '未命名成员'}（已选择）</option></Show>
+              <For each={members()}>{(member) => <option value={member.id} selected={assignee()?.id === member.id}>{member.display_name || '未命名成员'} · {member.id.slice(-6)}</option>}</For>
+            </select></label>
+            <IrisButton type="button" size="sm" variant="ghost" disabled={disabled() || membersLoading() || !members().some((member) => member.id === participantId())}
+              onClick={() => setAssignee(members().find((member) => member.id === participantId()) ?? null)}>分配给我</IrisButton>
+            <IrisButton type="button" size="sm" variant="ghost" disabled={!assignee()} onClick={() => setAssignee(null)}>清除负责人选择</IrisButton>
+            <p>每页最多 30 位当前有效成员，仅保留本页和一个选择；提交时会重新检查资格。</p>
+            <Show when={membersLoading()}><p role="status">正在读取房间成员…</p></Show>
+            <Show when={membersError()}><p role="alert">{membersError()}</p></Show>
+            <Show when={!membersLoading() && !membersError() && members().length === 0}><p role="status">本页暂无可选成员。</p></Show>
+            <div class="collaboration-actions">
+              <IrisButton type="button" size="sm" variant="outline" disabled={disabled() || membersLoading()} onClick={() => { void loadMembers(null) }}>重新读取成员首页</IrisButton>
+              <IrisButton type="button" size="sm" variant="outline" disabled={disabled() || membersLoading() || !nextMember()} onClick={() => { void loadMembers(nextMember()) }}>成员下一页</IrisButton>
+            </div>
             <IrisInput aria-label="任务来源消息 ID" placeholder="可选：当前房间来源消息 ID" value={source()} disabled={disabled()} onInput={(event) => setSource(event.currentTarget.value)} />
             <label>截止时间（本机时区）<input aria-label="任务截止时间" type="datetime-local" value={due()} disabled={disabled()} onInput={(event) => setDue(event.currentTarget.value)} /></label>
             <IrisButton type="submit" size="sm" disabled={disabled() || !title().trim()}>创建任务</IrisButton>

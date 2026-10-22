@@ -1,4 +1,20 @@
 import { request } from '../../core/api/http'
+import { isId } from './contracts'
+
+export interface RoomMemberIdentity { id: string; display_name: string }
+export interface RoomMemberPage { room_id: string; members: RoomMemberIdentity[]; next_after: string | null }
+/** Validate even mocked/late adapter results before they can populate a picker. */
+export function checkedMemberPage(value: RoomMemberPage, roomId: string, after: string | null): RoomMemberPage {
+  if (!value || value.room_id !== roomId || !Array.isArray(value.members) || value.members.length > 30
+    || !value.members.every((member, index, rows) => member && isId(member.id)
+      && (after === null || member.id > after) && (index === 0 || member.id > rows[index - 1].id)
+      && typeof member.display_name === 'string' && [...member.display_name].length <= 80
+      && Object.keys(member).every((key) => key === 'id' || key === 'display_name'))
+    || !(value.next_after === null || (isId(value.next_after) && value.next_after === value.members.at(-1)?.id))) {
+    throw new Error('房间成员页无效或来自其他房间，请重新读取')
+  }
+  return { room_id: roomId, members: value.members.map(({ id, display_name }) => ({ id, display_name })), next_after: value.next_after }
+}
 
 export type TaskStatus = 'open' | 'in_progress' | 'done'
 export interface Task {
@@ -19,6 +35,11 @@ export interface PollInput { question: string; options: string[]; multi: boolean
 const roomPath = (id: string): string => `/api/rooms/${encodeURIComponent(id)}`
 const pollPath = (id: string): string => `/api/polls/${encodeURIComponent(id)}`
 export const collaborationApi = {
+  listRoomMembers(roomId: string, after: string | null, signal: AbortSignal): Promise<RoomMemberPage> {
+    const query = new URLSearchParams({ picker: 'true', limit: '30' })
+    if (after !== null) query.set('after', after)
+    return request('GET', `${roomPath(roomId)}/members/list?${query}`, { signal, maxResponseBytes: 32 * 1024 })
+  },
   listTasks(roomId: string): Promise<Task[]> { return request('GET', `${roomPath(roomId)}/tasks`) },
   createTask(roomId: string, input: TaskInput, operationId: string): Promise<Task> {
     return request('POST', `${roomPath(roomId)}/tasks`, { body: { ...input, client_create_id: operationId } })
