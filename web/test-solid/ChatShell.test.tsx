@@ -34,6 +34,16 @@ const mockApi = vi.hoisted(() => ({
   getJoinRequest: vi.fn(),
   decideJoinRequest: vi.fn(),
   refresh: vi.fn(),
+  threadMessage: vi.fn(),
+  threadPage: vi.fn(),
+  threadFollowing: vi.fn(),
+  threadLevel: vi.fn(),
+  threadUnread: vi.fn(),
+  threadMuted: vi.fn(),
+  setThreadFollowing: vi.fn(),
+  setThreadLevel: vi.fn(),
+  setThreadMuted: vi.fn(),
+  readWholeThread: vi.fn(),
 }))
 
 const mockSession = vi.hoisted(() => ({ refresh: null as string | null, clear: vi.fn() }))
@@ -154,6 +164,13 @@ async function waitFor(check: () => boolean, label: string): Promise<void> {
     if (check()) return
   }
   throw new Error(`Timed out waiting for ${label}`)
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 
 function input(selector: string, value: string, root = document): void {
@@ -581,6 +598,16 @@ describe('ChatShell collaborative Canvas integration', () => {
       op,
     }))
     mockApi.refresh.mockRejectedValue(new Error('not used'))
+    mockApi.threadMessage.mockResolvedValue(message('thread-root', 'room-a', 'Thread root'))
+    mockApi.threadPage.mockResolvedValue({ summary: { root_id: 'thread-root', reply_count: 0, last_reply_at: null }, replies: [] })
+    mockApi.threadFollowing.mockResolvedValue({ following: false })
+    mockApi.threadLevel.mockResolvedValue({ level: 'all' })
+    mockApi.threadUnread.mockResolvedValue({ unread: 0 })
+    mockApi.threadMuted.mockResolvedValue({ root_message_id: 'thread-root', muted: false })
+    mockApi.setThreadFollowing.mockResolvedValue({ following: true })
+    mockApi.setThreadLevel.mockResolvedValue({ root_message_id: 'thread-root', level: 'mentions' })
+    mockApi.setThreadMuted.mockResolvedValue({ root_message_id: 'thread-root', muted: true })
+    mockApi.readWholeThread.mockResolvedValue({ read: true })
   })
 
   afterEach(() => {
@@ -598,6 +625,101 @@ describe('ChatShell collaborative Canvas integration', () => {
     } catch {
       // Some test origins disable browser storage.
     }
+  })
+
+  it('fences an in-flight old-owner /thread GET200 and clears private snapshots on a new cache owner', async () => {
+    const threadParticipant = { ...participant, id: '01K00000000000000000000009' }
+    const threadRootId = '01K00000000000000000000010'
+    const threadReplyId = '01K00000000000000000000011'
+    const rootMessage = {
+      ...message(threadRootId, roomA.id, 'OLD OWNER ROOT BODY', threadParticipant.id),
+      reply_to: null,
+    }
+    const oldReply = {
+      ...message(threadReplyId, roomA.id, 'OLD OWNER REPLY BODY', threadParticipant.id),
+      reply_to: threadRootId,
+    }
+    const freshRoot = {
+      ...message(threadRootId, roomA.id, 'FRESH OWNER ROOT BODY', threadParticipant.id),
+      reply_to: null,
+    }
+    const freshReply = {
+      ...message(threadReplyId, roomA.id, 'FRESH OWNER REPLY BODY', threadParticipant.id),
+      reply_to: threadRootId,
+    }
+    const pageFor = (reply: ReturnType<typeof message>) => ({
+      summary: { root_id: threadRootId, reply_count: 1, last_reply_at: null }, replies: [reply],
+    })
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => (
+      roomId === roomA.id ? [rootMessage] : [message('history-b', roomB.id, 'Room B cached body')]
+    ))
+    let freshOwner = false
+    mockApi.threadMessage.mockImplementation(async (messageId: string) => (
+      messageId === threadRootId ? (freshOwner ? freshRoot : rootMessage) : oldReply
+    ))
+    mockApi.threadMuted.mockResolvedValue({ root_message_id: threadRootId, muted: false })
+    mockApi.threadPage.mockResolvedValue(pageFor(oldReply))
+
+    mounted = mountChat(async () => {}, threadParticipant)
+    await waitFor(() => FakeWebSocket.instances.length === 1, 'the room WebSocket')
+    const socket = FakeWebSocket.instances[0]
+    socket.open()
+    await waitFor(() => mounted!.container.querySelectorAll('.room-item').length === 2, 'both room entries')
+
+    const roomItems = (): HTMLButtonElement[] => [...mounted!.container.querySelectorAll<HTMLButtonElement>('.room-item')]
+    roomItems().find((item) => item.textContent?.includes('Room B'))!.click()
+    await waitFor(() => mounted!.container.textContent?.includes('Room B cached body') === true, 'cached Room B body')
+    roomItems().find((item) => item.textContent?.includes('Room A'))!.click()
+    await waitFor(() => mounted!.container.textContent?.includes('OLD OWNER ROOT BODY') === true, 'Room A root')
+
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="查看线程 ${threadRootId}"]`)!.click()
+    await waitFor(() => document.querySelector('.thread-dialog')?.textContent?.includes('OLD OWNER REPLY BODY') === true, 'initial thread page')
+
+    const oldPage = deferred<ReturnType<typeof pageFor>>()
+    const newPage = deferred<ReturnType<typeof pageFor>>()
+    mockApi.threadPage.mockReturnValueOnce(oldPage.promise).mockReturnValueOnce(newPage.promise)
+    const refreshThread = [...document.querySelectorAll<HTMLButtonElement>('.thread-dialog button')]
+      .find((button) => button.textContent?.includes('刷新线程'))!
+    refreshThread.click()
+    await waitFor(() => mockApi.threadPage.mock.calls.length === 2, 'in-flight old owner thread page')
+
+    // Drop the cached other room so ChatShell explicitly discards the volatile
+    // cache and requires a new cache owner for the same room/thread IDs.
+    mockApi.listRooms.mockResolvedValue([roomA])
+    const refreshRooms = [...mounted.container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent?.trim() === '刷新房间')!
+    refreshRooms.click()
+    await waitFor(
+      () => mounted!.container.querySelector('.delivery-cache-banner')?.getAttribute('data-cache-state') === 'lost',
+      'lost cache owner',
+    )
+    const threadText = (): string => document.querySelector('.thread-dialog')?.textContent ?? ''
+    expect(threadText()).not.toContain('OLD OWNER ROOT BODY')
+    expect(threadText()).not.toContain('OLD OWNER REPLY BODY')
+
+    freshOwner = true
+    const initialize = [...mounted.container.querySelectorAll<HTMLButtonElement>('.delivery-cache-banner button')]
+      .find((button) => button.textContent?.includes('初始化'))!
+    initialize.click()
+    await waitFor(() => FakeWebSocket.instances.length === 2, 'new cache owner socket')
+    FakeWebSocket.instances[1].open()
+    await waitFor(
+      () => mounted!.container.querySelector('.delivery-cache-banner')?.getAttribute('data-cache-state') === 'ready',
+      'new cache owner ready',
+    )
+    await waitFor(() => mockApi.threadPage.mock.calls.length === 3, 'new owner thread page read')
+    expect(threadText()).not.toContain('OLD OWNER REPLY BODY')
+
+    // The real old /thread 200 arrives late. Its ticket belongs to the previous
+    // owner and must not install into the cleared private snapshots.
+    oldPage.resolve(pageFor(oldReply))
+    await flushPromises()
+    expect(threadText()).not.toContain('OLD OWNER REPLY BODY')
+
+    newPage.resolve(pageFor(freshReply))
+    await waitFor(() => threadText().includes('FRESH OWNER REPLY BODY'), 'fresh owner reply')
+    expect(threadText()).not.toContain('OLD OWNER REPLY BODY')
   })
 
   it('opens, creates and selects room canvases, applies live/reconnected ops, and retains failed edits', async () => {

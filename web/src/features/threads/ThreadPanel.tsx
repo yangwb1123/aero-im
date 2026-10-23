@@ -12,6 +12,7 @@ export function ThreadPanel(props: {
   ingest: (room: string, messages: Message[]) => void; onClose: () => void; onAccessLost: (status: number) => void
   onSend: (text: string, rootId: string) => boolean; onRetry: (id: string) => void; onDraftChange: (dirty: boolean) => void
   subscribe: (event: string, callback: (frame?: { room_id?: string; message?: Message }) => void) => () => void
+  owner: Accessor<number>; ready: Accessor<boolean>
 }): JSX.Element {
   const state = createThread(props)
   const [draft, setDraft] = createSignal('')

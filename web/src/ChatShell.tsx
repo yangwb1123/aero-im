@@ -160,6 +160,11 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const { refreshReactions, markMessageDeleted, recallFeedback } = messageActions
   const wsClient = new WsClient({ cursorScope: 'cache' })
   const [cacheState, setCacheState] = createSignal('initializing')
+  const [cacheReady, setCacheReady] = createSignal(false)
+  // A new volatile cache owner is not the same authority even when the room and
+  // thread IDs are unchanged. `lost` fences the old owner; `initializing` marks
+  // the new one so old private snapshots/reads can never be adopted.
+  const [cacheOwnerEpoch, setCacheOwnerEpoch] = createSignal(0)
   const abandonMessageCache = (): void => { wsClient.invalidateDeliveryCache() }
   const connection = createConnectionState({ subscribe: (event, callback) => wsClient.on(event, callback), retryConnection: () => wsClient.retryConnection() })
   const pendingSummary = createMemo(() => { pendingRevision(); return summarizePendingForRoom(pendingByTempId.values(), currentRoomId()) })
@@ -595,7 +600,11 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       onNotice: () => {},
     })
     unsubscribe.push(
-      wsClient.on('cache_state', (state: string) => setCacheState(state)),
+      wsClient.on('cache_state', (state: string) => {
+        if (state === 'lost' || state === 'initializing') setCacheOwnerEpoch((epoch) => epoch + 1)
+        setCacheState(state)
+        setCacheReady(state === 'ready')
+      }),
       wsClient.on('accepted_ready', () => {
         joinCurrentRoom()
         // Reuse the history reader: a resumed transport is not an access/sync proof.
@@ -739,6 +748,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
           if (room === currentRoomId()) ingestHistory(room, rows)
         }} participantName={nameForParticipant} onClose={() => setThreadId('')} onSend={sendThreadReply}
           onRetry={retryPendingMessage} onDraftChange={setThreadDraftDirty}
+          owner={() => cacheOwnerEpoch()} ready={() => cacheReady()}
           onAccessLost={(status) => handleRoomReadError(currentRoomId(), new ApiError(status, null, '房间访问权限已变化，已清理显示缓存。'))}
           subscribe={(event, callback) => wsClient.on(event, callback)} />
       </div>

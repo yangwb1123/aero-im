@@ -4,7 +4,7 @@ import { ApiError, type Message } from '../src/api'
 import { createThread } from '../src/features/threads/createThread'
 import { validThreadPage } from '../src/features/threads/contracts'
 import { mergeRoomMessages } from '../src/room_state'
-const api = vi.hoisted(() => ({ getMessage: vi.fn(), threadPage: vi.fn(), threadFollowing: vi.fn(), threadLevel: vi.fn(), threadUnread: vi.fn(), setThreadFollowing: vi.fn(), setThreadLevel: vi.fn(), readWholeThread: vi.fn(), threadMuted: vi.fn(), setThreadMuted: vi.fn() }))
+const api = vi.hoisted(() => ({ getMessage: vi.fn(), threadMessage: vi.fn(), threadPage: vi.fn(), threadFollowing: vi.fn(), threadLevel: vi.fn(), threadUnread: vi.fn(), setThreadFollowing: vi.fn(), setThreadLevel: vi.fn(), readWholeThread: vi.fn(), threadMuted: vi.fn(), setThreadMuted: vi.fn() }))
 vi.mock('../src/api', async () => ({ ...(await vi.importActual('../src/api')), api }))
 const id = (n: number): string => String(n).padStart(26, '0')
 const root: Message = { id: id(10), room_id: id(2), sender_id: id(1), blocks: [{ type: 'text', content: 'root' }] }
@@ -18,17 +18,19 @@ function setup() {
     const [roomId, setRoom] = createSignal(root.room_id)
     const [selectedId, select] = createSignal(root.id)
     const [messages, setMessages] = createSignal<Message[]>([])
+    const [owner, setOwner] = createSignal(0)
+    const [ready, setReady] = createSignal(true)
     const ingest = vi.fn((_room: string, rows: Message[]) => setMessages((current) => mergeRoomMessages(current, rows)))
     const onAccessLost = vi.fn()
     const listeners = new Map<string, (frame?: { room_id?: string }) => void>()
     const released = vi.fn()
-    const state = createThread({ roomId, selectedId, messages, ingest, onAccessLost, subscribe: (event, callback) => { listeners.set(event, callback); return released } })
-    return { state, select, setRoom, ingest, messages, setMessages, onAccessLost, listeners, released, dispose }
+    const state = createThread({ roomId, selectedId, messages, ingest, onAccessLost, owner, ready, subscribe: (event, callback) => { listeners.set(event, callback); return released } })
+    return { state, select, setRoom, setOwner, setReady, ingest, messages, setMessages, onAccessLost, listeners, released, dispose }
   })
 }
 beforeEach(() => {
   vi.resetAllMocks()
-  api.getMessage.mockResolvedValue(root); api.threadPage.mockResolvedValue(page([reply(20)]))
+  api.getMessage.mockResolvedValue(root); api.threadMessage.mockResolvedValue(root); api.threadPage.mockResolvedValue(page([reply(20)]))
   api.threadFollowing.mockResolvedValue({ following: false }); api.threadLevel.mockResolvedValue({ level: 'all' }); api.threadUnread.mockResolvedValue({ unread: 2 })
   api.setThreadFollowing.mockResolvedValue({ following: true }); api.readWholeThread.mockResolvedValue({ read: true })
   api.threadMuted.mockResolvedValue({ root_message_id: root.id, muted: false }); api.setThreadMuted.mockResolvedValue({ root_message_id: root.id, muted: true })
@@ -36,7 +38,7 @@ beforeEach(() => {
 afterEach(() => { for (const dispose of cleanups.splice(0)) dispose(); vi.useRealTimers() })
 describe('authorized direct-reply threads', () => {
   it('resolves a reply to its canonical root without implicitly reading it', async () => {
-    api.getMessage.mockImplementation(async (key: string) => key === id(20) ? reply(20) : root)
+    api.threadMessage.mockImplementation(async (key: string) => key === id(20) ? reply(20) : root)
     const view = setup(); view.select(id(20)); await flush()
     expect(view.state.rootId()).toBe(root.id); expect(view.state.replies()[0].id).toBe(id(20))
     expect(api.readWholeThread).not.toHaveBeenCalled()
@@ -45,7 +47,7 @@ describe('authorized direct-reply threads', () => {
     api.threadPage.mockResolvedValueOnce(page(Array.from({ length: 50 }, (_, i) => reply(i + 20)))).mockResolvedValueOnce(page([reply(70)]))
     const view = setup(); await flush(); expect(view.state.hasNext()).toBe(true)
     view.state.next(); await flush()
-    expect(api.threadPage).toHaveBeenLastCalledWith(root.id, id(69)); expect(view.state.replies()).toHaveLength(1)
+    expect(api.threadPage).toHaveBeenLastCalledWith(root.id, id(69), expect.any(AbortSignal)); expect(view.state.replies()).toHaveLength(1)
     expect(view.state.pageNumber()).toBe(2); expect(view.state.hasNext()).toBe(false)
   })
   it('rejects other-room rows, duplicate IDs and non-progressing pages', async () => {
@@ -57,14 +59,14 @@ describe('authorized direct-reply threads', () => {
     expect(view.messages().some((m) => m.room_id === id(3))).toBe(false)
   })
   it('bounds cyclic parent lookups and never reads an infinite chain', async () => {
-    api.getMessage.mockResolvedValue({ ...root, reply_to: root.id })
+    api.threadMessage.mockResolvedValue({ ...root, reply_to: root.id })
     const view = setup(); await flush()
-    expect(view.state.error()).toContain('引用链无效'); expect(api.getMessage.mock.calls.length).toBeLessThan(3)
+    expect(view.state.error()).toContain('引用链无效'); expect(api.threadMessage.mock.calls.length).toBeLessThan(3)
     expect(api.threadPage).not.toHaveBeenCalled()
   })
   it('ignores a late old-room response after selection changes', async () => {
     let finish!: (value: Message) => void
-    api.getMessage.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    api.threadMessage.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
     const view = setup(); view.select(''); view.setRoom(id(3)); finish(root); await flush()
     expect(view.state.root()).toBeNull(); expect(view.ingest).not.toHaveBeenCalled()
   })
@@ -90,7 +92,7 @@ describe('authorized direct-reply threads', () => {
     expect(view.state.live()).toBe(false)
   })
   it('reads only caller-private mute state and retries an original fixed mute without changing follow or level', async () => {
-    const view = setup(); await flush(); expect(api.threadMuted).toHaveBeenCalledWith(root.id)
+    const view = setup(); await flush(); expect(api.threadMuted).toHaveBeenCalledWith(root.id, expect.any(AbortSignal))
     api.setThreadMuted.mockRejectedValueOnce(new ApiError(0, null, 'lost'))
     await view.state.mutate({ kind: 'mute', muted: true }); expect(view.state.retry()).toEqual({ kind: 'mute', muted: true })
     api.threadMuted.mockResolvedValue({ root_message_id: root.id, muted: true })
