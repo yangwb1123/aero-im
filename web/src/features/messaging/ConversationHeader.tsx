@@ -178,7 +178,7 @@ export function ConversationHeader(props: {
         <h1>{props.room.name?.trim() || `${props.room.kind ?? 'room'} · ${props.room.id.slice(0, 8)}`}</h1>
         <p>{props.room.topic ?? '与团队实时交流'}</p></div>
       <div class="feature-actions">
-        <RoomResearchPanel roomId={props.room.id} onLocate={props.onLocate} />
+        <RoomResearchPanel roomId={props.room.id} workspaceId={props.room.workspace_id ?? ''} participantId={props.participantId} onLocate={props.onLocate} onAccessLost={props.onAccessLost} />
         <Show when={props.room.kind === 'channel'}><JoinRequestPanel room={props.room} participantId={props.participantId} /></Show>
         <WebhookPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />
         <RoomNotificationPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />

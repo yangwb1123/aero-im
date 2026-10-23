@@ -4,4 +4,9 @@
 .research-results li { border: 1px solid var(--iris-border); padding: .6rem; border-radius: .4rem; }
 .research-results p, .research-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .research-text { font: inherit; padding: .7rem; border: 1px solid var(--iris-border); }
+.saved-search-list li { display: grid; gap: .35rem; }
+.saved-search-list small { overflow-wrap: anywhere; }
+.saved-search-query { margin: 0; }
+.saved-search-confirmed { border-left: 3px solid var(--iris-primary); padding-left: .5rem; }
+.research-uncertain { border: 1px solid var(--iris-border); border-radius: .4rem; padding: .6rem; }
 .message-row.located-message { outline: 2px solid var(--iris-primary); outline-offset: 4px; }
