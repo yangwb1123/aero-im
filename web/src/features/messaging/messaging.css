@@ -21,3 +21,8 @@
 .connection-pending-summary { font-weight: 600; }
 .message-history-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-bottom: .5rem; }
 .composer-queue-hint { flex-basis: 100%; margin: 0; font-size: .75rem; color: var(--iris-muted); }
+.message-log { display: flex; min-height: 0; flex-direction: column; gap: 15px; }
+.message-history-status { margin: 0; font-size: .8rem; color: var(--iris-muted); }
+.message-history-controls [aria-disabled="true"] { opacity: .55; cursor: default; }
+.located-message:focus-visible { outline: 2px solid var(--iris-primary); outline-offset: 2px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

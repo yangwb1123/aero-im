@@ -194,4 +194,65 @@ describe('history scroll anchor', () => {
     expect(element.scrollTop).toBe(150)
     element.remove()
   })
+  it('adjusts the real document scroller when the timeline itself does not scroll', async () => {
+    const element = document.createElement('section')
+    const message = document.createElement('article')
+    message.dataset.messageId = 'message-1'
+    element.append(message)
+    document.body.append(element)
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 100 })
+    Object.defineProperty(element, 'clientHeight', { configurable: true, value: 100 })
+    const root = document.createElement('div')
+    Object.defineProperty(root, 'scrollHeight', { configurable: true, value: 1000 })
+    Object.defineProperty(root, 'clientHeight', { configurable: true, value: 600 })
+    root.scrollTop = 50
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, value: root })
+    let top = 100
+    element.getBoundingClientRect = () => ({ top: 100 } as DOMRect)
+    message.getBoundingClientRect = () => ({ top, bottom: top + 20 } as DOMRect)
+    element.scrollTop = 5
+    try {
+      const restore = preserveHistoryAnchor(element, 'room-a', () => 'room-a')
+      top = 200
+      restore()
+      await Promise.resolve()
+      expect(root.scrollTop).toBe(150)
+      expect(element.scrollTop).toBe(5)
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'scrollingElement', descriptor)
+      else Reflect.deleteProperty(document, 'scrollingElement')
+      element.remove()
+    }
+  })
+  it('anchors the first visible message, not an older off-screen row', async () => {
+    const element = document.createElement('section')
+    const first = document.createElement('article')
+    const second = document.createElement('article')
+    first.dataset.messageId = 'message-first'; second.dataset.messageId = 'message-second'
+    element.append(first, second); document.body.append(element)
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 100 })
+    Object.defineProperty(element, 'clientHeight', { configurable: true, value: 100 })
+    const root = document.createElement('div')
+    Object.defineProperty(root, 'scrollHeight', { configurable: true, value: 1000 })
+    Object.defineProperty(root, 'clientHeight', { configurable: true, value: 600 })
+    root.scrollTop = 50
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, value: root })
+    let firstTop = -400; let secondTop = 100
+    element.getBoundingClientRect = () => ({ top: -500 } as DOMRect)
+    first.getBoundingClientRect = () => ({ top: firstTop, bottom: firstTop + 20 } as DOMRect)
+    second.getBoundingClientRect = () => ({ top: secondTop, bottom: secondTop + 20 } as DOMRect)
+    try {
+      const restore = preserveHistoryAnchor(element, 'room-a', () => 'room-a')
+      firstTop = -100; secondTop = 400
+      restore()
+      await Promise.resolve()
+      expect(root.scrollTop).toBe(350)
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'scrollingElement', descriptor)
+      else Reflect.deleteProperty(document, 'scrollingElement')
+      element.remove()
+    }
+  })
 })

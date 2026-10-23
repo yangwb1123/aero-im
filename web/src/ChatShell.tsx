@@ -131,6 +131,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const [replyToId, setReplyToId] = createSignal('')
   const [threadId, setThreadId] = createSignal('')
   const [locatedMessageId, setLocatedMessageId] = createSignal('')
+  const [liveArrival, setLiveArrival] = createSignal<Readonly<{ roomId: string; messageId: string }> | undefined>(undefined)
   const [threadDraftDirty, setThreadDraftDirty] = createSignal(false)
   const pendingByTempId = new Map<string, PendingDelivery>()
   const [pendingRevision, setPendingRevision] = createSignal(0)
@@ -377,8 +378,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     return restored
   }
 
-  const settlePendingMessage = (message: Message, clientMessageId?: string): void => {
-    if (disposed || !message.id || !message.room_id) return
+  const settlePendingMessage = (message: Message, clientMessageId?: string): boolean => {
+    if (disposed || !message.id || !message.room_id) return false
     const exactKey = clientMessageId ? pendingTempId(clientMessageId) : ''
     const exactPending = exactKey ? pendingByTempId.get(exactKey) : undefined
     const exactMatch = Boolean(clientMessageId && exactPending
@@ -395,6 +396,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       bumpPendingRevision()
     }
     mergeRoomMessage(message.room_id, message)
+    return Boolean(pendingKey)
   }
 
   const handleRoomReadError = (roomId: string, reason: unknown): void => {
@@ -431,7 +433,16 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       if (typeof frame.message?.room_id !== 'string' || !frame.message.room_id || frame.message.room_id.length > 128
         || typeof frame.message.id !== 'string' || !frame.message.id || frame.message.id.length > 128
         || typeof frame.message.sender_id !== 'string' || !frame.message.sender_id || !Array.isArray(frame.message.blocks)) return false
-      settlePendingMessage(frame.message, frame.client_message_id ?? frame.message.client_message_id)
+      const incoming = frame.message
+      const known = (messagesByRoom()[incoming.room_id] ?? []).some((item) => item.id === incoming.id)
+      const settled = settlePendingMessage(incoming, frame.client_message_id ?? incoming.client_message_id)
+      // The unique WS path is the only source of live-arrival announcements. A
+      // duplicate/replayed id, our own optimistic ACK, an edit/delete or a frame
+      // for another room is not a new arrival in the visible timeline.
+      if (!settled && !known && incoming.room_id === currentRoomId()
+        && !incoming.deleted_at && !incoming.recalled_at && !incoming.delivery_status) {
+        setLiveArrival({ roomId: incoming.room_id, messageId: incoming.id })
+      }
       return true
     }
     if (frame.type === 'recalled' && frame.message?.room_id) {
@@ -496,15 +507,52 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     return true
   }
 
-  const locateMessage = async (messageId: string, stillActive: () => boolean = () => true): Promise<boolean> => {
-    const roomId = currentRoomId()
-    const message = await api.getMessage(messageId)
-    if (disposed || !stillActive() || currentRoomId() !== roomId || message?.room_id !== roomId
-      || message.id !== messageId || message.deleted_at || message.recalled_at || !Array.isArray(message.blocks)) return false
-    mergeRoomMessage(roomId, message)
-    setLocatedMessageId(messageId)
-    return revealLocatedMessage(() => messageScroll, messageId, () => !disposed && stillActive() && currentRoomId() === roomId)
+  let locateGeneration = 0
+  let lastInteractionTarget: HTMLElement | undefined
+  const rememberInteraction = (event: Event): void => {
+    if (event.target instanceof HTMLElement) lastInteractionTarget = event.target
   }
+  const locateOrigin = (): HTMLElement | undefined => {
+    // The click that started this locate is the only reliable panel-instance
+    // signal available without changing the typed panel props. Keyboard Enter
+    // and Space also emit a click on the activated control. If no connected
+    // interaction target can be confirmed, the locate is not treated as active.
+    return lastInteractionTarget?.isConnected ? lastInteractionTarget : undefined
+  }
+  const locateMessage = async (messageId: string, stillActive?: () => boolean): Promise<boolean> => {
+    const generation = ++locateGeneration
+    const roomId = currentRoomId()
+    const roomEpoch = roomOpenEpoch
+    const cacheEpoch = cacheOwnerEpoch()
+    const origin = locateOrigin()
+    const originInstance = origin?.closest<HTMLElement>('[role="dialog"]') ?? origin
+    // A closed dialog unmounts its content, so its concrete DOM instance is a UI
+    // cancel fence. It never replaces the server authorization check, and a
+    // successor locate or room/cache-owner change invalidates this generation.
+    const currentOwner = (): boolean => !disposed && generation === locateGeneration
+      && currentRoomId() === roomId && roomOpenEpoch === roomEpoch && cacheOwnerEpoch() === cacheEpoch
+      && (!stillActive || stillActive()) && Boolean(originInstance?.isConnected)
+    if (!currentOwner()) return false
+    const message = await api.getMessage(messageId)
+    if (!currentOwner() || message?.room_id !== roomId || message.id !== messageId
+      || message.deleted_at || message.recalled_at || !Array.isArray(message.blocks)) return false
+    mergeRoomMessage(roomId, message)
+    if (!currentOwner()) return false
+    setLocatedMessageId(messageId)
+    return revealLocatedMessage(() => messageScroll, messageId,
+      () => currentOwner() && locatedMessageId() === messageId)
+  }
+  // A room or volatile-cache owner change invalidates both the late read and the
+  // explicit keyboard landing point even when the same room/message IDs return.
+  // A room switch also drops the previous room's pending live arrival so it
+  // cannot be re-announced if the user later returns to that room.
+  let locatedRoom = currentRoomId()
+  createEffect(() => {
+    const room = currentRoomId()
+    if (room !== locatedRoom) { locatedRoom = room; setLiveArrival(undefined) }
+    cacheOwnerEpoch()
+    setLocatedMessageId('')
+  })
 
   const createRoom = async (kind: 'group' | 'channel', input: string): Promise<boolean> => {
     const scope = workspaceId()
@@ -607,6 +655,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   }
 
   onMount(() => {
+    document.addEventListener('pointerdown', rememberInteraction, true)
+    document.addEventListener('click', rememberInteraction, true)
     disposeReliableDelivery = initReliableDelivery({
       ws: wsClient,
       getPendingMap: () => pendingByTempId,
@@ -638,6 +688,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
 
   onCleanup(() => {
     disposed = true
+    document.removeEventListener('pointerdown', rememberInteraction, true)
+    document.removeEventListener('click', rememberInteraction, true)
     roomLoadGeneration += 1
     roomOpenEpoch += 1
     if (sendResetTimer !== undefined) window.clearTimeout(sendResetTimer)
@@ -765,7 +817,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                   onDraftStateChange={setCanvasDraftDirty}
                 />
 
-                <MessageTimeline messages={messages()} participant={props.participant} participantName={nameForParticipant}
+                <MessageTimeline roomId={currentRoomId()} messages={messages()} participant={props.participant} participantName={nameForParticipant}
+                  liveArrival={liveArrival}
                   editing={editing} actions={messageActions} pendingRevision={pendingRevision} locatedId={locatedMessageId}
                   loading={loadingMessages()} loadingOlder={loadingOlder()} refreshing={refreshingMessages()} canLoadOlder={canLoadOlder()} olderError={olderError()} error={historyError()}
                   onLoadOlder={() => void loadOlder()} onRefresh={() => void refreshMessages()}

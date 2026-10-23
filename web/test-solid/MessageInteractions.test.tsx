@@ -255,10 +255,172 @@ describe('Solid message actions', () => {
       input.value = 'source'; input.dispatchEvent(new Event('input', { bubbles: true })); click('搜索当前房间')
       await flushPromises(); click('定位原消息')
       await waitFor(() => !!mounted!.container.querySelector('.located-message'), 'located row')
+      await flushPromises()
+      const located = mounted.container.querySelector<HTMLElement>('.located-message')!
+      expect(located.getAttribute('aria-current')).toBe('true')
+      const focusControl = [...mounted.container.querySelectorAll<HTMLButtonElement>('button')]
+        .find((button) => button.textContent?.trim() === '聚焦已定位消息')!
+      expect(focusControl).toBeTruthy()
+      expect(document.activeElement).not.toBe(located)
+      focusControl.focus(); focusControl.click()
+      expect(document.activeElement).toBe(located)
+      located.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(document.activeElement).toBe(focusControl)
       socket.message({ type: 'edited', event: message(id, roomA.id, 'Newer located source', 2) })
       await waitFor(() => !!mounted!.container.querySelector('.located-message')?.textContent?.includes('Newer located source'), 'location survived revision merge')
     } finally { if (previous) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previous); else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView') }
   })
+  it('keeps history controls, completion and a read failure outside the non-live log with a stable retry control', async () => {
+    const newest = Array.from({ length: 100 }, (_, index) =>
+      message(String(221 + index).padStart(26, '0'), 'room-a', `Newer row ${index}`))
+    const older = Array.from({ length: 100 }, (_, index) =>
+      message(String(121 + index).padStart(26, '0'), 'room-a', `Older row ${index}`))
+    let failOlder = true
+    mockApi.listMessages.mockImplementation(async (_room: string, before?: string) => {
+      if (!before) return newest
+      if (failOlder) { failOlder = false; throw new Error('older unavailable') }
+      return older
+    })
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 100, 'head rows')
+    const log = mounted.container.querySelector<HTMLElement>('#message-log')!
+    const controls = mounted.container.querySelector<HTMLElement>('.message-history-controls')!
+    const status = mounted.container.querySelector<HTMLElement>('[data-history-status]')!
+    const announcer = mounted.container.querySelector<HTMLElement>('[data-message-announcer]')!
+    expect(log.getAttribute('aria-live')).toBe('off')
+    expect(log.contains(controls)).toBe(false)
+    expect(log.contains(status)).toBe(false)
+    expect(status.getAttribute('role')).toBe('status')
+    expect(announcer.getAttribute('role')).toBe('status')
+    const load = [...controls.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent?.trim() === '加载更早消息')!
+    load.focus(); load.click()
+    await waitFor(() => mounted!.container.querySelector('[role=alert]') !== null, 'older failure alert')
+    const alert = mounted.container.querySelector<HTMLElement>('[role=alert]')!
+    expect(alert.textContent).toContain('older unavailable')
+    expect(log.contains(alert)).toBe(false)
+    expect(document.activeElement).toBe(load)
+    expect(status.textContent).toBe('')
+    load.click()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 200, 'retried older page')
+    expect(document.activeElement).toBe(load)
+    expect(status.textContent).toContain('已加载 100 条更早消息')
+    expect(announcer.textContent).not.toContain('Older row')
+  })
+
+  it('keeps refresh focus and never announces refreshed history as new arrivals', async () => {
+    const head = Array.from({ length: 100 }, (_, index) =>
+      message(String(201 + index).padStart(26, '0'), 'room-a', `Refresh row ${index}`))
+    mockApi.listMessages.mockResolvedValue(head)
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 100, 'head rows')
+    const refresh = [...mounted.container.querySelectorAll<HTMLButtonElement>('.message-history-controls button')]
+      .find((button) => button.textContent?.trim() === '刷新当前消息')!
+    refresh.focus(); refresh.click()
+    await waitFor(() => mounted!.container.querySelector('[data-history-status]')?.textContent === '当前消息已刷新。', 'refresh completion')
+    expect(document.activeElement).toBe(refresh)
+    expect(mounted.container.querySelector('[data-message-announcer]')?.textContent).toBe('')
+    expect(mounted.container.querySelector('#message-log')?.getAttribute('aria-live')).toBe('off')
+  })
+
+  it('keeps the last page as a stable keyboard landing point instead of unmounting the focused control', async () => {
+    const head = Array.from({ length: 100 }, (_, index) =>
+      message(String(121 + index).padStart(26, '0'), 'room-a', `Recent row ${index}`))
+    const older = Array.from({ length: 100 }, (_, index) =>
+      message(String(21 + index).padStart(26, '0'), 'room-a', `Older row ${index}`))
+    const last = Array.from({ length: 20 }, (_, index) =>
+      message(String(1 + index).padStart(26, '0'), 'room-a', `Oldest row ${index}`))
+    mockApi.listMessages.mockResolvedValueOnce(head).mockResolvedValueOnce(older).mockResolvedValueOnce(last)
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 100, 'head rows')
+    const load = [...mounted.container.querySelectorAll<HTMLButtonElement>('.message-history-controls button')]
+      .find((button) => button.textContent?.trim() === '加载更早消息')!
+    load.focus(); load.click()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 200, 'first older page')
+    expect(document.activeElement).toBe(load)
+    load.click()
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 220, 'last older page')
+    expect(document.activeElement).toBe(load)
+    expect(load.textContent?.trim()).toBe('没有更早消息')
+    expect(load.getAttribute('aria-disabled')).toBe('true')
+    expect(mounted.container.querySelector('[data-history-status]')?.textContent).toContain('已加载 20 条更早消息')
+    const calls = mockApi.listMessages.mock.calls.length
+    load.click(); await flushPromises()
+    expect(mockApi.listMessages).toHaveBeenCalledTimes(calls)
+    expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it('announces the first and identical consecutive live messages without keeping body text', async () => {
+    mockApi.listMessages.mockResolvedValue([])
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.textContent?.includes('暂无消息') === true, 'initial empty history')
+    const socket = FakeWebSocket.instances[0]
+    socket.open()
+    socket.message({ type: 'message', message: message('first-live', 'room-a', 'Same preview') })
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 1, 'first live row')
+    await flushPromises()
+    const announcer = (): string => mounted!.container.querySelector<HTMLElement>('[data-message-announcer]')?.textContent ?? ''
+    expect(announcer()).toContain('新到达 1 条消息')
+    expect(announcer()).not.toContain('Same preview')
+    socket.message({ type: 'message', message: message('second-live', 'room-a', 'Same preview') })
+    await waitFor(() => mounted!.container.querySelectorAll('.message-row').length === 2, 'second identical live row')
+    await flushPromises()
+    expect(announcer()).toContain('新到达 2 条消息')
+    expect(announcer()).not.toContain('Same preview')
+    socket.message({ type: 'deleted', room_id: 'room-a', id: 'first-live' })
+    socket.message({
+      type: 'recalled',
+      message: { ...message('second-live', 'room-a', 'Same preview'), version: 2, recalled_at: '2026-05-01T12:02:00Z' },
+    })
+    await flushPromises()
+    expect(announcer()).toContain('新到达 2 条消息')
+    expect(announcer()).not.toContain('Same preview')
+    socket.message({
+      type: 'edited',
+      event: { ...message('second-live', 'room-a', 'Same preview'), version: 3, cache_unavailable: true },
+    })
+    await flushPromises()
+    expect(announcer()).not.toContain('Same preview')
+    expect(mounted.container.querySelector('#message-log')?.getAttribute('aria-live')).toBe('off')
+  })
+
+  it('cancels a late locate after a room switch instead of scrolling or focusing', async () => {
+    const original = message('late-locate-source', 'room-a', 'Late source')
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === roomA.id ? [original] : [])
+    mockApi.searchRoom.mockResolvedValue({ results: [{ score: 1, message: original }] })
+    let resolveGet!: (value: ReturnType<typeof message>) => void
+    mockApi.getMessage.mockReturnValue(new Promise((resolve) => { resolveGet = resolve }))
+    const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    const scroll = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    try {
+      mounted = mountChat()
+      await waitFor(() => mounted!.container.querySelectorAll('.room-item').length === 2, 'both rooms')
+      await waitFor(() => mounted!.container.textContent?.includes('Late source') === true, 'room A row')
+      const socket = FakeWebSocket.instances[0]; socket.open()
+      const click = (label: string): void => {
+        const node = [...document.querySelectorAll('button')].find((button) => button.textContent?.trim() === label)
+        if (!node) throw new Error(label); node.click()
+      }
+      click('搜索与 AI')
+      const input = document.querySelector<HTMLInputElement>('[aria-label="搜索当前房间"]')!
+      input.value = 'source'; input.dispatchEvent(new Event('input', { bubbles: true })); click('搜索当前房间')
+      await flushPromises(); click('定位原消息')
+      await waitFor(() => mockApi.getMessage.mock.calls.length === 1, 'late locate read')
+      ;[...mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')]
+        .find((item) => item.textContent?.includes('Room B'))!.click()
+      await waitFor(() => mounted!.container.textContent?.includes('暂无消息') === true, 'room B selection')
+      resolveGet(original)
+      await flushPromises()
+      expect(mounted.container.querySelector('.located-message')).toBeNull()
+      expect(scroll).not.toHaveBeenCalled()
+    } finally {
+      if (previous) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previous)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    }
+  })
+
   it('shows an optimistic outgoing message and settles it by the exact ACK id', async () => {
     mockApi.listMessages.mockResolvedValue([])
     mounted = mountChat()

@@ -20,6 +20,7 @@ const mockApi = vi.hoisted(() => ({
   createRoom: vi.fn(),
   listMessages: vi.fn(),
   getMessage: vi.fn(),
+  searchRoom: vi.fn(),
   recallMessage: vi.fn(),
   deleteMessage: vi.fn(),
   toggleReaction: vi.fn(),
@@ -1869,6 +1870,53 @@ describe('ChatShell collaborative Canvas integration', () => {
     expect(navigation.querySelector('[role="alert"]')?.textContent).toContain(invalid ? '128 UTF-8' : 'requires manager')
     expect(navigation.querySelector('input')?.value).toBe(invalid ? '界'.repeat(43) : 'New room')
     expect(mockApi.createRoom).toHaveBeenCalledTimes(invalid ? 0 : 1)
+  })
+
+  it('cancels a late locate after the volatile cache owner is discarded', async () => {
+    const original = message('cache-locate', roomA.id, 'Cache owner source')
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === roomA.id
+      ? [original] : [message('cache-b', roomB.id, 'Room B cached body')])
+    mockApi.searchRoom.mockResolvedValue({ results: [{ score: 1, message: original }] })
+    const pending = deferred<ReturnType<typeof message>>()
+    mockApi.getMessage.mockReturnValue(pending.promise)
+    const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    const scroll = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    try {
+      mounted = mountChat()
+      await waitFor(() => mounted!.container.querySelectorAll('.room-item').length === 2, 'both rooms')
+      const socket = FakeWebSocket.instances[0]; socket.open()
+      const roomItems = (): HTMLButtonElement[] => [...mounted!.container.querySelectorAll<HTMLButtonElement>('.room-item')]
+      roomItems().find((item) => item.textContent?.includes('Room B'))!.click()
+      await waitFor(() => mounted!.container.textContent?.includes('Room B cached body') === true, 'room B cached')
+      roomItems().find((item) => item.textContent?.includes('Room A'))!.click()
+      await waitFor(() => mounted!.container.textContent?.includes('Cache owner source') === true, 'room A source')
+      const click = (label: string): void => {
+        const button = [...document.querySelectorAll<HTMLButtonElement>('button')]
+          .find((value) => value.textContent?.trim() === label)
+        if (!button) throw new Error(label); button.click()
+      }
+      click('搜索与 AI')
+      input('[aria-label="搜索当前房间"]', 'source')
+      click('搜索当前房间')
+      await flushPromises()
+      click('定位原消息')
+      await waitFor(() => mockApi.getMessage.mock.calls.length === 1, 'in-flight locate read')
+      mockApi.listRooms.mockResolvedValue([roomA])
+      click('刷新房间')
+      await waitFor(
+        () => mounted!.container.querySelector('.delivery-cache-banner')?.getAttribute('data-cache-state') === 'lost',
+        'discarded cache owner',
+      )
+      pending.resolve(original)
+      await flushPromises()
+      expect(mounted.container.querySelector('.located-message')).toBeNull()
+      expect(scroll).not.toHaveBeenCalled()
+    } finally {
+      if (previous) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previous)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    }
   })
 
   it('drops a removed room and its history when the refreshed accessible list is empty', async () => {
