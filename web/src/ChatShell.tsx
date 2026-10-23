@@ -168,10 +168,14 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const abandonMessageCache = (): void => { wsClient.invalidateDeliveryCache() }
   const connection = createConnectionState({ subscribe: (event, callback) => wsClient.on(event, callback), retryConnection: () => wsClient.retryConnection() })
   const pendingSummary = createMemo(() => { pendingRevision(); return summarizePendingForRoom(pendingByTempId.values(), currentRoomId()) })
+  let roomOpenEpoch = 0
   const unread = createUnread({
-    participantId: props.participant.id, currentRoomId,
+    participantId: props.participant.id, owner: () => props.participant.id, workspaceId, roomEpoch: () => roomOpenEpoch,
+    currentRoomId,
     messages: () => messagesByRoom()[currentRoomId()] ?? [],
     subscribe: (event, callback) => wsClient.on(event === 'message' || event === 'open' ? event : `msg:${event}`, callback),
+    onAccessLost: (roomId, status) => handleRoomReadError(roomId,
+      new ApiError(status, null, '房间访问权限已变化，已清理该房间显示缓存。')),
   })
   let messageScroll: HTMLElement | undefined
   const {
@@ -230,6 +234,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const activateRoom = (roomId: string): void => {
     const previous = currentRoomId()
     if (previous === roomId) return
+    roomOpenEpoch += 1
     if (previous) setDraftsByRoom((current) => ({ ...current, [previous]: draft() }))
     setDraft(draftsByRoom()[roomId] ?? '')
     setCurrentRoomId(roomId)
@@ -247,11 +252,14 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       if (!Array.isArray(result) || !result.every((room) => room && typeof room.id === 'string'
         && (!scope || room.workspace_id === scope))) throw new Error('房间响应格式或工作区归属无效')
       const accessible = new Set(result.map((room) => room.id))
+      const unknown = unread.unknownTarget()
+      if (unknown && unknown.workspace === scope && !accessible.has(unknown.roomId)) unread.forgetUnknownForRoom(unknown.roomId)
       if (Object.entries(messagesByRoom()).some(([id, rows]) => rows.length > 0 && !accessible.has(id))) abandonMessageCache()
       setMessagesByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => accessible.has(id))))
       setDraftsByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => accessible.has(id))))
       if (currentRoomId() && !accessible.has(currentRoomId())) {
         resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
+        roomOpenEpoch += 1
         setCurrentRoomId(''); setDraft(''); setOnline([])
       }
       setRooms(result)
@@ -265,6 +273,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
         if (reason instanceof ApiError && (reason.status === 403 || reason.status === 404)) {
           abandonMessageCache()
           resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
+          roomOpenEpoch += 1
           setCurrentRoomId(''); setDraft(''); setDraftsByRoom({}); setRooms([])
           setMessagesByRoom({}); setParticipantNames({}); setOnline([])
         }
@@ -287,6 +296,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     if (id !== workspaceId()) {
       if (Object.values(messagesByRoom()).some((rows) => rows.length > 0)) abandonMessageCache()
       resetHistory()
+      roomOpenEpoch += 1
       setCurrentRoomId('')
       setDraft('')
       setDraftsByRoom({})
@@ -388,14 +398,21 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   }
 
   const handleRoomReadError = (roomId: string, reason: unknown): void => {
-    setError(reason instanceof Error ? reason.message : '消息加载失败')
+    // A late failure for a room the user already left must still clear that
+    // room's cache, but must not repaint an unrelated current room's alert.
+    if (currentRoomId() === roomId) setError(reason instanceof Error ? reason.message : '消息加载失败')
     const status = Number((reason as { status?: unknown } | null)?.status)
     if (![401, 403, 404].includes(status)) return
     abandonMessageCache()
     setMessagesByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
     setDraftsByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
     setRooms((current) => current.filter((room) => room.id !== roomId))
-    if (currentRoomId() === roomId) { resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear(); setCurrentRoomId(''); setDraft(''); setThreadId(''); setOnline([]) }
+    unread.forgetUnknownForRoom(roomId)
+    if (currentRoomId() === roomId) {
+      resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
+      roomOpenEpoch += 1
+      setCurrentRoomId(''); setDraft(''); setThreadId(''); setOnline([])
+    }
     if (status === 401) void props.onLogout()
   }
   const hasUnsavedChanges = (): boolean => canvasDraftDirty()
@@ -622,6 +639,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   onCleanup(() => {
     disposed = true
     roomLoadGeneration += 1
+    roomOpenEpoch += 1
     if (sendResetTimer !== undefined) window.clearTimeout(sendResetTimer)
     for (const off of unsubscribe) off()
     disposeReliableDelivery?.()
@@ -680,13 +698,52 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
             if (wsClient.initializeDeliveryCache() && currentRoomId()) void loadMessages(currentRoomId())
           }} />
           <Show when={error() && !selectedRoom()}><IrisAlert tone="danger" class="inline-alert">{error()}</IrisAlert></Show>
+          <Show when={unread.unknownTarget()} keyed>
+            {(target) => (
+              <div class="inline-alert unread-action-feedback" role="status" data-testid="mark-unread-unknown">
+                <span>
+                  标记未读结果未确认；原目标消息 {target.messageId}（{rooms().find((room) => room.id === target.roomId)?.name ?? target.roomId}）已保留，不会自动重试。
+                  重试可能覆盖之后的阅读进度；停止跟踪不会撤销可能已提交的服务器更改。
+                </span>
+                <Show when={unread.unknownRetryState().available}
+                  fallback={<span data-testid="mark-unread-retry-unavailable">{unread.unknownRetryState().reason}</span>}>
+                  <IrisButton
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="mark-unread-retry"
+                    disabled={unread.markingUnread()}
+                    onClick={() => void unread.retryMarkUnread()}
+                  >{unread.markingUnread() ? '重试中…' : '手动重试原目标'}</IrisButton>
+                </Show>
+                <IrisButton
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="mark-unread-stop"
+                  disabled={unread.markingUnread()}
+                  onClick={() => void unread.stopTrackingUnknown()}
+                >停止本地跟踪并刷新</IrisButton>
+              </div>
+            )}
+          </Show>
           <Show when={selectedRoom()} fallback={<div class="empty-state">选择一个房间开始聊天</div>}>
             {(room) => (
               <>
                 <ConversationHeader room={room()} participantId={props.participant.id} onLocate={locateMessage} onAccessLost={handleRoomReadError}
                   subscribe={(event, callback) => wsClient.on(event === 'open' ? event : `msg:${event}`, callback)}
-                  readDisabled={unread.reading() || !unread.latestServerMessage()} onRead={() => void unread.markRead()}
+                  readDisabled={unread.reading() || unread.markingUnread()
+                    || unread.unknownTarget()?.roomId === currentRoomId() || !unread.latestServerMessage()}
+                  onRead={() => void unread.markRead()}
                   readNotice={unread.notice()} readError={unread.error()} />
+
+                <Show when={unread.actionNotice()} keyed>
+                  {(feedback) => (
+                    <Show when={feedback.roomId === currentRoomId()}>
+                      <p class="inline-alert unread-action-feedback" role="status">{feedback.text}</p>
+                    </Show>
+                  )}
+                </Show>
 
                 <Show when={error()}>
                   <IrisAlert tone="danger" class="inline-alert">{error()}</IrisAlert>
@@ -714,6 +771,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                   onLoadOlder={() => void loadOlder()} onRefresh={() => void refreshMessages()}
                   onScrollElement={(element, previous) => { if (element || messageScroll === previous) messageScroll = element }}
                   replyParent={replyParent} onReply={beginReply} onThread={openThread} onViewParticipant={viewParticipant}
+                  onMarkUnread={(message) => void unread.markUnread(message)} markUnreadBusy={unread.markingUnread}
                   onRetry={(id) => { retryPendingMessage(id) }} />
 
                 <AttachmentQueueView queue={attachmentQueue} disabled={!workspaceId() || !currentRoomId()} />

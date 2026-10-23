@@ -1,6 +1,7 @@
 import { For, Show, type Accessor, type JSX } from 'solid-js'
 import { IrisAlert, IrisAvatar, IrisButton } from '@iris-ui-kit/solid'
 import type { Message, Participant, ReactionSummary } from './api'
+import { isUlid } from './core/api/validation'
 import { MessageBlocks } from './features/messaging/MessageBlocks'
 import {
   editableMessageText,
@@ -37,6 +38,8 @@ export interface MessageRowProps {
   onRecall: (message: Message) => void
   onDelete: (message: Message) => void
   onBeginReply: (message: Message) => void
+  onMarkUnread: (message: Message) => void
+  markUnreadBusy: Accessor<boolean>
   onOpenThread?: (message: Message) => void
   onViewParticipant?: (id: string, returnFocus?: HTMLElement) => void
   located?: boolean
@@ -125,6 +128,17 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
                     aria-label={`回复消息 ${message().id}`}
                     onClick={() => props.onBeginReply(message())}
                   >回复</IrisButton>
+                  <Show when={isUlid(message().id)}>
+                    <IrisButton
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="message-mark-unread"
+                      aria-label={`从消息 ${message().id} 起标记未读`}
+                      disabled={props.markUnreadBusy()}
+                      onClick={() => props.onMarkUnread(message())}
+                    >标记未读</IrisButton>
+                  </Show>
                   <Show when={props.onOpenThread}><IrisButton type="button" variant="ghost" size="sm" aria-label={`查看线程 ${message().id}`}
                     onClick={() => props.onOpenThread?.(message())}>查看线程</IrisButton></Show>
                 </div>

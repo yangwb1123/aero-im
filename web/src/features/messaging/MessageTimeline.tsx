@@ -24,6 +24,8 @@ interface MessageTimelineProps {
   onScrollElement: (element: HTMLElement | undefined, previous?: HTMLElement) => void
   replyParent: (message: Message) => Message | undefined
   onReply: (message: Message) => void
+  onMarkUnread: (message: Message) => void
+  markUnreadBusy: Accessor<boolean>
   onThread: (message: Message) => void
   onViewParticipant: (id: string, returnFocus?: HTMLElement) => void
   onRetry: (clientMessageId: string) => void
@@ -64,6 +66,7 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
           clientMessageId={() => message.client_message_id} replyParent={props.replyParent}
           onBeginEdit={props.editing.beginMessageEdit} onRecall={(target) => void props.actions.recallMessage(target)}
           onDelete={(target) => void props.actions.deleteMessage(target)} onBeginReply={props.onReply}
+          onMarkUnread={props.onMarkUnread} markUnreadBusy={props.markUnreadBusy}
           onOpenThread={props.onThread} onViewParticipant={props.onViewParticipant} located={message.id === props.locatedId()}
           onToggleReaction={(target, emoji) => void props.actions.toggleReaction(target, emoji)} onRetryDelivery={props.onRetry}
           onEditDraftChange={props.editing.setEditDraft} onEditSubmit={(event, target) => void props.editing.saveMessageEdit(event, target)}

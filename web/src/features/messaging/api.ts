@@ -10,6 +10,18 @@ export const messagingApi = {
   markRead(roomId: string, messageId: string): Promise<{ room_id: string; participant_id: string; last_read_message_id: string }> {
     return request('POST', `/api/rooms/${encodeURIComponent(roomId)}/read`, { body: { last_message_id: messageId } })
   },
+  /** Roll the business read cursor back to just before a natural server message. */
+  markUnread(messageId: string): Promise<{ ok: true; room_id: string; last_read_message_id: string | null }> {
+    return request('POST', `/api/messages/${encodeURIComponent(messageId)}/mark-unread`)
+  },
+  /**
+   * Read-only canonical room-access recheck for a stale 401/403. The endpoint
+   * reuses `assert_room_access`; it does not touch delivery cursors, ACKs, or
+   * the business read receipt.
+   */
+  roomAccess(roomId: string): Promise<{ count: number }> {
+    return request('GET', `/api/rooms/${encodeURIComponent(roomId)}/online/count`)
+  },
   uploadBlob(roomId: string, file: File, signal?: AbortSignal): Promise<UploadedBlob> {
     const body = new FormData()
     body.append('file', file, file.name)

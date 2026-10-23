@@ -16,6 +16,8 @@ const mockApi = vi.hoisted(() => ({
   searchRoom: vi.fn(),
   recallMessage: vi.fn(),
   deleteMessage: vi.fn(),
+  markUnread: vi.fn(),
+  roomAccess: vi.fn(),
   toggleReaction: vi.fn(),
   reactionsBatch: vi.fn(),
   editMessage: vi.fn(),
@@ -88,6 +90,8 @@ class FakeWebSocket {
 const participant = { id: 'participant-1', display_name: 'Ari' }
 const roomA = { id: 'room-a', name: 'Room A', kind: 'group' }
 const roomB = { id: 'room-b', name: 'Room B', kind: 'channel' }
+
+const ulid = (suffix: string): string => suffix.padStart(26, '0')
 
 function message(id: string, roomId: string, text: string, version = 1, senderId = participant.id) {
   return {
@@ -177,6 +181,8 @@ describe('Solid message actions', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mockApi.markUnread.mockReset()
+    mockApi.roomAccess.mockReset()
     previousWebSocket = globalThis.WebSocket
     previousConfirm = window.confirm
     previousLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -196,6 +202,8 @@ describe('Solid message actions', () => {
     mockApi.getMessage.mockResolvedValue(message('message-1', 'room-a', 'Fresh server version', 2))
     mockApi.recallMessage.mockResolvedValue(message('message-1', 'room-a', 'Recalled'))
     mockApi.deleteMessage.mockResolvedValue(undefined)
+    mockApi.markUnread.mockResolvedValue({ ok: true, room_id: roomA.id, last_read_message_id: null })
+    mockApi.roomAccess.mockResolvedValue({ count: 0 })
     mockApi.toggleReaction.mockResolvedValue({ message_id: 'message-1', emoji: '👍', op: 'add' })
     mockApi.reactionsBatch.mockResolvedValue({})
     mockApi.editMessage.mockImplementation(async (
@@ -750,5 +758,181 @@ describe('Solid message actions', () => {
     mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'confirmed room switch')
     expect(mounted.container.querySelector('.message-edit-form')).toBeNull()
+  })
+
+  it('offers mark-unread only on natural live server messages and submits the selected id after confirmation', async () => {
+    const firstMessage = { ...message(ulid('1'), 'room-a', 'First live'), created_at: '2026-05-01T12:00:00Z' }
+    const secondMessage = { ...message(ulid('2'), 'room-a', 'Second live'), created_at: '2026-05-01T12:01:00Z' }
+    const deleted = { ...message(ulid('3'), 'room-a', 'Deleted'), deleted_at: '2026-05-01T12:02:00Z' }
+    const legacy = { ...message('legacy-message-id', 'room-a', 'Legacy'), created_at: '2026-05-01T12:03:00Z' }
+    mockApi.listMessages.mockResolvedValue([firstMessage, secondMessage, deleted, legacy])
+    mockApi.markUnread.mockResolvedValue({ ok: true, room_id: 'room-a', last_read_message_id: firstMessage.id })
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.textContent?.includes('Second live') === true, 'history')
+    expect(mounted.container.querySelector(`[aria-label="从消息 ${deleted.id} 起标记未读"]`)).toBeNull()
+    expect(mounted.container.querySelector('[aria-label="从消息 legacy-message-id 起标记未读"]')).toBeNull()
+    const button = mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${secondMessage.id} 起标记未读"]`)
+    expect(button).not.toBeNull()
+    window.confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const summariesBefore = mockApi.unreadSummary.mock.calls.length
+    button!.click()
+    expect(mockApi.markUnread).not.toHaveBeenCalled()
+    button!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'mark unread request')
+    expect(mockApi.markUnread).toHaveBeenCalledWith(secondMessage.id)
+    await waitFor(() => mounted!.container.textContent?.includes('已从该消息起标记未读') === true, 'mark unread confirmed')
+    expect(mockApi.unreadSummary.mock.calls.length).toBeGreaterThan(summariesBefore)
+  })
+
+  it('does not offer mark-unread for an optimistic send awaiting ACK', async () => {
+    mockApi.listMessages.mockResolvedValue([])
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector('.composer') !== null, 'composer')
+    const composer = mounted.container.querySelector<HTMLFormElement>('.composer')!
+    setInput(composer.querySelector<HTMLTextAreaElement>('textarea')!, 'Pending only')
+    composer.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await waitFor(() => mounted!.container.querySelector('.message-delivery-status') !== null, 'pending row')
+    expect(mounted.container.querySelector('[data-testid="message-mark-unread"]')).toBeNull()
+  })
+
+  it('keeps the original unread target across a room ABA and exposes only a manual retry', async () => {
+    const target = { ...message(ulid('1'), 'room-a', 'Rollback from here'), created_at: '2026-05-01T12:00:00Z' }
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === 'room-a' ? [target] : [])
+    let rejectRequest!: (reason: unknown) => void
+    mockApi.markUnread.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRequest = reject }))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'target row')
+    const confirm = vi.fn(() => true)
+    window.confirm = confirm
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
+    const summariesBefore = mockApi.unreadSummary.mock.calls.length
+    mockApi.markUnread.mockResolvedValueOnce({ ok: true, room_id: 'room-a', last_read_message_id: null })
+    rejectRequest(Object.assign(new Error('response lost'), { status: 0 }))
+    await waitFor(() => mockApi.unreadSummary.mock.calls.length > summariesBefore, 'uncertain projection refresh')
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-unknown"]') !== null, 'cross-room unknown banner')
+    expect(mounted.container.querySelector('[data-testid="mark-unread-retry"]')).toBeNull()
+    expect(mounted.container.querySelector('[data-testid="mark-unread-stop"]')).not.toBeNull()
+    expect(mounted.container.textContent).toContain('原目标不在当前房间')
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-retry"]') !== null, 'fixed target retry')
+    expect(mounted.container.textContent).toContain('不会自动重试')
+    const callsBeforeRetry = mockApi.markUnread.mock.calls.length
+    mounted.container.querySelector<HTMLButtonElement>('[data-testid="mark-unread-retry"]')!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === callsBeforeRetry + 1, 'manual retry')
+    expect(mockApi.markUnread.mock.calls.at(-1)).toEqual([target.id])
+    expect(String(confirm.mock.calls.at(-1)?.[0])).toContain('覆盖之后的阅读进度')
+    await waitFor(() => mounted!.container.textContent?.includes('已从该消息起标记未读') === true, 'retry success')
+  })
+
+  it('clears the affected room when mark-unread proves access was revoked even after room ABA', async () => {
+    const target = { ...message(ulid('1'), 'room-a', 'Revoked source'), created_at: '2026-05-01T12:00:00Z' }
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === 'room-a' ? [target] : [])
+    let rejectRequest!: (reason: unknown) => void
+    mockApi.markUnread.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRequest = reject }))
+    mockApi.roomAccess.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'target row')
+    window.confirm = vi.fn(() => true)
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
+    rejectRequest(Object.assign(new Error('forbidden'), { status: 403 }))
+    await waitFor(() => mockApi.roomAccess.mock.calls.length === 1, 'fresh access recheck')
+    await waitFor(() => [...mounted!.container.querySelectorAll('.room-item')].every((element) => !element.textContent?.includes('Room A')), 'revoked room cleared')
+    expect(mounted.container.querySelector('h1')?.textContent).toContain('Room B')
+    expect(mounted.container.querySelector('[data-testid="mark-unread-unknown"]')).toBeNull()
+    expect(mounted.container.textContent).not.toContain('房间访问权限已变化')
+  })
+
+  it('does not clear a re-authorized room on a late forbidden unread result', async () => {
+    const target = { ...message(ulid('1'), 'room-a', 'Late forbidden source'), created_at: '2026-05-01T12:00:00Z' }
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === 'room-a' ? [target] : [])
+    let rejectRequest!: (reason: unknown) => void
+    mockApi.markUnread.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRequest = reject }))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'target row')
+    window.confirm = vi.fn(() => true)
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room A') === true, 'Room A again')
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'reloaded target row')
+    rejectRequest(Object.assign(new Error('forbidden'), { status: 403 }))
+    await waitFor(() => mockApi.roomAccess.mock.calls.length === 1, 'fresh access recheck')
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room A') === true, 'Room A remains')
+    await flushPromises()
+    expect(mounted.container.querySelector('h1')?.textContent).toContain('Room A')
+    expect([...mounted.container.querySelectorAll('.room-item')].some((element) => element.textContent?.includes('Room A'))).toBe(true)
+    expect(mounted.container.querySelector('[data-testid="mark-unread-unknown"]')).toBeNull()
+    expect(mounted.container.textContent).not.toContain('房间访问权限已变化')
+  })
+
+  it('blocks retry after the fixed target becomes terminal and can stop tracking from another room', async () => {
+    const target = { ...message(ulid('1'), 'room-a', 'Will be recalled'), created_at: '2026-05-01T12:00:00Z' }
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === 'room-a' ? [target] : [])
+    mockApi.markUnread.mockRejectedValueOnce(Object.assign(new Error('response lost'), { status: 500 }))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'target row')
+    window.confirm = vi.fn(() => true)
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-unknown"]') !== null, 'unknown banner')
+    const socket = FakeWebSocket.instances[0]
+    socket.open()
+    socket.message({ type: 'recalled', message: { ...target, version: 2, recalled_at: '2026-05-01T12:05:00Z' } })
+    await waitFor(() => mounted!.container.textContent?.includes('已删除、撤回或不可用') === true, 'terminal target reason')
+    expect(mounted.container.querySelector('[data-testid="mark-unread-retry"]')).toBeNull()
+    const callsBeforeStop = mockApi.markUnread.mock.calls.length
+    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
+    expect(mounted.container.querySelector('[data-testid="mark-unread-unknown"]')).not.toBeNull()
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    window.confirm = confirm
+    const summariesBeforeStop = mockApi.unreadSummary.mock.calls.length
+    mounted.container.querySelector<HTMLButtonElement>('[data-testid="mark-unread-stop"]')!.click()
+    expect(mounted.container.querySelector('[data-testid="mark-unread-unknown"]')).not.toBeNull()
+    mounted.container.querySelector<HTMLButtonElement>('[data-testid="mark-unread-stop"]')!.click()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-unknown"]') === null, 'tracking stopped')
+    expect(mockApi.markUnread.mock.calls.length).toBe(callsBeforeStop)
+    expect(mockApi.unreadSummary.mock.calls.length).toBeGreaterThan(summariesBeforeStop)
+    expect(String(confirm.mock.calls.at(-1)?.[0])).toContain('不会撤销')
+  })
+
+  it('drops an unknown target when the original room leaves the accessible list', async () => {
+    const target = { ...message(ulid('1'), 'room-a', 'Room will vanish'), created_at: '2026-05-01T12:00:00Z' }
+    const roomBTarget = { ...message(ulid('9'), 'room-b', 'Room B still usable'), created_at: '2026-05-01T12:01:00Z' }
+    mockApi.listRooms.mockResolvedValue([roomA, roomB])
+    mockApi.listMessages.mockImplementation(async (roomId: string) => roomId === 'room-a' ? [target] : [roomBTarget])
+    mockApi.markUnread.mockRejectedValueOnce(Object.assign(new Error('response lost'), { status: 500 }))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'target row')
+    window.confirm = vi.fn(() => true)
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-unknown"]') !== null, 'unknown banner')
+    const callsBeforeRefresh = mockApi.markUnread.mock.calls.length
+    mockApi.listRooms.mockResolvedValue([roomB])
+    const refresh = [...mounted.container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === '刷新房间')
+    expect(refresh).toBeDefined()
+    refresh!.click()
+    await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-unknown"]') === null, 'unknown cleared with lost room')
+    expect([...mounted.container.querySelectorAll('.room-item')].some((element) => element.textContent?.includes('Room A'))).toBe(false)
+    expect(mockApi.markUnread.mock.calls.length).toBe(callsBeforeRefresh)
+    // The cleared target must no longer block a different room's real action.
+    mounted.container.querySelector<HTMLButtonElement>('.room-item')!.click()
+    await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
+    await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${roomBTarget.id} 起标记未读"]`) !== null, 'Room B target')
+    mockApi.markUnread.mockResolvedValueOnce({ ok: true, room_id: 'room-b', last_read_message_id: null })
+    mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${roomBTarget.id} 起标记未读"]`)!.click()
+    await waitFor(() => mockApi.markUnread.mock.calls.length === callsBeforeRefresh + 1, 'Room B action not blocked')
+    expect(mockApi.markUnread.mock.calls.at(-1)).toEqual([roomBTarget.id])
   })
 })
