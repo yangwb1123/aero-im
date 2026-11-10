@@ -51,7 +51,7 @@ function SnaplinkAuthScreen(props: { onLocal: () => void }): JSX.Element {
             <div class="brand-mark">A</div>
             <div>
               <h1>Aero IM</h1>
-              <p>AI-native messaging · SolidJS + Iris UI</p>
+              <p>团队沟通与 AI 协作</p>
             </div>
           </div>
 
@@ -115,7 +115,7 @@ function AuthScreen(props: { onSuccess: (session: SessionResponse) => void; onSn
           <div class="brand-mark">A</div>
           <div>
             <h1>Aero IM</h1>
-            <p>AI-native messaging · SolidJS + Iris UI</p>
+            <p>团队沟通与 AI 协作</p>
           </div>
         </div>
 

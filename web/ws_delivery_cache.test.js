@@ -245,6 +245,78 @@ test('a transport failure during explicit storage recovery returns to blocked wi
   });
 });
 
+for (const rejection of ['missing capability', 'invalid cache scope', 'delivery_cache_rejected', 'delivery_cache_limit']) {
+  test(`explicit storage recovery stops after ${rejection}, including asynchronous close and retry timers`, t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    return fixture(({ client, socket, sockets, storage }) => {
+      welcome(socket); session(socket); scope(socket); message(socket); ready(socket);
+      const binding = client._deliveryCache;
+      const identity = [binding.id, binding.session, binding.operation, binding.credential];
+      const ledger = structuredClone(client._deliveryLedger.entries());
+      const persisted = [...storage.values];
+      storage.fail = true; message(socket, 2); socket.finishClose(); storage.fail = false;
+      assert.equal(client.retryDeliveryCacheStorage(), true);
+      assert.equal(client.retryDeliveryCacheStorage(), false);
+      const recovery = sockets.at(-1); recovery.handlers.open();
+      let state; let accepted = 0;
+      client.on('cache_state', value => { state = value; });
+      client.on('accepted_ready', () => { accepted += 1; });
+      if (rejection === 'missing capability') welcome(recovery, false);
+      else {
+        welcome(recovery); session(recovery);
+        assert.deepEqual(recovery.frames.at(-1), { type: 'delivery_cache_resume', cache_id: CACHE, credential: identity[3] });
+        if (rejection === 'invalid cache scope') scope(recovery, 'invalid-cache');
+        else recovery.emit({ type: 'error', code: rejection });
+      }
+      assert.equal(state, rejection === 'delivery_cache_limit' ? 'limit' : 'blocked');
+      assert.equal(client._deliveryCache.storageBlocked, false, 'negotiation rejection is not storage failure');
+      assert.equal(client._deliveryCache.storageRetrying, false);
+      assert.equal(recovery.readyState, 2); assert.deepEqual(recovery.closes, [4002]);
+      assert.equal(client.ws, recovery, 'keep original socket until its asynchronous close');
+      const sent = recovery.frames.length;
+      message(recovery, 999); ready(recovery); client._flushDeliveryAcks();
+      assert.equal(client.sendMessage('room', [], null, 'original-uuid'), false);
+      assert.equal(recovery.frames.length, sent); assert.equal(accepted, 0);
+      assert.equal(client.retryDeliveryCacheStorage(), false);
+      assert.equal(client.retryConnection(), false);
+      // The native close completion is a later task, independent of reject().
+      setTimeout(() => recovery.finishClose(), 5);
+      t.mock.timers.tick(4); assert.equal(client.ws, recovery); assert.equal(sockets.length, 2);
+      t.mock.timers.tick(1); assert.equal(client.ws, null);
+      t.mock.timers.tick(1000);
+      assert.equal(sockets.length, 2, 'a single explicit attempt must not create a third socket');
+      t.mock.timers.tick(120000); assert.equal(sockets.length, 2); assert.equal(client._reconnectTimer, null);
+      assert.equal(client.retryConnection(), false); assert.equal(client.isAcceptedReady(), false);
+      assert.equal(client.initializeDeliveryCache(), false, 'do not replace the original body owner');
+      assert.equal(client._deliveryCache, binding);
+      assert.deepEqual([binding.id, binding.session, binding.operation, binding.credential], identity);
+      assert.deepEqual(client._deliveryLedger.entries(), ledger); assert.deepEqual([...storage.values], persisted);
+      assert.deepEqual(acks(recovery), []); assert.equal(state, rejection === 'delivery_cache_limit' ? 'limit' : 'blocked');
+    });
+  });
+}
+
+test('successful explicit storage recovery restores ordinary automatic reconnect on the same cache', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  return fixture(({ client, socket, sockets, storage }) => {
+    welcome(socket); session(socket); scope(socket); message(socket); ready(socket);
+    const credential = client._deliveryCache.credential;
+    storage.fail = true; message(socket, 2); socket.finishClose(); storage.fail = false;
+    assert.equal(client.retryDeliveryCacheStorage(), true);
+    const recovery = sockets.at(-1); recovery.handlers.open();
+    welcome(recovery); session(recovery); scope(recovery); message(recovery, 2); ready(recovery);
+    assert.equal(client.isAcceptedReady(), true); assert.equal(client._deliveryCache.storageRetrying, false);
+    setTimeout(() => recovery.finishClose(), 5); t.mock.timers.tick(5);
+    t.mock.timers.tick(1000); assert.equal(sockets.length, 3);
+    const ordinary = sockets.at(-1); ordinary.handlers.open(); welcome(ordinary); session(ordinary);
+    assert.deepEqual(ordinary.frames.at(-1), { type: 'delivery_cache_resume', cache_id: CACHE, credential });
+    scope(ordinary); message(ordinary, 3);
+    assert.equal(client.sendMessage('room', [], null, 'original-uuid'), false); assert.deepEqual(acks(ordinary), []);
+    ready(ordinary); assert.equal(client.sendMessage('room', [], null, 'original-uuid'), true);
+    assert.equal(ordinary.frames.at(-1).client_message_id, 'original-uuid');
+  });
+});
+
 for (const callback of ['close', 'status', 'resuming', 'ready']) {
   test(`body loss from a synchronous ${callback} callback wins over storage recovery and late status/accepted-ready`, () => fixture(({ client, socket, sockets, storage }) => {
     welcome(socket); session(socket); scope(socket); message(socket); ready(socket);

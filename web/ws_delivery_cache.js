@@ -20,6 +20,10 @@ function sendControl(client, frame) {
   try { client.ws.send(JSON.stringify(frame)); return true; } catch { return false; }
 }
 function reject(client, state = 'blocked') {
+  // An explicit storage retry grants one connection attempt, not permission to
+  // enter ordinary backoff when negotiation rejects it. Freeze before callbacks
+  // or native async close, while retaining the rejection/quota classification.
+  if (client._deliveryCache.storageRetrying) client.closedByUser = true;
   client._deliveryCache.storageBlocked = false;
   client._deliveryCache.storageRetrying = false;
   invalidateDeliveryScope(client);

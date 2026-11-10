@@ -52,7 +52,7 @@ async def choose_workspace(page, workspace, name):
     await initialize_if_lost(page)
 
 
-async def exercise(base, directory, chrome):
+async def exercise(base, directory, chrome, *, initial_replay_only=False):
     processes, pages = [], []
     nonce = secrets.token_hex(5)
     try:
@@ -88,6 +88,9 @@ async def exercise(base, directory, chrome):
         actor = await a.evaluate('localStorage.getItem("aero_pid")')
         room = await a.evaluate('''(async()=>{const response=await fetch('/api/rooms?workspace_id=''' + workspace + '''',{headers:{Authorization:'Bearer '+localStorage.getItem('aero_token')}});return (await response.json()).find(el=>el.name===''' + json.dumps(name) + ''').id;})()''')
         original = await scope(a); await reached(directory, actor, room, original, 1)
+        if initial_replay_only:
+            from im_initial_replay_recovery import exercise_initial_replay_recovery
+            return await exercise_initial_replay_recovery(a, directory, actor, room, original, nonce, scope=scope, reached=reached)
         # Observe only ordinals on future real native sockets, never credentials.
         await a.evaluate('''(() => {window.__cacheReplay=[];const Native=window.WebSocket;window.WebSocket=class extends Native{constructor(...args){super(...args);this.addEventListener('message',e=>{let f;try{f=JSON.parse(e.data)}catch{return}if(f.type==='message'&&f.seq==null&&f.message?.room_id===''' + json.dumps(room) + '''){window.__cacheReplay.push(f.delivery_ordinal);if(window.__cacheReplay.length>1024)throw Error('replay evidence bound')}})}}})()''')
         auth = await a.evaluate('Object.fromEntries(["aero_token","aero_refresh","aero_pid"].map(key=>[key,localStorage.getItem(key)]))')
@@ -171,13 +174,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-image', default='pgvector/pgvector:pg17'); parser.add_argument('--redis-image', default='redis:7-alpine')
     parser.add_argument('--chrome', default='/usr/bin/google-chrome'); parser.add_argument('--evidence-dir', type=Path)
+    parser.add_argument('--initial-replay-only', action='store_true', help='Cancel one real initial resume query and verify same-cache recovery')
     args = parser.parse_args()
     if args.evidence_dir: args.evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     storage = contextlib.nullcontext(args.evidence_dir.resolve()) if args.evidence_dir else tempfile.TemporaryDirectory(prefix='aero-cache-chrome-')
     with storage as tmp:
         directory = Path(tmp)
         with isolated_backend(directory, pg_image=args.pg_image, redis_image=args.redis_image) as base:
-            print(json.dumps(asyncio.run(exercise(base, directory, args.chrome))))
+            print(json.dumps(asyncio.run(exercise(base, directory, args.chrome, initial_replay_only=args.initial_replay_only))))
 
 
 if __name__ == '__main__': main()

@@ -163,15 +163,20 @@ pub(super) async fn run_socket(
     // Reconnect backfill (ROADMAP 方向五): replay everything the client missed
     // while Hub traffic waits in `live_rx`. The outgoing task drains `tx` so
     // replay applies real back-pressure, and the live forwarder is created only
-    // after the barrier is queued. Best-effort: failures never abort the conn.
+    // after the barrier is queued. A failed cursor replay retires this socket:
+    // continuing would leave cache clients OPEN without accepted-ready forever.
     if let Some(scope) = cursor_mode {
         // Resume every effective room from its persisted delivery cursor. A room
         // without one receives only a bounded newest-history seed.
         // Cursor ACKs are only valid for messages the application applied.
         // Summary-only replay intentionally stays a legacy presentation mode;
         // cursor v2 always sends the full ordered message pages.
-        if let Some(prepared) = backfill_from_cursors(&state, pid, &tx, &close, false, scope).await
-        {
+        let prepared = tokio::select! {
+            biased;
+            () = close.cancelled() => None,
+            result = backfill_from_cursors(&state, pid, &tx, &close, false, scope) => result,
+        };
+        let initialized = if let Some(prepared) = prepared {
             // Reserve first, then compare every immutable replay-start stamp.
             // An earlier room may have changed while later rooms were replayed.
             let queued = tokio::select! {
@@ -197,6 +202,13 @@ pub(super) async fn run_socket(
                     .collect();
                 delivery.accept_initial(&prepared.rooms, certificates);
             }
+            queued
+        } else {
+            false
+        };
+        if !initialized {
+            warn!(%pid, "initial delivery replay incomplete; retiring socket for retry");
+            retire_incomplete_replay(&tx, &close).await;
         }
     } else if let Some(cursor) = since.filter(|_| !close.is_cancelled()) {
         backfill_since(&state, pid, cursor, &tx, &close, summarize).await;
@@ -205,7 +217,7 @@ pub(super) async fn run_socket(
     // Hub frame, providing a strict FIFO boundary even when a live event arrived
     // during the database replay. Legacy/no-cursor clients get the same ordering
     // guarantee after their optional `since` backfill.
-    let live_forwarder = {
+    let live_forwarder = (!close.is_cancelled()).then(|| {
         let tx = tx.clone();
         let close = close.clone();
         let live_gate = live_gate.clone();
@@ -222,9 +234,9 @@ pub(super) async fn run_socket(
                 }
             }
         })
-    };
+    });
     let mut call_generations = HashMap::new();
-    loop {
+    while !close.is_cancelled() {
         tokio::select! {
             biased;
             // The Hub asked us to drop this connection (laggy / evicted).
@@ -293,10 +305,41 @@ pub(super) async fn run_socket(
         session_watchdog.abort();
     }
     expiry.abort();
-    live_forwarder.abort();
+    if let Some(live_forwarder) = live_forwarder {
+        live_forwarder.abort();
+    }
     outgoing.abort();
     info!(%pid, "ws closed");
 }
+
+/// Retire an incomplete initial replay without certifying a partial prefix.
+/// The normal writer flushes this server-owned retryable Close before cancelling
+/// the connection. Do not cancel early and discard that Close, or wait forever
+/// on a full queue/stalled sink. The caller still owns the common Hub/task cleanup.
+async fn retire_incomplete_replay(tx: &mpsc::Sender<Message>, close: &CancellationToken) {
+    let drain = async {
+        if tx
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1011,
+                reason: "initial delivery replay incomplete".into(),
+            })))
+            .await
+            .is_ok()
+        {
+            close.cancelled().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = close.cancelled() => {},
+        _ = tokio::time::timeout(SERVER_SHUTDOWN_CLOSE_TIMEOUT, drain) => {},
+    }
+    close.cancel();
+}
+
+#[cfg(test)]
+#[path = "socket_tests.rs"]
+mod tests;
 
 /// Converge only the durable call incarnations owned by this WebSocket.
 ///

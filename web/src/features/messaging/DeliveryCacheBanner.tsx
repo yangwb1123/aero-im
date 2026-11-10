@@ -2,7 +2,7 @@ import { Show, type JSX } from 'solid-js'
 
 /** Status only; transport/cache ownership stays with the one original WsClient. */
 export function DeliveryCacheBanner(props: { state: string; onInitialize: () => void; onRetryStorage: () => void }): JSX.Element {
-  return <div class="delivery-cache-banner" role="status" data-cache-state={props.state}>
+  return <div class="delivery-cache-banner" role="status" data-cache-state={props.state} hidden={props.state === 'ready'}>
     <Show when={props.state === 'lost'} fallback={<>
       本页消息缓存是易失的；新实例从最近 50 条起步，旧历史可翻页，并非完整恢复。
       <Show when={props.state === 'storage_blocked'}>

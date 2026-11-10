@@ -34,6 +34,7 @@ import { isUlid } from './core/api/validation'
 import { MessageComposer } from './features/messaging/MessageComposer'
 import { readScopePreference, saveScopePreference } from './core/cache/scope_preference'
 import { ConversationHeader } from './features/messaging/ConversationHeader'
+import { ConversationWelcome } from './features/messaging/ConversationWelcome'
 import { ThreadPanel } from './features/threads/ThreadPanel'
 import { NotificationPanel } from './features/notifications/NotificationPanel'
 import { NotificationPreferencesPanel } from './features/notifications/NotificationPreferencesPanel'
@@ -717,7 +718,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
           <div class="brand-mark">A</div>
           <div>
             <strong>Aero IM</strong>
-            <span>SolidJS / Iris UI</span>
+            <span>团队沟通与 AI 协作</span>
           </div>
         </div>
         <div class="topbar-actions">
@@ -779,7 +780,11 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
               </div>
             )}
           </Show>
-          <Show when={selectedRoom()} fallback={<div class="empty-state">选择一个房间开始聊天</div>}>
+          <Show when={selectedRoom()} fallback={<ConversationWelcome loading={loadingRooms()} failed={Boolean(error())}
+            hasWorkspace={Boolean(workspaceId())} roomCount={rooms().length} onRetry={() => void loadRooms()} onBrowse={() => {
+              if (navigation.compact()) navigation.open()
+              else document.getElementById(navigation.contentId)?.querySelector<HTMLElement>('select, button')?.focus()
+            }} />}>
             {(room) => (
               <>
                 <ConversationHeader room={room()} participantId={props.participant.id} onLocate={locateMessage} onAccessLost={handleRoomReadError}
