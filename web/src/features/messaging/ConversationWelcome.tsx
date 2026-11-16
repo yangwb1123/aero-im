@@ -20,7 +20,7 @@ export function ConversationWelcome(props: {
           : props.hasWorkspace ? '创建一个房间，或在「工作区与成员」中查找同事开始私聊。'
             : '在「工作区与成员」中创建团队空间，或粘贴邀请链接加入同事。'}</p>
       <div class="welcome-actions">
-        <IrisButton type="button" variant="solid" onClick={props.failed ? props.onRetry : props.onBrowse}>
+        <IrisButton type="button" variant="solid" onClick={() => { if (props.failed) props.onRetry(); else props.onBrowse() }}>
           {props.failed ? '重新加载会话' : '浏览工作区与房间'}
         </IrisButton>
       </div>

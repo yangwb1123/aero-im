@@ -104,6 +104,13 @@ function message(id: string, roomId: string, text: string, version = 1, senderId
   }
 }
 
+function roomButton(container: HTMLElement, name: string): HTMLButtonElement {
+  const button = [...container.querySelectorAll<HTMLButtonElement>('.room-item')]
+    .find((item) => item.querySelector('strong')?.textContent === name)
+  if (!button) throw new Error(`Missing room: ${name}`)
+  return button
+}
+
 async function flushPromises(): Promise<void> {
   for (let index = 0; index < 12; index += 1) await Promise.resolve()
 }
@@ -767,7 +774,7 @@ describe('Solid message actions', () => {
       .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await waitFor(() => mockApi.editMessage.mock.calls.length === 1, 'pending edit')
     window.confirm = vi.fn(() => true)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
     rejectEdit(Object.assign(new Error('conflict: message version mismatch'), { status: 409 }))
     await flushPromises()
@@ -891,11 +898,11 @@ describe('Solid message actions', () => {
     await waitFor(() => mounted!.container.querySelectorAll('.room-item').length === 2, 'rooms')
     mounted.container.querySelector<HTMLButtonElement>(`[aria-label="回复消息 ${parent.id}"]`)!.click()
     window.confirm = vi.fn(() => false)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     expect(mounted.container.querySelector('h1')?.textContent).toContain('Room A')
     expect(mounted.container.querySelector('.composer-reply-context')?.textContent).toContain('Reply context')
     window.confirm = vi.fn(() => true)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room switch')
     expect(mounted.container.querySelector('.composer-reply-context')).toBeNull()
   })
@@ -911,13 +918,13 @@ describe('Solid message actions', () => {
     const editor = enterEdit(mounted.container, own.id)
     setInput(editor, 'Unsent draft')
     window.confirm = vi.fn(() => false)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     expect(mounted.container.querySelector<HTMLTextAreaElement>(`[aria-label="编辑消息内容 ${own.id}"]`)?.value)
       .toBe('Unsent draft')
     expect(mounted.container.querySelector('h1')?.textContent).toContain('Room A')
 
     window.confirm = vi.fn(() => true)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'confirmed room switch')
     expect(mounted.container.querySelector('.message-edit-form')).toBeNull()
   })
@@ -969,7 +976,7 @@ describe('Solid message actions', () => {
     window.confirm = confirm
     mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
     await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
     const summariesBefore = mockApi.unreadSummary.mock.calls.length
     mockApi.markUnread.mockResolvedValueOnce({ ok: true, room_id: 'room-a', last_read_message_id: null })
@@ -979,7 +986,7 @@ describe('Solid message actions', () => {
     expect(mounted.container.querySelector('[data-testid="mark-unread-retry"]')).toBeNull()
     expect(mounted.container.querySelector('[data-testid="mark-unread-stop"]')).not.toBeNull()
     expect(mounted.container.textContent).toContain('原目标不在当前房间')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    roomButton(mounted.container, 'Room A').click()
     await waitFor(() => mounted!.container.querySelector('[data-testid="mark-unread-retry"]') !== null, 'fixed target retry')
     expect(mounted.container.textContent).toContain('不会自动重试')
     const callsBeforeRetry = mockApi.markUnread.mock.calls.length
@@ -1002,7 +1009,7 @@ describe('Solid message actions', () => {
     window.confirm = vi.fn(() => true)
     mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
     await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
     rejectRequest(Object.assign(new Error('forbidden'), { status: 403 }))
     await waitFor(() => mockApi.roomAccess.mock.calls.length === 1, 'fresh access recheck')
@@ -1023,9 +1030,9 @@ describe('Solid message actions', () => {
     window.confirm = vi.fn(() => true)
     mounted.container.querySelector<HTMLButtonElement>(`[aria-label="从消息 ${target.id} 起标记未读"]`)!.click()
     await waitFor(() => mockApi.markUnread.mock.calls.length === 1, 'unconfirmed request')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    roomButton(mounted.container, 'Room A').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room A') === true, 'Room A again')
     await waitFor(() => mounted!.container.querySelector(`[aria-label="从消息 ${target.id} 起标记未读"]`) !== null, 'reloaded target row')
     rejectRequest(Object.assign(new Error('forbidden'), { status: 403 }))
@@ -1054,7 +1061,7 @@ describe('Solid message actions', () => {
     await waitFor(() => mounted!.container.textContent?.includes('已删除、撤回或不可用') === true, 'terminal target reason')
     expect(mounted.container.querySelector('[data-testid="mark-unread-retry"]')).toBeNull()
     const callsBeforeStop = mockApi.markUnread.mock.calls.length
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'Room B')
     expect(mounted.container.querySelector('[data-testid="mark-unread-unknown"]')).not.toBeNull()
     const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)

@@ -155,6 +155,13 @@ function message(id: string, roomId: string, text: string, senderId = participan
   }
 }
 
+function roomButton(container: HTMLElement, name: string): HTMLButtonElement {
+  const button = [...container.querySelectorAll<HTMLButtonElement>('.room-item')]
+    .find((item) => item.querySelector('strong')?.textContent === name)
+  if (!button) throw new Error(`Missing room: ${name}`)
+  return button
+}
+
 async function flushPromises(): Promise<void> {
   for (let index = 0; index < 12; index += 1) await Promise.resolve()
 }
@@ -888,14 +895,14 @@ describe('ChatShell collaborative Canvas integration', () => {
       delivery_ordinal: 1,
       message: message('live-a', 'room-a', 'Live room A message'),
     })
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.textContent?.includes('Room B history') === true, 'second room history')
     resolveOldHistory([message('stale-a', 'room-a', 'Late room A history')])
     await flushPromises()
     expect(mounted.container.textContent).toContain('Room B history')
     expect(mounted.container.textContent).not.toContain('Late room A history')
 
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    roomButton(mounted.container, 'Room A').click()
     await waitFor(() => roomACalls === 2, 'current room A history')
     socket.message({
       type: 'message',
@@ -1058,7 +1065,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     await waitFor(() => mounted!.container.querySelector('.recall-feedback') !== null, 'window-expired feedback')
     expect(mounted.container.querySelector('.recall-feedback')?.textContent).toContain('撤回时间窗已过')
 
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room switch')
     expect(mounted.container.querySelector('.recall-feedback')).toBeNull()
   })
@@ -1089,13 +1096,13 @@ describe('ChatShell collaborative Canvas integration', () => {
     window.confirm = vi.fn(() => true)
     mounted.container.querySelector<HTMLButtonElement>('[data-testid="message-recall"]')!.click()
     await waitFor(() => mockApi.recallMessage.mock.calls.length === 1, 'deferred recall request')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room switch')
     rejectRecall(Object.assign(new Error('conflict: recall window expired'), { status: 409 }))
     await flushPromises()
     expect(mounted.container.querySelector('.recall-feedback')).toBeNull()
 
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[0].click()
+    roomButton(mounted.container, 'Room A').click()
     await waitFor(() => mounted!.container.querySelector('.recall-feedback') !== null, 'Room A recall feedback')
     expect(mounted.container.querySelector('.recall-feedback')?.textContent).toContain('撤回时间窗已过')
   })
@@ -1374,7 +1381,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     ), 'selected Canvas')
     input('[aria-label="Canvas 正文"]', 'Unsaved draft', mounted.container)
 
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     expect(mounted.container.querySelector('h1')?.textContent).toContain('Room A')
     expect(mounted.container.querySelector<HTMLTextAreaElement>('[aria-label="Canvas 正文"]')?.value)
       .toBe('Unsaved draft')
@@ -1382,7 +1389,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     expect(mounted.container.querySelector('.canvas-panel')).not.toBeNull()
 
     window.confirm = vi.fn(() => true)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'confirmed room navigation')
     await waitFor(() => mounted!.container.textContent?.includes('此房间还没有 Canvas') === true, 'new room Canvas state')
     expect(mounted.container.textContent).not.toContain('Unsaved draft')
@@ -1645,7 +1652,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     input('[aria-label="新 Canvas 标题"]', 'Board A', mounted.container)
     submit('.canvas-create-form', mounted.container)
     await waitFor(() => mockApi.createCanvas.mock.calls.length === 1, 'pending room A create')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room B')
     await waitFor(() => mounted!.container.textContent?.includes('创建第一个协作空间') === true, 'room B empty Canvas state')
     expect(mounted.container.querySelector<HTMLButtonElement>('.canvas-create-form button')?.disabled).toBe(false)
@@ -1678,7 +1685,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     input('[aria-label="新 Canvas 标题"]', 'Room A board', mounted.container)
     submit('.canvas-create-form', mounted.container)
     await waitFor(() => mockApi.createCanvas.mock.calls.length === 1, 'pending room A create')
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room B')
     await waitFor(() => mounted!.container.textContent?.includes('创建第一个协作空间') === true, 'room B empty Canvas state')
 
@@ -1711,7 +1718,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     mounted.container.querySelector<HTMLButtonElement>('.canvas-error button')!.click()
     await waitFor(() => mockApi.getCanvas.mock.calls.length === 2, 'list retry selection request')
 
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     await waitFor(() => mounted!.container.querySelector('h1')?.textContent?.includes('Room B') === true, 'room B')
     await waitFor(() => mounted!.container.textContent?.includes('创建第一个协作空间') === true, 'room B Canvas list')
     resolveRetryCanvas(canvas('canvas-1', 'Planning', 'Initial text'))
@@ -1737,7 +1744,7 @@ describe('ChatShell collaborative Canvas integration', () => {
     await waitFor(() => mounted!.container.querySelector('[aria-label="便笺 note-1"]') !== null, 'shared note')
 
     input('[aria-label="便笺 note-1"]', '', mounted.container)
-    mounted.container.querySelectorAll<HTMLButtonElement>('.room-item')[1].click()
+    roomButton(mounted.container, 'Room B').click()
     expect(window.confirm).toHaveBeenCalled()
     expect(mounted.container.querySelector('h1')?.textContent).toContain('Room A')
     expect(mounted.container.querySelector<HTMLTextAreaElement>('[aria-label="便笺 note-1"]')?.value)

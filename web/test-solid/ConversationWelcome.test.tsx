@@ -5,10 +5,11 @@ import { ConversationWelcome } from '../src/features/messaging/ConversationWelco
 import { DeliveryCacheBanner } from '../src/features/messaging/DeliveryCacheBanner'
 
 let dispose: (() => void) | undefined
-afterEach(() => { dispose?.(); document.body.replaceChildren() })
+afterEach(() => { dispose?.(); document.body.replaceChildren(); vi.restoreAllMocks() })
 
 describe('product welcome and recovery guidance', () => {
   it('distinguishes loading, failure, empty workspace and available conversations', () => {
+    const warning = vi.spyOn(console, 'warn')
     const host = document.createElement('div'); document.body.append(host)
     const [loading, setLoading] = createSignal(true)
     const [failed, setFailed] = createSignal(false)
@@ -31,6 +32,7 @@ describe('product welcome and recovery guidance', () => {
     expect(host.textContent).toContain('查找同事开始私聊')
     setCount(2)
     expect(host.textContent).toContain('选择一个会话')
+    expect(warning).not.toHaveBeenCalled()
   })
 
   it('keeps healthy cache diagnostics quiet, and exposes actionable failure states', () => {

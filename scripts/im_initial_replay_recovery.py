@@ -74,7 +74,8 @@ async def exercise_initial_replay_recovery(page, directory, actor, room, origina
     binding = await scope(page)
     assert binding['session'] == original['session'] and binding['cache'] == original['cache']
     await reached(directory, actor, room, binding, floor + 206)
-    assert observe_message_receipt(directory, actor, pending, room)
+    canonical = observe_message_receipt(directory, actor, pending, room)
+    assert canonical and canonical == await page.evaluate('[...document.querySelectorAll(".message-row[data-message-id]")].find(row=>row.textContent.includes(' + json.dumps(queued) + ')).dataset.messageId')
     assert await page.evaluate('document.querySelector(".composer textarea").value') == draft
     evidence = await page.evaluate('window.__initialReplay')
     assert len(evidence) >= 2
@@ -82,6 +83,12 @@ async def exercise_initial_replay_recovery(page, directory, actor, room, origina
     assert resumed['replayed'] == list(range(floor + 1, floor + 206))
     assert resumed['writes'] and all(item['ready'] and item['count'] == 205 for item in resumed['writes'])
     assert binding['maxOpen'] <= 1
+    assert not await page.evaluate('''(async()=>{const response=await fetch(''' + json.dumps(f'/api/rooms/{room}/messages?limit=100') + ''',
+      {headers:{Authorization:'Bearer '+localStorage.getItem('aero_token')}});
+      if(!response.ok)throw Error('authorized head100 proof failed');
+      return (await response.json()).some(m=>m.blocks?.some(b=>b.content===''' + json.dumps(early) + '''))})()''')
+    assert not any(event.get('method') == 'Runtime.exceptionThrown' for event in page.events)
     return {'initial_resume_query_cancelled': True, 'failed_socket_retired_without_ready_or_writes': True,
-            'same_cache_full_205_replay': True, 'original_queue_receipt_and_draft_preserved': True,
+            'same_cache_full_205_replay': True, 'early_outside_real_REST_head100': True,
+            'original_queue_receipt_and_draft_preserved': True,
             'max_open_sockets': binding['maxOpen'], 'production_acceptance': False}
