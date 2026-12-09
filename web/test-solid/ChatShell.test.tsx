@@ -1926,6 +1926,54 @@ describe('ChatShell collaborative Canvas integration', () => {
     }
   })
 
+  it.each(['available', 'empty', 'failed'])('welcome navigation focuses an available desktop control (workspace list: %s)', async (state) => {
+    mockApi.listRooms.mockResolvedValue([])
+    if (state === 'available') mockApi.listWorkspaces.mockResolvedValue([{ id: 'tenant-a', name: 'Team', slug: 'team' }])
+    if (state === 'failed') mockApi.listWorkspaces.mockRejectedValue(new Error('workspace read failed'))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector('.conversation-welcome h1') !== null, 'empty-team welcome')
+    const select = mounted.container.querySelector<HTMLSelectElement>('[aria-label="切换工作区"]')!
+    expect(select.disabled).toBe(state !== 'available')
+    const listReads = mockApi.listRooms.mock.calls.length
+    mounted.container.querySelector<HTMLButtonElement>('.welcome-actions button')!.click()
+    expect(document.activeElement).toBe(state === 'available' ? select : mounted.container.querySelector('[data-workspace-management]'))
+    expect(mockApi.listRooms).toHaveBeenCalledTimes(listReads)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it.each([true, false])('welcome does not mistake first-room creation failure for a room-list failure (invalid UTF-8: %s)', async (invalid) => {
+    mockApi.listWorkspaces.mockResolvedValue([{ id: 'tenant-a', name: 'Team', slug: 'team' }])
+    mockApi.listRooms.mockResolvedValue([])
+    mockApi.createRoom.mockRejectedValue(new ApiError(403, null, 'room creation requires manager'))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector('.conversation-welcome h1') !== null, 'empty-team welcome')
+    mounted.container.querySelector<HTMLButtonElement>('[aria-label="新建房间"]')!.click()
+    input('.new-room-form input', invalid ? '界'.repeat(43) : 'New room', mounted.container)
+    submit('.new-room-form', mounted.container); await flushPromises()
+    expect(mounted.container.querySelector('.new-room-form [role="alert"]')?.textContent).toContain(invalid ? '128 UTF-8' : 'requires manager')
+    expect(mounted.container.querySelector('.inline-alert')?.textContent).toContain(invalid ? '128 UTF-8' : 'requires manager')
+    expect(mounted.container.querySelector('.conversation-welcome h1')?.textContent).toBe('欢迎来到 Aero IM')
+    expect(mounted.container.querySelector('.welcome-actions button')?.textContent).toBe('浏览工作区与房间')
+    expect(mockApi.createRoom).toHaveBeenCalledTimes(invalid ? 0 : 1)
+  })
+
+  it('welcome retries an actual room-list failure without presenting an empty result while the retry is pending', async () => {
+    mockApi.listRooms.mockRejectedValue(new Error('rooms temporarily unavailable'))
+    mounted = mountChat()
+    await waitFor(() => mounted!.container.querySelector('.conversation-welcome h1')?.textContent === '暂时无法加载会话', 'room-list failure')
+    expect(mounted.container.querySelector('.inline-alert')?.textContent).toContain('rooms temporarily unavailable')
+    const pending = deferred<typeof roomA[]>()
+    mockApi.listRooms.mockReturnValue(pending.promise)
+    mounted.container.querySelector<HTMLButtonElement>('.welcome-actions button')!.click()
+    expect(mockApi.listRooms).toHaveBeenCalledTimes(2)
+    expect(mounted.container.querySelector('.conversation-welcome')?.getAttribute('aria-busy')).toBe('true')
+    expect(mounted.container.querySelector('.conversation-welcome h1')).toBeNull()
+    pending.resolve([]); await flushPromises()
+    expect(mounted.container.querySelector('.conversation-welcome h1')?.textContent).toBe('欢迎来到 Aero IM')
+    expect(mounted.container.querySelector('.welcome-actions button')?.textContent).toBe('浏览工作区与房间')
+    expect(mounted.container.querySelector('.inline-alert')).toBeNull()
+  })
+
   it('drops a removed room and its history when the refreshed accessible list is empty', async () => {
     mockApi.listMessages.mockResolvedValue([message('private-id', roomA.id, 'Removed room fixture')])
     mounted = mountChat()

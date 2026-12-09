@@ -6,7 +6,7 @@
 
 ## 当前目标
 
-- 状态：功能实现收口与验证。独立批处理增量已集成当前工作树，**缓存恢复整体独立验收仍为 FAIL**；两个本地恢复缺口及本次集成验证见 [BATCH_INTEGRATION.md](BATCH_INTEGRATION.md)，不是生产放行。
+- 状态：Web 产品化与功能验证。会话分类/搜索/未读筛选、空态引导及正常态缓存提示收起已接当前入口，前端自动检查通过。两处缓存恢复缺陷源码已修，真实故障分支验收仍待；**缓存恢复整体独立验收尚未通过**。实施与验证分层见 [FRONTEND_DELIVERY.md](FRONTEND_DELIVERY.md) 和 [BATCH_INTEGRATION.md](BATCH_INTEGRATION.md)。
 - 优先级：先修复源码与文档不一致，再处理真实缺陷，最后补充明确授权的新能力。
 - 完成标准：实现、鉴权、事务/幂等、实时或后台接线、Web 消费面和相应测试一起闭环。
 
@@ -27,7 +27,7 @@
 | 动态首次入房游标 | 已修启动房间快照不含后加入房间的 ACK/LKG 缺口：共享 live gate → 原回放 → primary 复检 → scoped barrier，客户端持久化后 ACK，不重置其他房间。真实隔离 WS/PG 回放、停用等待、临时失败重试及完整双 profile Chrome 原 socket 登记通过；非完整设备/修改流同步 | `ws_impl/delivery.rs`、`backfill.rs`、`web/ws_delivery_barrier.js`；完整证据与仍待项见交付台账 |
 | 登录会话独立游标 | 当前 WS/Web 按已验证 session 隔离 floor，初始与动态入房不继承其他登录/legacy 进度；正常轮换保留、撤销同事务清理，ACK 提交点复检有效访问/会话/实际锁后过期及有界配额。真实 PG/双登录 WS/当前 Chrome 首批本机通过；session-only 同 session 仍共享，当前 Web 的独立易失 cache 见下行；设备认证/持久正文/完整修改流仍待，混合旧 gateway 不安全 | `session_delivery_cursor/`、`ws_impl/delivery/scope.rs`、`web/ws_delivery_scope.js`；[范围/部署边界](../runbooks/session-delivery-cursors.md) |
 | Session 资格代际围栏 | 已登记房间 leave/rejoin、工作区停用/恢复及安全策略 ABA 不能复用旧屏障 ACK；0255 父/成员 UUID stamp、原回放证书与提交点比较、关闭旧 socket 后原唯一 WS 重连补齐。真实 PG/WS/当前 Solid Chrome 首批本机通过；不是设备身份/原位跨代际换证或完整修改流，旧 gateway 混跑不安全 | `delivery_eligibility/`、`ws_impl/delivery/eligibility.rs`；[范围与发布边界](../runbooks/delivery-eligibility-epochs.md) |
-| 易失应用缓存独立游标 | 同 verified session 内独立 cache 凭据/floor；原 WS 先 register/resume、应用 scope/accept 后回放，不迁旧进度；丢缓存先 fencing，再显式新实例/latest50。保留资格证书、原可靠 UUID/共享 refresh，注册和累计 cursor 配额有界。cycle-003 补台账写失败后的同 cache 显式单次重连/停自动循环；cycle-005 又补浏览器合法4002关闭前全局围栏、真实close后的原自动续接，不借新实例掩盖故障。真实隔离 PG/WS/同 JWT 双 profile 当前 Solid Chrome 本机回归通过；整个 cache/recovery 独立审查仍为 FAIL，两项本地恢复缺口未修；非设备认证/持久正文/完整同步，部署须 drain/授权 | `delivery_cache/`、`web/ws_delivery_cache.js`、`DeliveryCacheBanner.tsx`；[范围/恢复/发布边界](../runbooks/cache-delivery-cursors.md) |
+| 易失应用缓存独立游标 | 同 verified session 内独立 cache 凭据/floor；原 WS 先 register/resume、应用 scope/accept 后回放，不迁旧进度；丢缓存先 fencing，再显式新实例/latest50。保留资格证书、原可靠 UUID/共享 refresh，注册和累计 cursor 配额有界。cycle-003 补台账写失败后的同 cache 显式单次重连/停自动循环；cycle-005 又补浏览器合法4002关闭前全局围栏、真实close后的原自动续接，不借新实例掩盖故障。真实隔离 PG/WS/同 JWT 双 profile 当前 Solid Chrome 本机回归通过；整个 cache/recovery 独立审查尚未通过，两项本地恢复缺陷源码已修、真实故障分支验收仍待；非设备认证/持久正文/完整同步，部署须 drain/授权 | `delivery_cache/`、`web/ws_delivery_cache.js`、`DeliveryCacheBanner.tsx`；[范围/恢复/发布边界](../runbooks/cache-delivery-cursors.md) |
 | 索引内容与付费重放 | primary 内容快照对版本/原始 body/FTS source 做提交点 CAS，含同版本转写/折叠、行锁等待与实际写时过期；原作业版本/预算/稳定 usage ID 保留，embedding 重放绑定 exact-input/声明模型空间/维度/角色，REST vector/hybrid 显式接 query API，不换键补付费。0253 补逐行空间/输入 provenance、typed query 同空间过滤与显式受预算 reindex；保原 job/usage 锚、冻结 source、隔离旧向量。一次性 PG 与当前 Chrome 通过；完整历史重建/部署回滚演练仍待，旧无过滤 reader 不可混跑 | `message/index.rs`、`worker/embedding.rs`、`service/accounting/embedding.rs`；范围/证据见交付台账 |
 | 身份详情当前入口 | 消息发送者与目录统一最小公开身份卡；保持已登录目录公开语义，primary 活 caller/target 删除围栏、不取登录邮箱/远程头像、scope 清 PII。native Enter/Tab/Escape/返回焦点和移动水平边界首批本机通过，非完整身份/可访问性/物理设备验收 | `participant_card/`、`participant_cards/`、`web/src/features/identity/`；证据见交付台账 |
 | 企业 Web 前台 | 当前 SolidJS 入口已接会话/2FA、邀请、成员角色/移除、审计筛选/当前页 CSV、房间共享 Webhook 与管理员元数据日志/DLQ；首批本机通过，完整安全/合规/其余治理前台仍待实施。保留的三个旧 JS 管理面未被当前入口加载；UI 不替代当前有效权限与提交点鉴权 | `web/src/features/settings/`、`workspace/`、`governance/`；范围/证据见 `docs/sprint/FRONTEND_DELIVERY.md` |
@@ -80,7 +80,8 @@ session/cache/epoch runners 实跑；细节与失败保留见交付台账和
 修原浏览器 close(1011/1012) 被拒绝、failed pause 后可推进部分前缀的问题：先全局围栏，
 合法4002关闭，等真实close后由原路径重连。真实Chrome red→green、原UUID/跨页/屏障
 与原PG/WS/前端/Rust回归已本机实跑；源码/证据见交付台账，整体独立审查仍为 FAIL，
-须先修复初始回放失败恢复与显式单次重试缺口，再重新验收；本次 Git 落库不改变结论。
+该历史结论不因 Git 落库改变。后续产品化已补两处源码修复与自动回归，仍须执行
+真实初始回放失败/单次恢复拒绝专项后重新验收；参见交付台账当前边界。
 
 ## Agent 决策流程
 

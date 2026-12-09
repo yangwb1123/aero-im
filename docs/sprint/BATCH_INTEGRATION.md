@@ -2,6 +2,10 @@
 
 ## 状态：代码已集成，缓存恢复仍未通过整体验收
 
+> 后续状态（2026-11-23）：两项恢复缺陷已有源码修复和自动回归，真实故障分支的
+> fresh PG/Chrome 验收仍待执行，整体独立审查尚未转为通过。见文末“Web 产品化后续修复”。
+> 下文保留 2026-10-16 集成时的事实与失败证据，不代表两处源码仍未修改。
+
 用户明确授权“先合并”。本次将独立 worktree 相对**批处理启动时完整 dirty 快照**的73个增量文件合入 `/home/u1/aero-im` 当前 `main` 工作树；不是按旧 HEAD 复制整棵源码，不覆盖原有在途修改，不创建 Git 提交/merge commit，不发布/部署，也不迁移共享开发库或生产库。
 
 - 两个工作树 HEAD 均为 `e57ed94c096bfc532be5a19c1013e0c6827ccb29`，独立 worktree 本身未提交。
@@ -64,3 +68,23 @@ cycle-006 已有加载实际生产 JS、受控 storage/frame/transport、真实�
 - 新增文件进入暂存区后，`git diff --cached --check` 额外发现 `web/ws_seq.js` 的一个文件尾空行，提交先中止；仅删除该一个空行，无业务变化，随后前端四项检查和暂存差异检查再次通过。未修改门禁、预算或断言。
 - 本轮再次运行合入后生产 JS 的单次恢复／协商拒绝 Node 负例，仍 exit1、`3 != 2`；这是**预期未修复失败，不是通过测试**。上述两个本地恢复阻塞和整体 **FAIL** 结论继续保留，提交不代表功能验收或生产放行。
 - 本次 Git 操作没有重跑 fresh PG／WS／Chrome，沿用相同业务源码在先前集成时的明确实跑记录；不得将其改写为本轮新测试。原始命令、退出码、负例和格式清理记录见该私有目录的 `validation-summary.json`、`known-red.json` 与逐命令日志。
+
+## Web 产品化后续修复 — 2026-11-23
+
+用户后续要求将 Web 完善为可用产品。当前源码已包含下列改进；本节不覆盖上文历史 FAIL，也不代表发布或部署授权。
+
+- 当前 Solid 会话导航新增授权房间列表内搜索、频道/群聊/私聊分组、全部/未读筛选、无结果/无未读提示和被筛选隐藏的当前房间返回入口；筛选不切换房间，切工作区清筛选，仍只有原 WS 与持久工作区控制器。
+- 无会话时提供团队创建/邀请/房间引导，区分房间加载失败；登录与应用标题改为产品说明。缓存正常时隐藏技术说明，保留异常恢复入口与状态 DOM。Welcome 事件回调的 Solid owner 警告已修；房间分组后测试改为按可见名称定位，不依赖旧数组下标。
+- `socket.rs` 只有完整初始回放及末次资格复检成功才排入成功屏障。失败时通过原 writer 有界发送服务端 Close1011、等待关闭后取消，并保留统一 Hub/presence/task 清理；不提前启动 live forwarding。Rust 回归覆盖部分页队列顺序、满队列、writer 退出/不响应与已取消分支。
+- `ws_delivery_cache.js::reject` 在清除 `storageRetrying` 前保留禁止自动续接标志；四类协商拒绝不突破显式单次恢复，正常成功后的重连保持原行为。新增 Node 回归已通过，修复前真实 timer Node red 仍保留在 `/tmp/aero-cache-rejection-baseline-red-detailed.log`；不是浏览器 baseline red。
+
+验证分层：
+
+- 已执行：workspace all-target check、Clippy、authz 8 项、socket 定向 4 项，以及 truth/file-size/web/dependency、相对 `f6857f2` 的 Rust 格式与迁移不可变检查。两个 Rust 变更文件无新增 Clippy 诊断；仓库原有警告保留。实际 server/CLI 已重建，工具链 Rust 1.99.0，不冒称 MSRV 验证。
+- 前端 typecheck/test/lint/build 已通过；最终数量与最新修正记录见 `FRONTEND_DELIVERY.md` 当前批次及 `/tmp/aero-product-final-web-*.log`（早期完整记录为 `/tmp/aero-product-web-*.log`）。已有 identity poll 的 Solid owner 警告能在本轮前 `f6857f2` 的相同调用链找到，未作为本轮新缺陷修复；不宣称全仓零警告。
+- 全量 workspace lib 测试已尝试，但 `aero-ai` 的 13 项本地 HTTP stub 测试因沙箱禁止监听而失败，后续 crate 未完整执行；日志 `/tmp/aero-product-rust-test.log`。这次不能记为全量通过。沙箱外重跑请求随服务重启中断，未获得成功结果。
+- `im_cache_cursor_browser.py --initial-replay-only` 已准备真实首个 resume 页取消、1011 关闭、同 cache 205 条完整回放、真实 REST head100 排除早期正文、原 UUID 的 PG receipt/页面 ID 对账及草稿保留；它不声称已验证收到 200 条后的第二页取消。
+- `im_cache_rejection_browser.py` 已准备两个同 JWT 的真实 Chrome profile、准确台账 key 写失败、仅本次 PG 单条凭据 hash 失效导致真实协商拒绝、超过退避周期无额外连接、无 ACK/发送和另一 profile 正常工作的检查。
+- 上述两个新浏览器故障专项、当前完整 UI smoke 和本轮桌面/移动视觉检查**尚未执行成功**。Docker 首次运行被沙箱拒绝，后续权限请求被服务重启中断，不能将脚本存在或语法通过记为浏览器验收；没有因此连接共享开发/生产服务替代验证。
+
+后续执行顺序：在允许启动本机隔离测试服务后，先重建最终 server/CLI 与 Web，运行两个故障专项和完整 `im_browser_smoke.py --isolated`；检查真实页面及全部断言，再更新独立验收结论。仍保留物理设备、Safari、供应商、公网媒体、容量/SLO 和生产部署的独立边界。

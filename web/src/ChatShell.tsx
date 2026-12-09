@@ -145,6 +145,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const [online, setOnline] = createSignal<string[]>([])
   const [draft, setDraft] = createSignal('')
   const [loadingRooms, setLoadingRooms] = createSignal(true)
+  const [roomLoadFailed, setRoomLoadFailed] = createSignal(false)
   const [sending, setSending] = createSignal(false)
   const [error, setError] = createSignal('')
   const [canvasDraftDirty, setCanvasDraftDirty] = createSignal(false)
@@ -247,6 +248,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     const scope = workspaceId()
     const generation = ++roomLoadGeneration
     setLoadingRooms(true)
+    setRoomLoadFailed(false)
     setError('')
     try {
       const result = scope ? await api.listRooms(scope) : await api.listRooms()
@@ -272,6 +274,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       return !preferredRoomId || currentRoomId() === preferredRoomId
     } catch (reason) {
       if (!disposed && generation === roomLoadGeneration && workspaceId() === scope) {
+        setRoomLoadFailed(true)
         if (reason instanceof ApiError && (reason.status === 403 || reason.status === 404)) {
           abandonMessageCache()
           resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
@@ -780,10 +783,10 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
               </div>
             )}
           </Show>
-          <Show when={selectedRoom()} fallback={<ConversationWelcome loading={loadingRooms()} failed={Boolean(error())}
+          <Show when={selectedRoom()} fallback={<ConversationWelcome loading={loadingRooms()} failed={roomLoadFailed()}
             hasWorkspace={Boolean(workspaceId())} roomCount={rooms().length} onRetry={() => void loadRooms()} onBrowse={() => {
               if (navigation.compact()) navigation.open()
-              else document.getElementById(navigation.contentId)?.querySelector<HTMLElement>('select, button')?.focus()
+              else document.getElementById(navigation.contentId)?.querySelector<HTMLElement>('select[aria-label="切换工作区"]:not(:disabled), [data-workspace-management]')?.focus()
             }} />}>
             {(room) => (
               <>

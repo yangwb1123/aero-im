@@ -53,6 +53,8 @@ async def exercise_initial_replay_recovery(page, directory, actor, room, origina
         }return super.send(raw)}
       };
     })()''')
+    await condition(page, 'window.__imTransport.sockets.every(socket=>socket.readyState===3)',
+                    'all pre-recovery native sockets fully closed')
     with held_messages(directory) as process:
         await acquired(process)
         await resume_transport(page)

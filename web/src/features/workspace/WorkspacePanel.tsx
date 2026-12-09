@@ -187,7 +187,7 @@ export function WorkspacePanel(props: WorkspacePanelProps): JSX.Element {
         }} />
       }</Show>
       <IrisDialog open={open()} onOpenChange={setOpen}>
-        <IrisDialogTrigger class="workspace-trigger" ref={(element) => { managementTrigger = element }}>工作区与成员</IrisDialogTrigger>
+        <IrisDialogTrigger class="workspace-trigger" data-workspace-management="" ref={(element) => { managementTrigger = element }}>工作区与成员</IrisDialogTrigger>
         <IrisDialogContent class="workspace-dialog">
           <IrisDialogTitle>工作区与成员</IrisDialogTitle>
           <IrisDialogDescription>创建或加入工作区，搜索同事并开始协作。房间与邀请权限均由服务端校验。</IrisDialogDescription>
