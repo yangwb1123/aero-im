@@ -22,9 +22,9 @@ const MAX_NOTIFICATIONS_PER_RUN: usize = 20;
 
 /// Re-run one monitored saved search and notify its owner of new matches.
 ///
-/// Returns the number of newly inserted notifications. A newly-enabled search
-/// first stamps a baseline and notifies nothing, so monitoring never backfills
-/// history. Storage row-locks the search and commits stable-id notification
+/// Returns the number of newly inserted notifications. The enable transaction
+/// records the floor so the first run can deliver new matches created after
+/// enablement. Storage row-locks the search and commits stable-id notification
 /// inserts with the `(created_at, message_id)` cursor, making concurrent instances
 /// and crash retries converge.
 ///
@@ -69,7 +69,6 @@ pub async fn run_saved_search_monitor(
             _ = tick.tick() => {}
         }
 
-        let now = time::OffsetDateTime::now_utc();
         let mut total = 0usize;
         let mut searches = 0usize;
         let mut after = None;
@@ -92,6 +91,7 @@ pub async fn run_saved_search_monitor(
                 }
             }
         };
+        let now = scan.as_of();
         loop {
             let monitored = tokio::select! {
                 () = cancel.cancelled() => {

@@ -3,9 +3,7 @@
 //! Every IM shows a per-conversation call history (who called, audio/video,
 //! when it started/ended). Call sessions are ALREADY persisted by
 //! [`CallRepo`](aero_storage::CallRepo) (it writes `call_sessions` rows on
-//! start/end); this module simply exposes the existing, read-only
-//! [`CallRepo::list_for_room`](aero_storage::CallRepo::list_for_room) — there is
-//! NO table, NO id and NO migration.
+//! start/end). The read page uses the repository's room-access transaction.
 //!
 //! The single handler gates on the room exactly like [`crate::reaction_detail`]:
 //! [`assert_room_access`] → `403` for a non-member / cross-tenant caller (and
@@ -17,21 +15,30 @@
 use std::str::FromStr;
 
 use aero_auth::AuthUser;
-use aero_common::{Error as AeroError, RoomId};
+use aero_common::{CallSession, Error as AeroError, RoomId};
 use axum::{
     extract::{Path, Query, State},
+    http::header,
+    response::IntoResponse,
     routing::get,
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ApiResult;
 use crate::state::AppState;
 
+mod report;
+
 /// Mount the call-history route, folded into the gateway router by
 /// [`crate::routes::build`].
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/rooms/:id/calls", get(list_calls))
+    Router::new()
+        .route("/api/rooms/:id/calls", get(list_calls))
+        .route(
+            "/api/rooms/:id/calls/:call_id/report",
+            get(report::get_call_report),
+        )
 }
 
 /// Default number of call sessions returned when the client omits `?limit=`.
@@ -55,6 +62,11 @@ struct ListCallsQuery {
     limit: Option<i64>,
 }
 
+#[derive(Serialize)]
+struct CallList {
+    calls: Vec<CallSession>,
+}
+
 /// `GET /api/rooms/:id/calls?limit=` — the room's call log, newest first.
 ///
 /// Authorizes the caller against the room (`assert_room_access` → `403` for a
@@ -71,7 +83,7 @@ async fn list_calls(
     auth: AuthUser,
     Path(room_str): Path<String>,
     Query(q): Query<ListCallsQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<impl IntoResponse> {
     let room = RoomId::from_str(room_str.trim())
         .map_err(|e| AeroError::Invalid(format!("room id: {e}")))?;
     // Tenant + room-membership guard before exposing the call log.
@@ -80,10 +92,12 @@ async fn list_calls(
     let limit = call_log_limit(q.limit);
     let calls = s
         .calls
-        .list_for_room(room, limit)
-        .await
-        .map_err(AeroError::from)?;
-    Ok(Json(serde_json::json!({ "calls": calls })))
+        .list_for_room_authorized(auth.participant_id, room, limit)
+        .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(CallList { calls }),
+    ))
 }
 
 #[cfg(test)]

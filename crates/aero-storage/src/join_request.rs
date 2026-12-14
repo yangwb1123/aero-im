@@ -24,6 +24,10 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod requester;
+
+pub use requester::{ApplicantRequest, ApplicantStatus};
+
 /// One channel join request — a member's request to join a channel, pending an
 /// owner's / admin's decision.
 ///
@@ -86,6 +90,8 @@ pub enum JoinRequestWriteError {
     NotFound,
     #[error("requester is not an effective member of the channel workspace")]
     RequesterNotMember,
+    #[error("guest access is limited to the assigned channel")]
+    GuestRestricted,
     #[error("requester is already a room member")]
     AlreadyMember,
     #[error("decider is not allowed to manage this channel")]
@@ -96,13 +102,18 @@ pub enum JoinRequestWriteError {
     AlreadyDecided,
 }
 
-async fn effective_role(
+struct EffectiveMembership {
+    role: WorkspaceRole,
+    guest: bool,
+}
+
+async fn effective_membership(
     tx: &mut Transaction<'_, Postgres>,
     workspace: uuid::Uuid,
     participant: ParticipantId,
-) -> Result<Option<WorkspaceRole>, sqlx::Error> {
-    let role = sqlx::query_scalar::<_, String>(
-        "SELECT role FROM workspace_members
+) -> Result<Option<EffectiveMembership>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (String, bool)>(
+        "SELECT role, is_guest FROM workspace_members
           WHERE workspace_id = $1 AND participant_id = $2 FOR SHARE",
     )
     .bind(workspace)
@@ -118,7 +129,13 @@ async fn effective_role(
     {
         return Ok(None);
     }
-    Ok(role.and_then(|value| WorkspaceRole::from_db_str(&value)))
+    Ok(row.and_then(|(value, is_guest)| {
+        let role = WorkspaceRole::from_db_str(&value)?;
+        Some(EffectiveMembership {
+            role,
+            guest: is_guest || role == WorkspaceRole::Guest,
+        })
+    }))
 }
 
 /// Exclusive keyset: full `PostgreSQL` timestamp precision plus UUID tie-break.
@@ -169,21 +186,59 @@ async fn lock_channel(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(JoinRequestWriteError::NotFound)?;
-    sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+    lock_workspace(tx, workspace).await?;
+    let creator = lock_channel_in_workspace(tx, workspace, room, None).await?;
+    Ok((workspace, creator))
+}
+
+async fn lock_workspace(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: uuid::Uuid,
+) -> Result<(), JoinRequestWriteError> {
+    sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
         .bind(workspace)
-        .fetch_one(&mut **tx)
-        .await?;
-    let (current, creator) = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid)>(
-        "SELECT workspace_id, created_by FROM rooms WHERE id = $1 AND kind = 'channel' FOR UPDATE",
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(JoinRequestWriteError::NotFound)?;
+    Ok(())
+}
+
+async fn lock_channel_in_workspace(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace: uuid::Uuid,
+    room: RoomId,
+    member: Option<ParticipantId>,
+) -> Result<uuid::Uuid, JoinRequestWriteError> {
+    sqlx::query_scalar::<_, uuid::Uuid>(
+        "SELECT created_by FROM rooms
+          WHERE workspace_id = $1 AND id = $2 AND kind = 'channel'
+            AND ($3::uuid IS NULL OR EXISTS (
+                SELECT 1 FROM room_members WHERE room_id = rooms.id AND participant_id = $3
+            )) FOR UPDATE",
     )
+    .bind(workspace)
     .bind(room.to_uuid())
+    .bind(member.map(|participant| participant.to_uuid()))
     .fetch_optional(&mut **tx)
     .await?
-    .ok_or(JoinRequestWriteError::NotFound)?;
-    if current != workspace {
-        return Err(JoinRequestWriteError::NotFound);
-    }
-    Ok((workspace, creator))
+    .ok_or(JoinRequestWriteError::NotFound)
+}
+
+async fn is_channel_member(
+    tx: &mut Transaction<'_, Postgres>,
+    room: RoomId,
+    requester: ParticipantId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM room_members
+              WHERE room_id = $1 AND participant_id = $2
+         )",
+    )
+    .bind(room.to_uuid())
+    .bind(requester.to_uuid())
+    .fetch_one(&mut **tx)
+    .await
 }
 
 async fn authorize_decider(
@@ -192,10 +247,10 @@ async fn authorize_decider(
     creator: uuid::Uuid,
     actor: ParticipantId,
 ) -> Result<(), JoinRequestWriteError> {
-    let role = effective_role(tx, workspace, actor)
+    let membership = effective_membership(tx, workspace, actor)
         .await?
         .ok_or(JoinRequestWriteError::Forbidden)?;
-    if actor.to_uuid() != creator && !role.can_administer() {
+    if actor.to_uuid() != creator && !membership.role.can_administer() {
         return Err(JoinRequestWriteError::Forbidden);
     }
     Ok(())
@@ -231,38 +286,19 @@ impl JoinRequestRepo {
         let mut tx = self.pool.begin().await?;
         crate::ownership::lock_membership_governance(&mut tx).await?;
         let (workspace, _) = lock_channel(&mut tx, room).await?;
-        effective_role(&mut tx, workspace, requester)
+        let membership = effective_membership(&mut tx, workspace, requester)
             .await?
             .ok_or(JoinRequestWriteError::RequesterNotMember)?;
-        let already_member = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                 SELECT 1 FROM room_members
-                  WHERE room_id = $1 AND participant_id = $2
-             )",
-        )
-        .bind(room.to_uuid())
-        .bind(requester.to_uuid())
-        .fetch_one(&mut *tx)
-        .await?;
-        if already_member {
+        if is_channel_member(&mut tx, room, requester).await? {
             return Err(JoinRequestWriteError::AlreadyMember);
         }
+        if membership.guest {
+            return Err(JoinRequestWriteError::GuestRestricted);
+        }
 
-        let id = JoinRequestId::new();
-        let stored = sqlx::query_scalar::<_, uuid::Uuid>(
-            r"INSERT INTO channel_join_requests (id, room_id, requester_id)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (room_id, requester_id) WHERE status = 'pending'
-               DO UPDATE SET requester_id = EXCLUDED.requester_id
-               RETURNING id",
-        )
-        .bind(id.to_uuid())
-        .bind(room.to_uuid())
-        .bind(requester.to_uuid())
-        .fetch_one(&mut *tx)
-        .await?;
+        let row = requester::insert_pending(&mut tx, room, requester).await?;
         tx.commit().await?;
-        Ok(JoinRequestId::from_uuid(stored))
+        Ok(row.id)
     }
 
     /// Read a bounded pending page on the primary under current authority.
@@ -444,11 +480,14 @@ impl JoinRequestRepo {
             return Err(JoinRequestWriteError::AlreadyDecided);
         }
         let requester = ParticipantId::from_uuid(requester_id);
-        effective_role(&mut tx, workspace, requester)
+        let membership = effective_membership(&mut tx, workspace, requester)
             .await?
             .ok_or(JoinRequestWriteError::RequesterNotMember)?;
 
         if status == "approved" {
+            if membership.guest {
+                return Err(JoinRequestWriteError::GuestRestricted);
+            }
             sqlx::query(
                 "INSERT INTO room_members (room_id, participant_id, role)
                  VALUES ($1, $2, 'member')
@@ -487,6 +526,8 @@ impl JoinRequestRepo {
 mod db_tests {
     use super::*;
     use crate::{RoomRepo, WorkspaceRepo};
+
+    mod requester;
 
     fn pool() -> PgPool {
         let url = std::env::var("DATABASE_URL")

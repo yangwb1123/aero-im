@@ -20,8 +20,9 @@ function setup() {
     const onError = vi.fn()
     const restore = vi.fn()
     const beforePrepend = vi.fn(() => restore)
-    const history = createRoomHistory({ currentRoomId: roomId, joinRoom: vi.fn(), ingest: received, onError, beforePrepend })
-    return { history, received, onError, restore, beforePrepend, setRoomId }
+    const afterRefresh = vi.fn()
+    const history = createRoomHistory({ currentRoomId: roomId, scope: roomId, joinRoom: vi.fn(), ingest: received, onError, beforePrepend, afterRefresh })
+    return { history, received, onError, restore, beforePrepend, setRoomId, afterRefresh }
   })
 }
 beforeEach(() => { vi.resetAllMocks() })
@@ -127,6 +128,22 @@ describe('current head refresh through the same reader', () => {
     finish([row(300)]); await refresh
     expect(view.history.refreshingMessages()).toBe(false)
     expect(view.received).toHaveBeenCalledTimes(2)
+  })
+  it('coalesces reconnect refreshes during paging without interrupting the backward request', async () => {
+    const head = Array.from({ length: 100 }, (_, i) => row(i + 100))
+    const fresh = [row(300)]
+    let finish!: (rows: Message[]) => void
+    api.listMessages.mockResolvedValueOnce(head).mockReturnValueOnce(new Promise((resolve) => { finish = resolve })).mockResolvedValueOnce(fresh)
+    const view = setup()
+    await view.history.loadMessages('room-a')
+    const older = view.history.loadOlder()
+    await view.history.refreshMessages(true)
+    await view.history.refreshMessages(true)
+    expect(api.listMessages).toHaveBeenCalledTimes(2)
+    finish([row(99)])
+    await older
+    expect(api.listMessages.mock.calls).toEqual([['room-a'], ['room-a', row(100).id], ['room-a']])
+    expect(view.afterRefresh).toHaveBeenCalledExactlyOnceWith('room-a', fresh)
   })
   it('routes revoked access to the same forced clear and ignores old-room late failures', async () => {
     const view = setup(); api.listMessages.mockResolvedValueOnce([row(1)])

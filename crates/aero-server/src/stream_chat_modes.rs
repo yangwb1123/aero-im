@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use aero_common::{Error as AeroError, ParticipantId, Result as AeroResult};
 use aero_storage::{
-    StreamChatSettings, StreamChatSettingsRepo, StreamFollowRepo, StreamModRepo, StreamRepo,
-    SubscriptionRepo,
+    stream_chat_settings::MAX_SLOW_MODE_SECS, StreamChatSettings, StreamChatSettingsRepo,
+    StreamFollowRepo, StreamModRepo, StreamRepo, SubscriptionRepo,
 };
 use axum::{
     extract::{Path, State},
@@ -47,10 +47,7 @@ use aero_auth::AuthUser;
 use crate::error::ApiResult;
 use crate::state::AppState;
 
-/// Upper bound on the slow-mode window a stream owner can set (24h). Keeps a
-/// fat-fingered value from effectively freezing chat forever and bounds the
-/// stored `int`.
-const MAX_SLOW_MODE_SECS: i32 = 86_400;
+mod creator;
 
 /// Process-static per-(stream, viewer) last-post instants, used only for
 /// slow-mode enforcement. Best-effort, per-process (see module docs). Keyed by
@@ -62,10 +59,12 @@ static LAST_POST: LazyLock<DashMap<(Ulid, ParticipantId), Instant>> = LazyLock::
 /// [`crate::routes::build`]; kept separate so the chat-modes surface lives next
 /// to its own storage repo, additively over the live/danmaku path.
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/streams/:id/chat-settings",
-        get(get_settings).put(put_settings),
-    )
+    Router::new()
+        .route(
+            "/api/streams/:id/chat-settings",
+            get(get_settings).put(put_settings),
+        )
+        .merge(creator::routes())
 }
 
 fn parse_stream_id(s: &str) -> AeroResult<Ulid> {

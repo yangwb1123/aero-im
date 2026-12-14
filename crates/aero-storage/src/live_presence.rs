@@ -15,6 +15,8 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ulid::Ulid;
 
+pub mod public_viewers;
+
 /// Number of shards per stream. 256 way — same as [`crate::presence::PresenceStore`].
 const SHARD_COUNT: u64 = 256;
 
@@ -186,6 +188,11 @@ impl StreamViewerStore {
     #[must_use]
     pub fn ttl(&self) -> Duration {
         self.ttl
+    }
+
+    #[must_use]
+    pub fn public_viewers(&self) -> public_viewers::PublicViewerStore {
+        public_viewers::PublicViewerStore::new(self.client.clone())
     }
 
     /// Register `participant` as a viewer of `stream`.

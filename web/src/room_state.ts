@@ -1,7 +1,8 @@
 import type { Message } from './api'
 
 function terminalRank(message: Message): number {
-  if (message.deleted_at) return 2
+  if (message.deleted_at) return 3
+  if (message.cache_unavailable) return 2
   if (message.recalled_at) return 1
   return 0
 }

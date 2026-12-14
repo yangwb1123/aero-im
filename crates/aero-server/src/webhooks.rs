@@ -306,6 +306,9 @@ async fn dispatch_event<S: WebhookSender + ?Sized>(
     event: &RoomEvent,
     now: i64,
 ) -> bool {
+    if matches!(event, RoomEvent::ChannelTopicChanged { .. }) {
+        return true;
+    }
     let Some(room) = event.room_id() else {
         return true;
     };

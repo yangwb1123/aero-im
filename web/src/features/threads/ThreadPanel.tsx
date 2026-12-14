@@ -37,15 +37,17 @@ export function ThreadPanel(props: {
     <IrisDialogContent class="thread-dialog">
       <IrisDialogTitle>消息线程</IrisDialogTitle>
       <IrisDialogDescription>按原始消息查看直接回复；线程回复复用已有可靠发送队列。发送确认与已读不同。</IrisDialogDescription>
-      <div class="thread-actions"><IrisButton size="sm" variant="outline" disabled={state.loading() || state.saving()} onClick={state.newest}>刷新线程 / 回到第一页</IrisButton>
+      <div class="thread-actions"><IrisButton size="sm" variant="outline" disabled={state.loading() || state.saving() || !!state.root()?.cache_unavailable} onClick={state.newest}>刷新线程 / 回到第一页</IrisButton>
         <IrisDialogClose class="session-close">关闭</IrisDialogClose></div>
       <Show when={state.loading()}><p role="status">正在读取线程…</p></Show>
       <Show when={state.error()}><p role="alert">{state.error()}</p></Show>
       <Show when={state.notice() || notice()}><p role="status">{notice() || state.notice()}</p></Show>
       <Show when={state.root()}>{(root) => <section aria-label="线程原消息" class="thread-root">
-        <strong>{props.participantName(root().sender_id)}</strong>
-        <Show when={!root().deleted_at && !root().recalled_at} fallback={<em>原消息已删除或撤回</em>}>
-          <MessageBlocks blocks={root().blocks ?? []} participantName={props.participantName} />
+        <Show when={!root().cache_unavailable} fallback={<em>消息已不可用</em>}>
+          <strong>{props.participantName(root().sender_id)}</strong>
+          <Show when={!root().deleted_at && !root().recalled_at} fallback={<em>原消息已删除或撤回</em>}>
+            <MessageBlocks blocks={root().blocks ?? []} participantName={props.participantName} />
+          </Show>
         </Show>
       </section>}</Show>
       <Show when={state.live()}>
@@ -64,9 +66,11 @@ export function ThreadPanel(props: {
         <p class="muted">线程独立静音：{state.muted() ? '已静音' : '未静音'}。关注/级别不会解除静音，通知仍受房间/工作区静音及 DND/一次性暂停限制。</p>
         <Show when={state.retry()}>{(intent) => <IrisButton size="sm" disabled={state.saving()} onClick={() => { if (window.confirm(intent().kind === 'read' ? '重试会按新的服务端处理时刻标记全部已读，可能包含新回复。确认？' : '重试原线程设置？保留原目标/输入，可能覆盖另一设备的新设置。')) void state.mutate(intent()) }}>重试原线程设置</IrisButton>}</Show>
         <ul class="thread-replies"><For each={state.replies()}>{(message) => <li data-thread-message-id={message.id}>
-          <header><strong>{props.participantName(message.sender_id)}</strong><time>{messageTime(message.created_at)}</time></header>
-          <Show when={!message.deleted_at && !message.recalled_at} fallback={<em>{message.deleted_at ? '消息已删除' : '消息已撤回'}</em>}>
-            <MessageBlocks blocks={message.blocks ?? []} participantName={props.participantName} />
+          <Show when={!message.cache_unavailable} fallback={<em>消息已不可用</em>}>
+            <header><strong>{props.participantName(message.sender_id)}</strong><time>{messageTime(message.created_at)}</time></header>
+            <Show when={!message.deleted_at && !message.recalled_at} fallback={<em>{message.deleted_at ? '消息已删除' : '消息已撤回'}</em>}>
+              <MessageBlocks blocks={message.blocks ?? []} participantName={props.participantName} />
+            </Show>
           </Show>
         </li>}</For></ul>
         <Show when={state.hasNext()}><IrisButton size="sm" variant="outline" disabled={state.loading() || state.saving()} onClick={state.next}>下一页回复</IrisButton></Show>

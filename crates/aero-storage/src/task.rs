@@ -18,10 +18,15 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 mod action_item_batch;
 mod create;
+mod edit;
+#[cfg(test)]
+mod edit_db_tests;
+mod history;
 pub use action_item_batch::{
     ActionItemBatchError, MAX_ACTION_ITEM_BATCH_KEY_LEN, MAX_ACTION_ITEM_BATCH_SIZE,
 };
 pub use create::NewTask;
+pub use edit::{TaskField, TaskPatch};
 
 /// Task status: a freshly created, not-yet-started task.
 pub const STATUS_OPEN: &str = "open";
@@ -97,6 +102,8 @@ pub enum TaskWriteError {
     SourceMessageNotInRoom,
     #[error("creation key was reused with different task input")]
     IdempotencyConflict,
+    #[error("task changed after it was loaded")]
+    EditConflict,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -131,49 +138,38 @@ fn row_to_model(r: Row) -> Task {
 /// Apply the same positive membership gates as
 /// `ImService::assert_room_access` while holding the membership rows stable for
 /// the surrounding task transaction.
-async fn is_effective_room_member(
+async fn lock_room_member(
     tx: &mut Transaction<'_, Postgres>,
     room: RoomId,
     participant: ParticipantId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
-        r"SELECT true
-            FROM room_members membership
-            JOIN rooms room
-              ON room.id = membership.room_id
-            JOIN workspaces workspace
-              ON workspace.id = room.workspace_id
-            JOIN workspace_members workspace_membership
-              ON workspace_membership.workspace_id = room.workspace_id
-             AND workspace_membership.participant_id = membership.participant_id
-            JOIN participants participant
-              ON participant.id = membership.participant_id
-             AND participant.deleted_at IS NULL
-           WHERE membership.room_id = $1
-             AND membership.participant_id = $2
-             AND NOT EXISTS (
-                 SELECT 1
-                   FROM workspace_deactivations deactivated
-                  WHERE deactivated.workspace_id = room.workspace_id
-                    AND deactivated.participant_id = membership.participant_id
-             )
-             AND (
-                 participant.kind <> 'human'
-                 OR NOT workspace.require_2fa
-                 OR EXISTS (
-                     SELECT 1
-                       FROM totp_secrets totp
-                      WHERE totp.participant_id = membership.participant_id
-                        AND totp.activated
-                 )
-             )
-           FOR SHARE OF membership, room, workspace, workspace_membership, participant",
-    )
-    .bind(room.to_uuid())
-    .bind(participant.to_uuid())
-    .fetch_optional(&mut **tx)
-    .await
-    .map(|row| row.is_some())
+    sqlx::query_scalar("SELECT aero_effective_room_access($1, $2, NULL)")
+        .bind(room.to_uuid())
+        .bind(participant.to_uuid())
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// Return assignee eligibility separately so an already-completed creation
+/// remains replayable if its original assignee subsequently loses access.
+async fn lock_task_access(
+    tx: &mut Transaction<'_, Postgres>,
+    room: RoomId,
+    actor: ParticipantId,
+    assignee: Option<ParticipantId>,
+) -> Result<bool, TaskWriteError> {
+    let assignee = assignee.filter(|id| *id != actor);
+    let mut assignee_allowed = true;
+    if let Some(id) = assignee.filter(|id| *id < actor) {
+        assignee_allowed = lock_room_member(tx, room, id).await?;
+    }
+    if !lock_room_member(tx, room, actor).await? {
+        return Err(TaskWriteError::ActorNotMember);
+    }
+    if let Some(id) = assignee.filter(|id| *id > actor) {
+        assignee_allowed = lock_room_member(tx, room, id).await?;
+    }
+    Ok(assignee_allowed)
 }
 
 async fn source_message_is_visible_in_room(
@@ -181,21 +177,31 @@ async fn source_message_is_visible_in_room(
     room: RoomId,
     message: MessageId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
-        r"SELECT true
+    let expires_at = sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(
+        r"SELECT expires_at
             FROM messages
            WHERE id = $1
              AND room_id = $2
              AND deleted_at IS NULL
              AND recalled_at IS NULL
-             AND (expires_at IS NULL OR expires_at > now())
            FOR SHARE",
     )
     .bind(message.to_uuid())
     .bind(room.to_uuid())
     .fetch_optional(&mut **tx)
-    .await
-    .map(|row| row.is_some())
+    .await?;
+    match expires_at {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        // A lock wait can cross the deadline even when the tuple itself never
+        // changes. Read the wall clock after acquiring the source row lock.
+        Some(Some(expires_at)) => {
+            sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
+                .bind(expires_at)
+                .fetch_one(&mut **tx)
+                .await
+        }
+    }
 }
 
 /// Repository over the `tasks` table (room to-do items).
@@ -343,85 +349,6 @@ impl TaskRepo {
             .await?;
         Ok(rows.into_iter().map(row_to_model).collect())
     }
-
-    /// Apply a partial edit to a task, bumping `updated_at`. The task row is
-    /// locked first, then the actor and any replacement assignee are checked
-    /// against the task's current room inside the same transaction.
-    ///
-    /// # Errors
-    /// Propagates any [`sqlx::Error`] from the update.
-    pub async fn update(
-        &self,
-        id: TaskId,
-        actor: ParticipantId,
-        title: Option<&str>,
-        assignee: Option<ParticipantId>,
-        due_at: Option<time::OffsetDateTime>,
-        status: Option<&str>,
-    ) -> Result<bool, TaskWriteError> {
-        let mut tx = self.pool.begin().await?;
-        let room = sqlx::query_scalar::<_, uuid::Uuid>(
-            "SELECT room_id FROM tasks WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id.to_uuid())
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(RoomId::from_uuid)
-        .ok_or(TaskWriteError::NotFound)?;
-        if !is_effective_room_member(&mut tx, room, actor).await? {
-            return Err(TaskWriteError::ActorNotMember);
-        }
-        if let Some(assignee) = assignee {
-            if !is_effective_room_member(&mut tx, room, assignee).await? {
-                return Err(TaskWriteError::AssigneeNotMember);
-            }
-        }
-
-        let result = sqlx::query(
-            r"UPDATE tasks
-                 SET title = COALESCE($2, title),
-                     assignee_id = COALESCE($3, assignee_id),
-                     due_at = COALESCE($4, due_at),
-                     status = COALESCE($5, status),
-                     updated_at = now()
-               WHERE id = $1",
-        )
-        .bind(id.to_uuid())
-        .bind(title)
-        .bind(assignee.map(|a| a.to_uuid()))
-        .bind(due_at)
-        .bind(status)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Delete a task only while `actor` remains an effective member of its room.
-    /// The row lock and access check share the delete transaction.
-    ///
-    /// # Errors
-    /// Propagates any [`sqlx::Error`] from the delete.
-    pub async fn delete(&self, id: TaskId, actor: ParticipantId) -> Result<bool, TaskWriteError> {
-        let mut tx = self.pool.begin().await?;
-        let room = sqlx::query_scalar::<_, uuid::Uuid>(
-            "SELECT room_id FROM tasks WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id.to_uuid())
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(RoomId::from_uuid)
-        .ok_or(TaskWriteError::NotFound)?;
-        if !is_effective_room_member(&mut tx, room, actor).await? {
-            return Err(TaskWriteError::ActorNotMember);
-        }
-        let result = sqlx::query("DELETE FROM tasks WHERE id = $1")
-            .bind(id.to_uuid())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
 }
 
 #[cfg(test)]
@@ -454,7 +381,7 @@ mod tests {
 mod db_tests {
     use super::*;
 
-    fn pool() -> PgPool {
+    pub(super) fn pool() -> PgPool {
         let url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://aero:aero_dev_pw@localhost:5432/aero".into());
         sqlx::postgres::PgPoolOptions::new()
@@ -464,7 +391,7 @@ mod db_tests {
     }
 
     /// Create a throwaway participant so the test is self-contained.
-    async fn participant(p: &PgPool) -> ParticipantId {
+    pub(super) async fn participant(p: &PgPool) -> ParticipantId {
         let id = ParticipantId::new();
         sqlx::query("INSERT INTO participants (id, kind, display_name) VALUES ($1, 'human', $2)")
             .bind(id.to_uuid())
@@ -475,7 +402,7 @@ mod db_tests {
         id
     }
 
-    async fn room_with_members(
+    pub(super) async fn room_with_members(
         p: &PgPool,
         creator: ParticipantId,
         members: &[ParticipantId],

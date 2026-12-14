@@ -1,0 +1,11 @@
+.public-live-chat { min-width: 0; display: grid; gap: .5rem; }
+.public-live-chat h4, .public-live-chat h5, .public-live-chat p { margin: 0; }
+.public-live-chat-history { min-width: 0; display: grid; gap: .5rem; }
+.public-live-chat-list { display: grid; gap: .5rem; max-height: min(17rem, 32dvh); overflow: auto; margin: 0; padding: .5rem .65rem; list-style: none; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-md, .5rem); }
+.public-live-chat-list li { min-width: 0; overflow-wrap: anywhere; }
+.public-live-chat-list li + li { padding-top: .45rem; border-top: 1px solid var(--iris-border); }
+.public-live-chat-list li p { white-space: pre-wrap; }
+.public-live-chat-meta { display: flex; flex-wrap: wrap; gap: .35rem .7rem; align-items: baseline; }
+.public-live-chat-meta span, .public-live-chat-meta time, .public-live-chat-form > span { color: var(--iris-muted); font-size: .85rem; }
+.public-live-chat-form { display: grid; gap: .35rem; }
+.public-live-chat-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }

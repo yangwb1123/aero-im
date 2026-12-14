@@ -4,6 +4,9 @@ import { isUlid } from '../../core/api/validation'
 export type SearchMode = 'fts' | 'hybrid' | 'vector'
 export interface SearchResponse { results: Array<{ score: number; message: Message }> }
 export interface AiAnswer { answer: string; citations: string[] }
+export const ROOM_SUMMARY_LIMITS = [20, 50, 100] as const
+export type RoomSummaryLimit = typeof ROOM_SUMMARY_LIMITS[number]
+export const DEFAULT_ROOM_SUMMARY_LIMIT: RoomSummaryLimit = 50
 
 /** Persisted owner/workspace projection returned by the saved-search endpoints. */
 export interface SavedSearch {
@@ -14,6 +17,7 @@ export interface SavedSearch {
   query: string
   created_at: string
 }
+export type SavedSearchPageRow = SavedSearch & { notify_new: boolean }
 
 /** Server-side limits mirrored by the input checks (Unicode scalar values). */
 export const SAVED_SEARCH_NAME_MAX = 256
@@ -62,11 +66,15 @@ export function savedSearchRow(value: unknown, workspace: string, participant: s
  * server's `(created_at,id)` keyset; the caller keeps only this page and uses
  * the last id as the next cursor. Historical oversized rows stay readable.
  */
-export function savedSearchPage(value: unknown, workspace: string, participant: string): SavedSearch[] {
+export function savedSearchPage(value: unknown, workspace: string, participant: string): SavedSearchPageRow[] {
   if (!Array.isArray(value) || value.length > SAVED_SEARCH_PAGE_LIMIT) {
     throw new Error(`保存搜索页无效或超过 ${SAVED_SEARCH_PAGE_LIMIT} 条`)
   }
-  const rows = value.map((row) => savedSearchRow(row, workspace, participant))
+  const rows = value.map((row) => {
+    if (!object(row) || typeof row.notify_new !== 'boolean') throw new Error('保存搜索监控状态无效')
+    const { notify_new, ...saved } = row
+    return { ...savedSearchRow(saved, workspace, participant), notify_new }
+  })
   for (let index = 1; index < rows.length; index += 1) {
     const previous = rows[index - 1]
     const current = rows[index]
@@ -122,9 +130,9 @@ export const researchApi = {
       body: { query: query.trim(), mode, limit: 30 },
     })
   },
-  summarizeRoom(roomId: string, operationId: string): Promise<{ summary: string }> {
+  summarizeRoom(roomId: string, operationId: string, lastN: RoomSummaryLimit = DEFAULT_ROOM_SUMMARY_LIMIT): Promise<{ summary: string }> {
     return request('POST', '/api/ai/summarize', {
-      headers: { 'Idempotency-Key': operationId }, body: { room_id: roomId, last_n: 50 },
+      headers: { 'Idempotency-Key': operationId }, body: { room_id: roomId, last_n: lastN },
     })
   },
   askRoom(roomId: string, question: string, operationId: string): Promise<AiAnswer> {
@@ -136,7 +144,7 @@ export const researchApi = {
   listSavedSearches(workspaceId: string, before: string | undefined, signal: AbortSignal): Promise<unknown> {
     const params = new URLSearchParams({ limit: String(SAVED_SEARCH_PAGE_LIMIT) })
     if (before !== undefined) params.set('before', before)
-    return request('GET', `/api/workspaces/${encodeURIComponent(workspaceId)}/saved-searches?${params}`, {
+    return request('GET', `/api/workspaces/${encodeURIComponent(workspaceId)}/saved-searches/page?${params}`, {
       signal, maxResponseBytes: SAVED_SEARCH_RESPONSE_BYTES,
     })
   },

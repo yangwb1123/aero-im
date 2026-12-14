@@ -10,7 +10,10 @@ use std::str::FromStr;
 
 use aero_auth::AuthUser;
 use aero_common::{Error as AeroError, ParticipantId, RoomId, WorkspaceId};
-use aero_storage::{MAX_CHANNEL_DESCRIPTION_CHARS, MAX_CHANNEL_TOPIC_CHARS};
+use aero_storage::{
+    room::ChannelMetaExpectation, ChannelMetaPatch, MAX_CHANNEL_DESCRIPTION_CHARS,
+    MAX_CHANNEL_TOPIC_CHARS,
+};
 use axum::{
     extract::{Path, Query, State},
     routing::{get, patch, post},
@@ -21,6 +24,9 @@ use serde::Deserialize;
 use crate::error::ApiResult;
 use crate::state::AppState;
 
+mod topic;
+mod visibility;
+
 /// All channel routes, ready to `.merge` into the gateway router.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -30,8 +36,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/rooms/:id/archive", post(archive_channel))
         .route(
             "/api/rooms/:id/channel",
-            axum::routing::patch(update_channel),
+            get(visibility::get).patch(update_channel),
         )
+        .route("/api/rooms/:id/channel-topic", get(topic::get))
         .route(
             "/api/rooms/:id/post-policy",
             get(get_post_policy).put(set_post_policy),
@@ -59,13 +66,15 @@ fn parse_workspace(s: &str) -> Result<WorkspaceId, AeroError> {
 #[derive(serde::Deserialize, Default)]
 struct ListChannelsQuery {
     /// Optional case-insensitive substring name filter (`ILIKE '%q%'`).
-    #[serde(default)]
     q: Option<String>,
+    /// Optional response bound. Omitted by legacy clients.
+    limit: Option<u32>,
 }
 
 /// `GET /api/workspaces/:id/channels` — the workspace's public, joinable
 /// channels. Caller must be a member of the workspace. An optional `?q=` query
 /// parameter performs a case-insensitive substring match on the channel name.
+/// `limit` is optional (1–100); channel IDs break ties in creation time.
 async fn list_channels(
     State(s): State<AppState>,
     auth: AuthUser,
@@ -74,8 +83,13 @@ async fn list_channels(
 ) -> ApiResult<Json<serde_json::Value>> {
     let ws = parse_workspace(&id_str)?;
     let channels =
-        s.im.list_workspace_channels(auth.participant_id, ws, params.q.as_deref())
-            .await?;
+        s.im.list_workspace_channels_with_limit(
+            auth.participant_id,
+            ws,
+            params.q.as_deref(),
+            params.limit,
+        )
+        .await?;
     Ok(Json(
         serde_json::to_value(channels).map_err(AeroError::from)?,
     ))
@@ -137,6 +151,11 @@ struct UpdateChannelReq {
     description: Option<Option<String>>,
     #[serde(default)]
     is_private: Option<bool>,
+    /// Optional current visibility observed by the client before confirming.
+    expected_is_private: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    #[allow(clippy::option_option)]
+    expected_topic: Option<Option<String>>,
 }
 
 /// Distinguish "absent" from "present and null" for a nullable JSON field, so a
@@ -152,7 +171,8 @@ where
 }
 
 /// `PATCH /api/rooms/:id/channel` — update channel metadata (topic, description,
-/// visibility). Only provided fields change. Caller must be a member of the room.
+/// visibility). Only provided fields change. Requires current channel management.
+/// A stale `expected_is_private` or `expected_topic` returns 409 before any field is changed.
 async fn update_channel(
     State(s): State<AppState>,
     auth: AuthUser,
@@ -188,34 +208,22 @@ async fn update_channel(
         .into());
     }
 
-    // Snapshot the metadata the request touches BEFORE the setter mutates it, so
-    // the post-write diff records true old→new values (compliance audit trail).
-    // Best-effort: a read failure simply yields no "before" and is logged later.
     s.im.assert_channel_access(auth.participant_id, room)
         .await?;
-    let before = read_channel_meta(&s, room).await;
-
-    s.im.set_channel_meta(
+    s.im.set_channel_meta_with_expectations(
         auth.participant_id,
         room,
-        topic.clone(),
-        description.clone(),
-        req.is_private,
+        ChannelMetaPatch {
+            topic,
+            description,
+            is_private: req.is_private,
+        },
+        ChannelMetaExpectation {
+            is_private: req.expected_is_private,
+            topic: req.expected_topic,
+        },
     )
     .await?;
-
-    // Diff old-vs-new and emit ONE audit row per PATCH listing only the fields
-    // that actually changed. The setter already committed; auditing is
-    // best-effort and never fails the request.
-    if let Some(before) = before {
-        let after = read_channel_meta(&s, room).await;
-        if let Some(after) = after {
-            let changed = diff_channel_meta(&before, &after);
-            if !changed.is_empty() {
-                audit_channel_meta_changed(&s, room, auth.participant_id, changed).await;
-            }
-        }
-    }
     Ok(Json(serde_json::json!({ "updated": true })))
 }
 
@@ -251,7 +259,8 @@ async fn set_post_policy(
     if let Some(before) = before {
         let after = read_channel_meta(&s, room).await;
         if let Some(after) = after {
-            let changed = diff_channel_meta(&before, &after);
+            let mut changed = diff_channel_meta(&before, &after);
+            changed.retain(|field| field["field"] == "post_policy");
             if !changed.is_empty() {
                 audit_channel_meta_changed(&s, room, auth.participant_id, changed).await;
             }
@@ -306,13 +315,8 @@ async fn list_topic_history(
 
 // --------------------------------------------------- metadata change audit trail
 //
-// Channel topic/description/visibility/post-policy edits are privileged room
-// administration — the same class as `channel_role.changed`, which IS audited.
-// These helpers close that asymmetry: snapshot the room's metadata before the
-// service setter, diff it after, and (when anything changed) append ONE
-// `channel.metadata_changed` audit row per request. Modeled on
-// [`crate::channel_roles::audit_role_changed`]: resolve the room's workspace,
-// best-effort `s.audit.append`, warn-on-fail, never fail the request.
+// Post-policy PUT retains the existing metadata audit. Metadata PATCH instead
+// records changes to its own fields in the transaction that applies them.
 
 /// The subset of channel metadata covered by the audit trail, snapshotted before
 /// and after a mutation so the change can be diffed. `topic`/`description` are
@@ -686,40 +690,20 @@ mod db_tests {
         let audit = AuditRepo::new(p.clone());
         let (ws, room, actor) = fixture(&p).await;
 
-        // --- A real edit: topic (unset -> set), description (unset -> set),
-        //     visibility (false -> true). Snapshot before, mutate, diff, audit ---
+        // A real edit through the metadata repository: topic and description
+        // unset → set and visibility false → true, with one audit event.
         let before = read_meta(&p, room).await;
         assert_eq!(before.topic, None);
         assert_eq!(before.description, None);
         assert!(!before.is_private);
 
-        rooms.set_topic(room, Some("daily standup")).await.unwrap();
+        let patch = ChannelMetaPatch {
+            topic: Some(Some("daily standup".into())),
+            description: Some(Some("the team channel".into())),
+            is_private: Some(true),
+        };
         rooms
-            .set_description(room, Some("the team channel"))
-            .await
-            .unwrap();
-        rooms.set_visibility(room, true).await.unwrap();
-
-        let after = read_meta(&p, room).await;
-        let changed = diff_channel_meta(&before, &after);
-        assert_eq!(changed.len(), 3, "topic + description + visibility changed");
-        assert!(!changed.is_empty());
-
-        // Append the audit row exactly as `audit_channel_meta_changed` does.
-        let workspace = rooms
-            .room_workspace(room)
-            .await
-            .unwrap()
-            .expect("room has workspace");
-        assert_eq!(workspace, ws);
-        audit
-            .append(
-                workspace,
-                Some(actor),
-                "channel.metadata_changed",
-                Some(&room.to_string()),
-                serde_json::json!({ "room_id": room.to_string(), "changed": changed }),
-            )
+            .patch_channel_authorized(room, actor, patch.clone())
             .await
             .unwrap();
 
@@ -757,16 +741,10 @@ mod db_tests {
 
         // --- A no-op change writes nothing: re-applying identical values yields an
         //     empty diff, so no second audit row is appended ---
-        let before2 = read_meta(&p, room).await;
-        rooms.set_topic(room, Some("daily standup")).await.unwrap();
         rooms
-            .set_description(room, Some("the team channel"))
+            .patch_channel_authorized(room, actor, patch)
             .await
             .unwrap();
-        rooms.set_visibility(room, true).await.unwrap();
-        let after2 = read_meta(&p, room).await;
-        let changed2 = diff_channel_meta(&before2, &after2);
-        assert!(changed2.is_empty(), "identical re-apply is a no-op diff");
 
         let trail2 = audit.list_for_workspace(ws, None, None).await.unwrap();
         let repeats = trail2

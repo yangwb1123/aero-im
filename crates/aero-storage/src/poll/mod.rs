@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 
 mod create;
+mod history;
 pub use create::NewPoll;
 
 /// Minimum / maximum number of options a poll may have. A poll needs at least two

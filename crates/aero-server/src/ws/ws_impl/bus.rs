@@ -205,13 +205,30 @@ pub async fn run_bus_listener(state: AppState, cancel: CancellationToken) -> any
 /// [`RoomEvent`], expand recipients (via cache), and fan out to the local Hub.
 async fn handle_room_event_sub(state: &AppState, sub: Box<dyn aero_bus::Subscription + Send>) {
     use aero_common::RoomEvent;
+    let raw = serde_json::from_slice::<serde_json::Value>(sub.payload());
+    if let Ok(value) = &raw {
+        if value.get("kind").and_then(serde_json::Value::as_str) == Some("direct_call_v1") {
+            match super::direct_call::dispatch::handle_bus_frame(
+                state,
+                sub.subject(),
+                value.clone(),
+            )
+            .await
+            {
+                Ok(()) => ack_or_warn(sub, "direct_call_frame_handled").await,
+                Err(error) => {
+                    warn!(%error, "direct call fan-out failed; leaving bus message unacked");
+                }
+            }
+            return;
+        }
+    }
     // Two-phase decode: lift the publish-time `"seq"` stamp off the raw JSON
     // *before* the typed `Deserialize` of the RoomEvent drops unknown keys.
-    let parsed: Result<(RoomEvent, Option<u64>), _> =
-        serde_json::from_slice::<serde_json::Value>(sub.payload()).and_then(|value| {
-            let seq = aero_bus::extract_seq(&value);
-            Ok((serde_json::from_value::<RoomEvent>(value)?, seq))
-        });
+    let parsed: Result<(RoomEvent, Option<u64>), _> = raw.and_then(|value| {
+        let seq = aero_bus::extract_seq(&value);
+        Ok((serde_json::from_value::<RoomEvent>(value)?, seq))
+    });
     match parsed {
         Ok((event, seq)) => {
             // Publisher topology is a cluster event. Fold it into this node's
@@ -225,6 +242,43 @@ async fn handle_room_event_sub(state: &AppState, sub: Box<dyn aero_bus::Subscrip
                 ..
             }) = &event
             {
+                match state
+                    .calls
+                    .sfu_media_leg_is_current(*call_id, publisher.participant, *leg_generation)
+                    .await
+                {
+                    Ok(false) if *active => {
+                        ack_or_warn(sub, "stale_sfu_publisher").await;
+                        return;
+                    }
+                    Ok(false) => {
+                        // An expired publisher may have no hosting gateway left.
+                        // Both Redis removals fence a concurrent newer join.
+                        if let Err(error) = state
+                            .call_roster
+                            .leave_generation(*call_id, publisher.participant, *leg_generation)
+                            .await
+                        {
+                            warn!(%call_id, %error, "SFU publisher roster cleanup failed; Redis TTL remains active");
+                        }
+                        if let Err(error) = state
+                            .call_orchestrator
+                            .cleanup_departed_group_route(
+                                *call_id,
+                                publisher.participant,
+                                *leg_generation,
+                            )
+                            .await
+                        {
+                            warn!(%call_id, %error, "SFU publisher route cleanup failed; Redis TTL remains active");
+                        }
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        warn!(%call_id, %error, "SFU publisher recheck failed; leaving bus message unacked");
+                        return;
+                    }
+                }
                 if let Some(topology) = state.call_supervisor.observe_sfu_publisher(
                     *call_id,
                     publisher.clone(),

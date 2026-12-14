@@ -44,12 +44,15 @@ pub(crate) fn build(
     ));
 
     let bridge_subscribers = BridgeSubscriberRegistry::default();
-    let call_supervisor = Arc::new(CallBridgeSupervisor::new(
-        sfu_router.clone(),
-        sfu_forwarder,
-        bridge_factory,
-        bridge_subscribers.clone(),
-    ));
+    let call_supervisor = Arc::new(
+        CallBridgeSupervisor::new(
+            sfu_router.clone(),
+            sfu_forwarder,
+            bridge_factory,
+            bridge_subscribers.clone(),
+        )
+        .with_media_access_checks(calls.clone()),
+    );
 
     info!(
         node = %public_base_url,

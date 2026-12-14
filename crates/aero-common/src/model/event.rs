@@ -108,6 +108,8 @@ pub enum RoomEvent {
         participant: ParticipantId,
         op: MembershipOp,
     },
+    /// Tell active clients to re-read the current topic under room authority.
+    ChannelTopicChanged { room_id: RoomId },
     /// WebRTC signaling (P3/P6).
     Call(CallEvent),
     /// A poll was created, voted on, or closed. Fans out to the whole room so
@@ -189,6 +191,7 @@ impl RoomEvent {
             | RoomEvent::NotifyBatch { room_id, .. }
             | RoomEvent::Pin { room_id, .. }
             | RoomEvent::Membership { room_id, .. }
+            | RoomEvent::ChannelTopicChanged { room_id }
             | RoomEvent::Poll { room_id, .. }
             | RoomEvent::CanvasOp { room_id, .. }
             | RoomEvent::MessageSeen { room_id, .. }

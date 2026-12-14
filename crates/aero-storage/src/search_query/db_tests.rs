@@ -81,6 +81,97 @@ async fn remove_workspace(p: &PgPool, workspace: WorkspaceId) {
         .expect("delete workspace");
 }
 
+#[tokio::test]
+#[ignore = "requires live Postgres"]
+async fn advanced_search_excludes_unavailable_rows_from_results_and_totals() {
+    let p = pool();
+    let actor = participant(&p).await;
+    let workspace = workspace(&p, actor).await;
+    let room = room(&p, workspace, actor).await;
+    join(&p, room, actor).await;
+    let messages = MessageRepo::new(p.clone());
+    let repo = AdvancedSearchRepo::new(p.clone());
+    let mut ids = Vec::new();
+    for text in [
+        "visible one",
+        "visible two",
+        "expired lookup",
+        "withdrawn lookup",
+    ] {
+        ids.push(
+            messages
+                .insert(NewMessage {
+                    room_id: room,
+                    sender_id: actor,
+                    blocks: vec![Block::text(text)],
+                    reply_to: None,
+                    metadata: serde_json::Value::Null,
+                    expires_at: None,
+                })
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    sqlx::query(
+        "UPDATE messages SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(ids[2].to_uuid())
+    .execute(&p)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE messages
+            SET recalled_at = clock_timestamp(), recalled_by = sender_id, searchable_text = '', blocks = '[]'
+          WHERE id = $1",
+    )
+    .bind(ids[3].to_uuid())
+    .execute(&p)
+    .await
+    .unwrap();
+
+    let query = parse_search_query(&format!("in:{room}"));
+    assert_eq!(repo.count(actor, workspace, &query).await.unwrap(), 2);
+    let facets = repo.facets(actor, workspace, &query, 10).await.unwrap();
+    assert_eq!(facets.rooms[0].count, 2);
+    assert_eq!(facets.senders[0].count, 2);
+    let (first, next) = repo
+        .search_page(actor, workspace, &query, 1, None)
+        .await
+        .unwrap();
+    let cursor = next.expect("another visible row follows the first page");
+    assert_eq!(cursor.id, first[0].message.id);
+    let (last, terminal) = repo
+        .search_page(actor, workspace, &query, 1, Some(cursor))
+        .await
+        .unwrap();
+    assert!(terminal.is_none(), "a full final page has no next cursor");
+    assert_ne!(last[0].message.id, first[0].message.id);
+    assert!(ids[..2].contains(&first[0].message.id) && ids[..2].contains(&last[0].message.id));
+    assert!(!repo
+        .suggest_terms(actor, workspace, "expire", 5)
+        .await
+        .unwrap()
+        .iter()
+        .any(|word| word == "expired"));
+    sqlx::query("DELETE FROM messages WHERE room_id = $1")
+        .bind(room.to_uuid())
+        .execute(&p)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM room_members WHERE room_id = $1")
+        .bind(room.to_uuid())
+        .execute(&p)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM rooms WHERE id = $1")
+        .bind(room.to_uuid())
+        .execute(&p)
+        .await
+        .unwrap();
+    remove_workspace(&p, workspace).await;
+}
+
 /// `from:` narrows to one sender; `in:` excludes hits from other rooms; bare
 /// free text matches across all the caller's rooms — all within the SQL
 /// membership boundary.

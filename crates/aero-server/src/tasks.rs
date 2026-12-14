@@ -19,6 +19,7 @@ use std::str::FromStr;
 
 use aero_auth::AuthUser;
 use aero_common::{Error as AeroError, MessageId, ParticipantId, RoomId, TaskId};
+use aero_storage::task::{TaskField, TaskPatch};
 use aero_storage::{validate_status, Task, TaskRepo, TaskWriteError};
 use axum::{
     extract::{Path, Query, State},
@@ -81,6 +82,9 @@ fn map_task_write_error(error: TaskWriteError) -> AeroError {
         TaskWriteError::NotFound => AeroError::NotFound("task".into()),
         TaskWriteError::IdempotencyConflict => {
             AeroError::Conflict("task creation key input changed".into())
+        }
+        TaskWriteError::EditConflict => {
+            AeroError::Conflict("task changed after it was loaded".into())
         }
         TaskWriteError::ActorNotMember => {
             AeroError::Forbidden("task room access was revoked".into())
@@ -261,20 +265,41 @@ struct UpdateTaskReq {
     /// New assignee; absent ⇒ keep the current one.
     #[serde(default)]
     assignee_id: Option<String>,
+    /// Explicitly remove the assignee. `assignee_id: null` remains a no-op.
+    #[serde(default)]
+    clear_assignee: bool,
     /// New due date, RFC 3339; absent ⇒ keep the current one.
     #[serde(default, with = "time::serde::rfc3339::option")]
     due_at: Option<time::OffsetDateTime>,
+    /// Explicitly remove the deadline. `due_at: null` remains a no-op.
+    #[serde(default)]
+    clear_due_at: bool,
     /// New status (`open` | `in_progress` | `done`); absent ⇒ keep the current one.
     #[serde(default)]
     status: Option<String>,
+    /// Reject a stale edit against the exact `updated_at` read by the client.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    expected_updated_at: Option<time::OffsetDateTime>,
+}
+
+fn nullable_task_field<T>(
+    value: Option<T>,
+    clear: bool,
+    name: &str,
+) -> Result<TaskField<T>, AeroError> {
+    match (value, clear) {
+        (Some(_), true) => Err(AeroError::Invalid(format!("cannot set and clear {name}"))),
+        (Some(value), false) => Ok(TaskField::Set(value)),
+        (None, true) => Ok(TaskField::Clear),
+        (None, false) => Ok(TaskField::Keep),
+    }
 }
 
 /// `PATCH /api/tasks/:tid` — edit a task (any member with room access may edit).
 /// Resolves the task's room and asserts access first (`404` if unknown, `403` if
 /// not a member). `title` / `assignee_id` / `due_at` / `status` are each optional;
-/// an omitted field keeps its current value. A blank/over-long title, malformed
-/// `assignee_id` / `due_at`, or an unrecognized `status` is `400`. Returns the
-/// updated task.
+/// an omitted field keeps its current value. `clear_assignee` and `clear_due_at`
+/// remove the corresponding value. A stale `expected_updated_at` returns `409`.
 async fn update_task(
     State(s): State<AppState>,
     auth: AuthUser,
@@ -283,8 +308,8 @@ async fn update_task(
 ) -> ApiResult<Json<serde_json::Value>> {
     let id = parse_task(&id_str)?;
     // Establishes existence (`404`) and access (`403`) before parsing the edit.
-    // The repository repeats this check while holding the task row lock.
-    load_with_access(&s, id, auth.participant_id).await?;
+    // The repository fences current room access and the task in one transaction.
+    let task = load_with_access(&s, id, auth.participant_id).await?;
 
     let title = match req.title.as_deref() {
         Some(raw) => Some(clean_title(raw)?),
@@ -309,16 +334,20 @@ async fn update_task(
         }
     }
 
-    // Apply all fields in one authorized transaction, so an assignee validation
-    // failure cannot leave a title/status-only prefix committed.
-    if title.is_some() || assignee.is_some() || req.due_at.is_some() || status.is_some() {
-        repo(&s)
-            .update(id, auth.participant_id, title, assignee, req.due_at, status)
-            .await
-            .map_err(map_task_write_error)?;
-    }
-
-    Ok(reread(&s, id).await?)
+    let patch = TaskPatch {
+        title,
+        assignee: nullable_task_field(assignee, req.clear_assignee, "assignee")?,
+        due_at: nullable_task_field(req.due_at, req.clear_due_at, "due date")?,
+        status,
+        expected_updated_at: req.expected_updated_at,
+    };
+    let updated = repo(&s)
+        .patch(id, task.room_id, auth.participant_id, patch)
+        .await
+        .map_err(map_task_write_error)?;
+    Ok(Json(
+        serde_json::to_value(updated).map_err(AeroError::from)?,
+    ))
 }
 
 /// `DELETE /api/tasks/:tid` — delete a task (any member with room access may
@@ -340,4 +369,38 @@ async fn delete_task(
         return Err(AeroError::NotFound(format!("task {id}")).into());
     }
     Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_patch_preserves_legacy_null_and_distinguishes_clear() {
+        let legacy: UpdateTaskReq = serde_json::from_value(serde_json::json!({
+            "assignee_id": null,
+            "due_at": null,
+        }))
+        .unwrap();
+        assert!(
+            !legacy.clear_assignee && !legacy.clear_due_at && legacy.expected_updated_at.is_none()
+        );
+        assert!(matches!(
+            nullable_task_field(legacy.due_at, legacy.clear_due_at, "due date"),
+            Ok(TaskField::Keep)
+        ));
+
+        let edit: UpdateTaskReq = serde_json::from_value(serde_json::json!({
+            "clear_due_at": true,
+            "expected_updated_at": "2026-12-09T01:02:03.123456Z",
+        }))
+        .unwrap();
+        let expected = edit.expected_updated_at.unwrap();
+        assert_eq!(expected.microsecond(), 123_456);
+        assert!(matches!(
+            nullable_task_field(edit.due_at, edit.clear_due_at, "due date"),
+            Ok(TaskField::Clear)
+        ));
+        assert!(nullable_task_field(Some(expected), true, "due date").is_err());
+    }
 }

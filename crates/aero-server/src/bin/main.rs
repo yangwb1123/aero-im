@@ -243,6 +243,10 @@ async fn main() -> anyhow::Result<()> {
 
     // ---------- Background tasks ----------
     boot::spawn_background(&tracker, &state, &ai_shutdown, &services.ai_service);
+    tracker.spawn(aero_server::ws::run_direct_call_tasks(
+        state.clone(),
+        ai_shutdown.clone(),
+    ));
     if let Some(runtime) = snaplink_commercial {
         runtime.spawn(&tracker, ai_shutdown.clone());
     }

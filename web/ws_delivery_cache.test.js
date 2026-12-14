@@ -10,7 +10,7 @@ class Storage {
   getItem(k) { return this.values.get(k) ?? null; }
   setItem(k, v) { if (this.fail) throw Error('quota'); this.values.set(k, v); }
 }
-async function fixture(run) {
+async function fixture(run, options = { cursorScope: 'cache' }) {
   const previous = [globalThis.WebSocket, globalThis.location, console.error];
   const sockets = []; const storage = new Storage();
   class Socket {
@@ -22,11 +22,11 @@ async function fixture(run) {
       if (code !== 1000 && (code < 3000 || code > 4999)) throw new Error('browser forbids this close code');
       this.closes.push(code); this.readyState = 2;
     }
-    finishClose() { this.readyState = 3; this.handlers.close?.({ code: 1006 }); }
+    finishClose(code = 1006) { this.readyState = 3; this.handlers.close?.({ code }); }
     emit(frame) { this.handlers.message({ data: JSON.stringify(frame) }); }
   }
   globalThis.WebSocket = Socket; globalThis.location = { protocol: 'https:', host: 'example.test' }; console.error = () => {};
-  const client = new WsClient({ cursorStorage: storage, cursorScope: 'cache' });
+  const client = new WsClient({ cursorStorage: storage, ...options });
   try { client.connect('same-jwt', 'actor'); sockets[0].handlers.open(); await run({ client, socket: sockets[0], sockets, storage }); }
   finally { client.close(); globalThis.WebSocket = previous[0]; globalThis.location = previous[1]; console.error = previous[2]; }
 }
@@ -62,6 +62,59 @@ test('ordinary reconnect and refresh retain same secret/cache/since; unknown reg
   assert.deepEqual(next.frames.at(-1), { type: 'delivery_cache_resume', cache_id: CACHE, credential: registration.credential });
   assert.match(next.url, /since=m-1/); scope(next); ready(next); assert.equal(acks(next).at(-1).delivery_ordinal, 1);
 }));
+
+test('cache retries back off across accepted-scope sockets that close before delivery-ready', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  return fixture(({ client, socket, sockets }) => {
+    welcome(socket); session(socket); scope(socket); message(socket); ready(socket);
+    let current = socket;
+    for (const delay of [1000, 2000, 4000]) {
+      const count = sockets.length;
+      current.finishClose(1011);
+      t.mock.timers.tick(delay - 1);
+      assert.equal(sockets.length, count, `no retry before the ${delay}ms backoff`);
+      t.mock.timers.tick(1);
+      assert.equal(sockets.length, count + 1);
+      current = sockets.at(-1);
+      current.handlers.open(); welcome(current); session(current); scope(current); message(current, 2);
+      assert.equal(client.isAcceptedReady(), false);
+      assert.equal(client.sendMessage('room', [], null, 'original-uuid'), false);
+      assert.deepEqual(acks(current), []);
+    }
+    ready(current);
+    assert.equal(client.isAcceptedReady(), true);
+    current.finishClose(1011);
+    t.mock.timers.tick(999); assert.equal(sockets.length, 4);
+    t.mock.timers.tick(1); assert.equal(sockets.length, 5, 'an accepted barrier starts a fresh backoff');
+  });
+});
+
+test('manual cache retry expedites one connection without resetting an incomplete replay backoff', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  return fixture(({ client, socket, sockets }) => {
+    socket.finishClose(1011);
+    assert.equal(client.retryConnection(), true);
+    assert.equal(sockets.length, 2);
+    const manual = sockets.at(-1);
+    manual.handlers.open();
+    manual.finishClose(1011);
+    t.mock.timers.tick(1999); assert.equal(sockets.length, 2);
+    t.mock.timers.tick(1); assert.equal(sockets.length, 3);
+  });
+});
+
+test('default session mode keeps resetting retry backoff at native OPEN', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  return fixture(({ socket, sockets }) => {
+    socket.finishClose(1011);
+    t.mock.timers.tick(1000);
+    const retry = sockets.at(-1);
+    retry.handlers.open();
+    retry.finishClose(1011);
+    t.mock.timers.tick(999); assert.equal(sockets.length, 2);
+    t.mock.timers.tick(1); assert.equal(sockets.length, 3);
+  }, {});
+});
 
 test('old legacy/session/cache disk ledgers never certify a fresh volatile cache prefix', () => fixture(({ client, socket, storage }) => {
   for (const key of ['aero_delivery_cursors_v1:actor', `aero_session_delivery_cursors_v1:actor:${SID}`, `aero_cache_delivery_cursors_v1:actor:${SID}:${CACHE}`]) {

@@ -9,6 +9,7 @@ const sameOwner = (client, cache, generation) => client._deliveryCache === cache
 
 export function newDeliveryCache(client) {
   client._deliveryCache = { operation: null, credential: null, id: null, session: null, lost: false, storageBlocked: false, storageRetrying: false };
+  client.attempts = 0;
   resetCacheHandshake(client);
 }
 export function resetCacheHandshake(client) {
@@ -91,6 +92,8 @@ export function acceptCacheReady(client, msg) {
   cache.storageRetrying = false;
   client._cacheAcceptedReady = true;
   client._flushDeliveryAcks();
+  if (!accepting()) return;
+  client.attempts = 0;
   client._emit('cache_state', 'ready');
   if (!accepting()) return;
   client._emit('status', 'up');

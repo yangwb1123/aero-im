@@ -20,8 +20,10 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 mod authorization;
+mod listing;
 mod monitor_key;
 pub use authorization::SavedSearchMonitorUpdate;
+pub use listing::SavedSearchWithMonitor;
 use monitor_key::{delivery_id as monitor_delivery_id, lower_bound as monitor_lower_bound};
 
 /// Maximum number of user-facing saved searches returned in one page.
@@ -69,9 +71,9 @@ pub struct MonitoredSearch {
     /// This is deliberately separate from the user-facing `last_run_at`: manually
     /// running a saved search must not skip pending background notifications.
     pub cursor_at: Option<time::OffsetDateTime>,
-    /// UUID tiebreaker for messages sharing [`Self::cursor_at`]. `None` means a
-    /// strict timestamp boundary (used only by migrated legacy cursors); new
-    /// baselines use the nil UUID so later rows at the same timestamp remain visible.
+    /// UUID tiebreaker for messages sharing [`Self::cursor_at`]. A newly
+    /// enabled monitor uses the greatest UUID to exclude its entire timestamp.
+    /// A tick high-water mark uses nil to recover late rows at that timestamp.
     pub cursor_message_id: Option<MessageId>,
 }
 
@@ -80,6 +82,14 @@ pub struct MonitoredSearch {
 pub struct MonitoredSearchScan {
     enabled_before: time::OffsetDateTime,
     through: SavedSearchId,
+}
+
+impl MonitoredSearchScan {
+    /// Database timestamp shared by page selection and delivery this tick.
+    #[must_use]
+    pub fn as_of(self) -> time::OffsetDateTime {
+        self.enabled_before
+    }
 }
 
 /// The columns a [`SavedSearch`] is built from, in select order. Shared by every
@@ -176,48 +186,6 @@ impl SavedSearchRepo {
         .execute(&self.pool)
         .await?;
         Ok(id)
-    }
-
-    /// List one bounded page of `participant`'s saved searches in `workspace`,
-    /// newest first. `before` is an owner/workspace-scoped keyset cursor: a
-    /// missing or foreign cursor yields an empty page rather than revealing it.
-    /// Owner-scoped — only the caller's own rows are returned.
-    ///
-    /// # Errors
-    /// Propagates any [`sqlx::Error`] from the query.
-    pub async fn list_for(
-        &self,
-        participant: ParticipantId,
-        workspace: WorkspaceId,
-        before: Option<SavedSearchId>,
-        limit: i64,
-    ) -> Result<Vec<SavedSearch>, sqlx::Error> {
-        let sql = format!(
-            "SELECT {COLUMNS}
-               FROM saved_searches saved
-              WHERE saved.participant_id = $1
-                AND saved.workspace_id = $2
-                AND (
-                    $3::uuid IS NULL
-                    OR (saved.created_at, saved.id) < (
-                        SELECT cursor.created_at, cursor.id
-                          FROM saved_searches cursor
-                         WHERE cursor.id = $3
-                           AND cursor.participant_id = $1
-                           AND cursor.workspace_id = $2
-                    )
-                )
-              ORDER BY saved.created_at DESC, saved.id DESC
-              LIMIT $4"
-        );
-        let rows = sqlx::query_as::<_, Row>(&sql)
-            .bind(participant.to_uuid())
-            .bind(workspace.to_uuid())
-            .bind(before.map(|id| id.to_uuid()))
-            .bind(limit.clamp(1, MAX_SAVED_SEARCH_LIST_PAGE))
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows.into_iter().map(row_to_model).collect())
     }
 
     /// Fetch one of `participant`'s saved searches by id, or `None` if no such row
@@ -431,8 +399,8 @@ impl SavedSearchRepo {
     /// projection repeats the complete effective-access boundary (live account,
     /// workspace/room membership, deactivation, and mandatory 2FA).
     ///
-    /// Returns the number of newly inserted notification rows. A first run only
-    /// establishes the baseline and returns zero.
+    /// Returns the number of newly inserted notification rows. The enable
+    /// transaction initializes the floor before the first worker run.
     ///
     /// # Errors
     /// Propagates any [`sqlx::Error`]. The transaction is rolled back on error.
@@ -497,11 +465,13 @@ impl SavedSearchRepo {
                  AND participant_id = $2
                  AND workspace_id = $3
                  AND notify_new
+                 AND monitor_enabled_at <= $4
                FOR UPDATE",
         )
         .bind(id.to_uuid())
         .bind(expected_owner.to_uuid())
         .bind(workspace.to_uuid())
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(locked) = locked else {
@@ -603,8 +573,10 @@ impl SavedSearchRepo {
             } else {
                 (cursor_at, locked.cursor_message_id)
             }
-        } else {
+        } else if high_water > cursor_at {
             (high_water, Some(uuid::Uuid::nil()))
+        } else {
+            (cursor_at, locked.cursor_message_id)
         };
         sqlx::query(
             r"UPDATE saved_searches

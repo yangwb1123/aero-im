@@ -46,6 +46,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::rtp::{ExtensionValues, SeqNo, Ssrc};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
+use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 use crate::packetize::{RtpPacket, WhepPacketizer};
@@ -225,10 +226,26 @@ impl WhepSession {
     /// Requires a real browser WHEP subscriber completing ICE/DTLS — **not
     /// testable without a live subscriber**. The server is responsible for
     /// spawning this (out of scope for this crate to auto-start).
-    pub async fn run(
+    pub async fn run(self, socket: UdpSocket, source: impl NalSource) -> Result<(), SessionError> {
+        self.run_session(socket, source, None).await
+    }
+
+    /// Run playback and notify the caller once the DTLS connection is established.
+    /// The sender is dropped without a notification if playback exits before then.
+    pub async fn run_with_connection_notification(
+        self,
+        socket: UdpSocket,
+        source: impl NalSource,
+        connected: oneshot::Sender<()>,
+    ) -> Result<(), SessionError> {
+        self.run_session(socket, source, Some(connected)).await
+    }
+
+    async fn run_session(
         mut self,
         socket: UdpSocket,
         mut source: impl NalSource,
+        mut connection_notification: Option<oneshot::Sender<()>>,
     ) -> Result<(), SessionError> {
         let mut buf = vec![0u8; RECV_BUF];
         let mut connected = false;
@@ -245,6 +262,11 @@ impl WhepSession {
                     }
                     Output::Event(ev) => {
                         match ev {
+                            Event::Connected => {
+                                if let Some(notification) = connection_notification.take() {
+                                    let _ = notification.send(());
+                                }
+                            }
                             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                                 debug!("whep: ice disconnected, ending session");
                                 return Ok(());

@@ -1,5 +1,5 @@
 export class WsClient {
-  constructor(options?: { cursorStorage?: Storage | null; cursorScope?: 'session' | 'cache' })
+  constructor(options?: { cursorStorage?: Storage | null; cursorScope?: 'session' | 'cache'; directCall?: boolean; groupCall?: boolean; publicLiveView?: boolean })
   readonly cursorScope: 'session' | 'cache'
   invalidateDeliveryCache(): void
   initializeDeliveryCache(): boolean
@@ -15,6 +15,10 @@ export class WsClient {
   ): void
   on(event: string, callback: (...args: any[]) => unknown): () => void
   send(frame: Record<string, unknown>): boolean
+  callSfuOffer(callId: string, roomId: string, sdp: string): boolean
+  callSfuIce(callId: string, roomId: string, generation: number, candidate: RTCIceCandidateInit): boolean
+  callSfuSubscribe(callId: string, roomId: string, generation: number, revision: number,
+    tracks: { publisher: string; pub_mid: string; out_mid: string }[]): boolean
   sendMessage(roomId: string, blocks: unknown[], replyTo?: string | null, clientMessageId?: string | null): boolean
   sendMarkdown(
     roomId: string,

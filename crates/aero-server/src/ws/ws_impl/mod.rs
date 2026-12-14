@@ -86,6 +86,15 @@ pub struct WsParams {
     /// absent retains the legacy participant/room protocol for older clients.
     #[serde(default)]
     cursor_scope: Option<delivery::CursorScopeParam>,
+    /// Opt in to the new socket-bound direct-call frames.
+    #[serde(default)]
+    direct_call: Option<String>,
+    /// Opt in to the correlated group-call control acknowledgements.
+    #[serde(default)]
+    group_call: Option<String>,
+    /// Opt in to socket-owned public-live watches.
+    #[serde(default)]
+    public_live_view: Option<String>,
 }
 
 // Browser clients still present their access token in the WebSocket query
@@ -100,7 +109,7 @@ impl fmt::Debug for WsParams {
             .field("summarize", &self.summarize)
             .field("cursors", &self.cursors)
             .field("cursor_scope", &self.cursor_scope)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 mod wire;
@@ -236,6 +245,10 @@ pub async fn handler(
     } else {
         use_cursors.then_some(delivery::DeliveryScope::Participant)
     };
+    let direct_enabled = p.direct_call.as_deref() == Some("1") && direct_call::enabled();
+    let group_enabled = p.group_call.as_deref() == Some("1")
+        && std::env::var("AERO_GROUP_CALLS").is_ok_and(|value| value == "1");
+    let public_live_enabled = p.public_live_view.as_deref() == Some("1");
     ws.on_upgrade(move |socket| {
         run_socket(
             socket,
@@ -246,6 +259,11 @@ pub async fn handler(
             since,
             summarize,
             cursor_mode,
+            socket::SocketCapabilities {
+                direct_call: direct_enabled,
+                group_call: group_enabled,
+                public_live_view: public_live_enabled,
+            },
         )
     })
 }
@@ -294,8 +312,8 @@ pub(crate) fn same_lang(a: &str, b: &str) -> bool {
     primary(a) == primary(b)
 }
 
-/// Resolve and authorize an existing call using the persisted room before a WS
-/// handler mutates any call/SFU/roster state. Errors are returned as ordinary
+/// Resolve and authorize an existing legacy call before its WS handler mutates
+/// call or transcript state. Errors are returned as ordinary
 /// protocol frames so a rejected call claim does not tear down the socket.
 async fn active_call_for_frame(
     state: &AppState,
@@ -307,37 +325,7 @@ async fn active_call_for_frame(
 ) -> Option<CallSession> {
     match state
         .im
-        .assert_active_call_access(participant, call_id, claimed_room, required_mode)
-        .await
-    {
-        Ok(call) => Some(call),
-        Err(error) => {
-            let _ = tx.try_send(Message::Text(
-                serde_json::to_string(&ServerFrame::Error {
-                    code: error.code(),
-                    msg: error.to_string(),
-                })
-                .unwrap_or_default(),
-            ));
-            None
-        }
-    }
-}
-
-/// Resolve the canonical active SFU call for a new joiner. Unlike
-/// `active_call_for_frame`, this intentionally checks room access but not call
-/// participation: successful orchestration creates that active participant leg
-/// before any subsequent call mutation is relayed.
-async fn joinable_call_for_frame(
-    state: &AppState,
-    participant: ParticipantId,
-    call_id: CallId,
-    claimed_room: RoomId,
-    tx: &mpsc::Sender<Message>,
-) -> Option<CallSession> {
-    match state
-        .im
-        .assert_joinable_call_access(participant, call_id, claimed_room, CallMode::Sfu)
+        .assert_legacy_call_access(participant, call_id, claimed_room, required_mode)
         .await
     {
         Ok(call) => Some(call),
@@ -371,6 +359,7 @@ mod bus;
 mod credentials;
 mod delivery;
 mod frame;
+mod public_live;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod send_markdown_tests;
@@ -389,5 +378,7 @@ pub(crate) use backfill::{
 };
 pub(crate) use backfill::{parse_resume_cursor, truncation_cursor};
 pub use bus::{run_bus_listener, run_live_bus_listener};
+pub use direct_call::dispatch::run_direct_call_tasks;
 pub(crate) use frame::send_blocks_frame;
 use socket::run_socket;
+mod direct_call;

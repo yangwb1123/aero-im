@@ -18,10 +18,14 @@
 //! Purely additive: a NEW [`StreamChatSettingsRepo`]; no existing repo is touched.
 
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool, Postgres};
 use time::OffsetDateTime;
 use ulid::Ulid;
 use uuid::Uuid;
+
+mod creator;
+
+pub const MAX_SLOW_MODE_SECS: i32 = 86_400;
 
 /// The chat-mode restrictions configured for a stream's danmaku chat.
 ///
@@ -29,7 +33,7 @@ use uuid::Uuid;
 /// the unrestricted baseline returned when no row exists (slow mode off,
 /// everyone may post). `Serialize` so a handler can hand it straight back as
 /// JSON.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct StreamChatSettings {
     /// Minimum seconds between two posts from the same viewer (`0` ⇒ disabled).
     pub slow_mode_secs: i32,
@@ -101,21 +105,7 @@ impl StreamChatSettingsRepo {
     /// # Errors
     /// Propagates any [`sqlx::Error`] from the query.
     pub async fn get(&self, stream: Ulid) -> Result<Option<StreamChatSettings>, sqlx::Error> {
-        let row = sqlx::query_as::<_, (i32, bool, bool)>(
-            r"SELECT slow_mode_secs, follower_only, subscriber_only
-               FROM stream_chat_settings
-              WHERE stream_id = $1",
-        )
-        .bind(Uuid::from_u128(stream.0))
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(slow_mode_secs, follower_only, subscriber_only)| StreamChatSettings {
-                slow_mode_secs,
-                follower_only,
-                subscriber_only,
-            },
-        ))
+        read_settings(&self.pool, Uuid::from_u128(stream.0)).await
     }
 
     /// Set (upsert) the chat-mode settings for `stream`, refreshing `updated_at`.
@@ -131,6 +121,12 @@ impl StreamChatSettingsRepo {
         follower_only: bool,
         subscriber_only: bool,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let stream_id = Uuid::from_u128(stream.0);
+        sqlx::query("SELECT id FROM streams WHERE id = $1 FOR UPDATE")
+            .bind(stream_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             r"INSERT INTO stream_chat_settings
                   (stream_id, slow_mode_secs, follower_only, subscriber_only, updated_at)
@@ -141,14 +137,28 @@ impl StreamChatSettingsRepo {
                              subscriber_only = EXCLUDED.subscriber_only,
                              updated_at      = now()",
         )
-        .bind(Uuid::from_u128(stream.0))
+        .bind(stream_id)
         .bind(slow_mode_secs)
         .bind(follower_only)
         .bind(subscriber_only)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
+}
+
+async fn read_settings<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    stream: Uuid,
+) -> Result<Option<StreamChatSettings>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT slow_mode_secs, follower_only, subscriber_only
+           FROM stream_chat_settings WHERE stream_id = $1",
+    )
+    .bind(stream)
+    .fetch_optional(executor)
+    .await
 }
 
 #[cfg(test)]

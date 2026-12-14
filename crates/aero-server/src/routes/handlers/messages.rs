@@ -103,10 +103,8 @@ struct EditMessageReq {
     expected_version: Option<i32>,
 }
 
-/// `GET /api/messages/:id` — fetch a single (non-deleted) message, gated on the
-/// caller's access to its room. Backs deep-links/permalinks and matches the
-/// operation the `OpenAPI` spec advertises. 404 when the message is missing or
-/// soft-deleted; 403 when the caller can't see its room.
+/// `GET /api/messages/:id` — fetch a single visible, unexpired message, gated on
+/// the caller's access to its room. Backs deep-links and thread roots.
 async fn get_message(
     State(s): State<AppState>,
     auth: AuthUser,
@@ -122,6 +120,11 @@ async fn get_message(
         .ok_or_else(|| AeroError::NotFound(format!("message {id}")))?;
     s.im.assert_room_access(auth.participant_id, m.room_id)
         .await?;
+    if m.expires_at
+        .is_some_and(|deadline| deadline <= time::OffsetDateTime::now_utc())
+    {
+        return Err(AeroError::NotFound(format!("message {id}")).into());
+    }
     Ok(Json(serde_json::to_value(m).map_err(AeroError::from)?))
 }
 

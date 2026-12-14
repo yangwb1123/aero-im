@@ -1,13 +1,13 @@
-import type { ActionItemsPreview, Poll, PollDetail, Task } from './api'
+import type { ActionItemsPreview, Poll, PollDetail, Task, TaskEditPatch } from './api'
 export const isId = (value: unknown): value is string => typeof value === 'string' && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(value)
 export const utf8Length = (value: string): number => new TextEncoder().encode(value).length
-const date = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value))
+export const taskDate = (value: unknown): value is string => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value))
 const optionalId = (value: unknown): boolean => value == null || isId(value)
 export function validTask(task: Task, roomId: string): boolean {
   return !!task && isId(task.id) && task.room_id === roomId && isId(task.creator_id)
     && typeof task.title === 'string' && task.title.length > 0 && utf8Length(task.title) <= 2048
     && ['open', 'in_progress', 'done'].includes(task.status) && optionalId(task.assignee_id) && optionalId(task.source_message_id)
-    && (task.due_at == null || date(task.due_at)) && date(task.created_at) && date(task.updated_at)
+    && (task.due_at == null || taskDate(task.due_at)) && taskDate(task.created_at) && taskDate(task.updated_at)
 }
 export function validPoll(poll: Poll, roomId: string): boolean {
   return !!poll && isId(poll.id) && poll.room_id === roomId && isId(poll.created_by)
@@ -15,7 +15,7 @@ export function validPoll(poll: Poll, roomId: string): boolean {
     && Array.isArray(poll.options) && poll.options.length >= 2 && poll.options.length <= 10
     && poll.options.every((s) => typeof s === 'string' && !!s.trim() && utf8Length(s) <= 2048)
     && typeof poll.multi === 'boolean' && typeof poll.anonymous === 'boolean'
-    && (poll.closed_at === null || date(poll.closed_at)) && date(poll.created_at)
+    && (poll.closed_at === null || taskDate(poll.closed_at)) && taskDate(poll.created_at)
 }
 export function validTally(detail: PollDetail, roomId: string, pollId: string): boolean {
   return !!detail && validPoll(detail.poll, roomId) && detail.poll.id === pollId
@@ -43,22 +43,34 @@ export function toLocalInput(value?: string | null): string {
   const seconds = parsed.getSeconds() === 0 && parsed.getMilliseconds() === 0 ? '' : `:${pad(parsed.getSeconds())}`
   return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}${seconds}`
 }
-export interface TaskEditPatch { title?: string; due_at?: string }
-/** Whitelist an edit draft down to the PATCH fields this UI may change: the
- * trimmed title and a non-empty due date. Omitted fields keep their stored
- * value; clearing a due date has no server semantics and is refused. */
-export function editPatch(task: { title: string; due_at?: string | null }, draftTitle: string, draftDue: string): TaskEditPatch {
+/** Omit untouched fields so the edit preserves existing optional values. */
+export function editPatch(task: Pick<Task, 'title' | 'due_at' | 'assignee_id'>, draftTitle: string, draftDue: string, draftAssignee = task.assignee_id ?? ''): TaskEditPatch {
   const title = draftTitle.trim()
   if (!title || utf8Length(title) > 512) throw new Error('任务标题必填且不超过 512 UTF-8 字节')
   const patch: TaskEditPatch = {}
   if (title !== task.title) patch.title = title
   if (draftDue !== toLocalInput(task.due_at)) {
-    if (!draftDue) throw new Error('暂不支持清空截止时间；请填写新的截止时间或取消编辑')
-    const parsed = new Date(draftDue)
-    if (!Number.isFinite(parsed.getTime())) throw new Error('截止时间无效')
-    patch.due_at = parsed.toISOString()
+    if (!draftDue) patch.clear_due_at = true
+    else {
+      const parsed = new Date(draftDue)
+      if (!Number.isFinite(parsed.getTime())) throw new Error('截止时间无效')
+      patch.due_at = parsed.toISOString()
+    }
+  }
+  if (draftAssignee !== (task.assignee_id ?? '')) {
+    if (!draftAssignee) patch.clear_assignee = true
+    else if (isId(draftAssignee)) patch.assignee_id = draftAssignee
+    else throw new Error('任务负责人无效')
   }
   return patch
+}
+
+export function taskMatchesPatch(task: Task, patch: TaskEditPatch): boolean {
+  return (patch.title === undefined || task.title === patch.title)
+    && (patch.assignee_id === undefined || task.assignee_id === patch.assignee_id)
+    && (!patch.clear_assignee || task.assignee_id == null)
+    && (patch.due_at === undefined || (task.due_at != null && Date.parse(task.due_at) === Date.parse(patch.due_at)))
+    && (!patch.clear_due_at || task.due_at == null)
 }
 /** Only bullet-shaped lines, never model prose / headings / hidden JSON. */
 export function previewTitles(markdown: string): { titles: string[]; truncated: boolean } {

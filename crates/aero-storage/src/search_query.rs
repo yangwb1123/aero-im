@@ -264,6 +264,8 @@ impl AdvancedSearchRepo {
                        OR COALESCE(totp.activated, false)
                    )
                    AND m.deleted_at IS NULL
+                   AND m.recalled_at IS NULL
+                   AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
                    AND ($5::uuid IS NULL OR m.sender_id = $5)
                    AND ($6::uuid IS NULL OR m.room_id = $6)
                    AND ($7::uuid IS NULL OR m.id < $7)
@@ -282,7 +284,7 @@ impl AdvancedSearchRepo {
         )
         .bind(participant.to_uuid())
         .bind(&q.terms)
-        .bind(limit)
+        .bind(limit + 1)
         .bind(workspace.to_uuid())
         .bind(q.from.map(|id| id.to_uuid()))
         .bind(q.in_room.map(|id| id.to_uuid()))
@@ -294,18 +296,22 @@ impl AdvancedSearchRepo {
         .bind(after.map(|c| c.id.to_uuid()))
         .fetch_all(&self.pool)
         .await?;
-        // A next cursor only when the page came back full — a short page is the
-        // last one. (A full final page yields a cursor whose next fetch is empty,
-        // which is the standard, harmless keyset terminal condition.)
-        let next = if usize::try_from(limit).is_ok_and(|l| rows.len() == l) {
-            rows.last().map(|r| SearchCursor {
+        let page_size = usize::try_from(limit).expect("limit is clamped to 1..=100");
+        let next = if rows.len() > page_size {
+            rows.get(page_size - 1).map(|r| SearchCursor {
                 score: r.score,
                 id: MessageId::from_uuid(r.id),
             })
         } else {
             None
         };
-        Ok((rows.into_iter().map(SearchHit::from).collect(), next))
+        Ok((
+            rows.into_iter()
+                .take(page_size)
+                .map(SearchHit::from)
+                .collect(),
+            next,
+        ))
     }
 
     /// Total number of messages matching `q` for `participant` in `workspace`,
@@ -344,6 +350,8 @@ impl AdvancedSearchRepo {
                      OR COALESCE(totp.activated, false)
                  )
                  AND m.deleted_at IS NULL
+                 AND m.recalled_at IS NULL
+                 AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
                  AND ($3::uuid IS NULL OR m.sender_id = $3)
                  AND ($4::uuid IS NULL OR m.room_id = $4)
                  AND ($5::uuid IS NULL OR m.id < $5)
@@ -430,6 +438,8 @@ impl AdvancedSearchRepo {
                      OR COALESCE(totp.activated, false)
                  )
                  AND m.deleted_at IS NULL
+                 AND m.recalled_at IS NULL
+                 AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
                  AND ($3::uuid IS NULL OR m.sender_id = $3)
                  AND ($4::uuid IS NULL OR m.room_id = $4)
                  AND ($5::uuid IS NULL OR m.id < $5)
@@ -509,6 +519,8 @@ impl AdvancedSearchRepo {
                        OR COALESCE(totp.activated, false)
                    )
                    AND m.deleted_at IS NULL
+                   AND m.recalled_at IS NULL
+                   AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
                    AND m.searchable_text <> ''
                    AND m.created_at > now() - interval '30 days'
                  ORDER BY m.id DESC

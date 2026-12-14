@@ -115,6 +115,8 @@ pub fn build(state: AppState) -> Router {
             "/api/rooms/:id/messages",
             get(room_history).post(create_message),
         )
+        .merge(crate::routes::message_revalidation::routes())
+        .merge(crate::routes::collaboration_history::routes())
         .route("/api/rooms/:id/changes", get(room_changes))
         .route(
             "/api/rooms/:id/delivery-cursor",
@@ -161,7 +163,19 @@ pub fn build(state: AppState) -> Router {
             "/whip/resource/:stream_key",
             axum::routing::delete(whip_delete),
         )
-        .route("/whep/:stream_id", post(whep_post))
+        .route(
+            "/whep/:stream_id",
+            post(whep_post)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    aero_signaling::MAX_SDP_BYTES,
+                ))
+                // Keep an operator's stricter gateway limit in force as well.
+                .layer(middleware::map_request(
+                    |request: axum::extract::Request| async {
+                        axum::RequestExt::with_limited_body(request)
+                    },
+                )),
+        )
         .route(
             "/whep/resource/:stream_id/:viewer_id",
             axum::routing::delete(whep_delete),
@@ -375,6 +389,7 @@ pub fn build(state: AppState) -> Router {
         // ---- Wave 18 ----
         // Call history / call-log: per-conversation list of persisted call sessions.
         .merge(crate::call_history::routes())
+        .merge(super::active_calls::routes())
         // Stream key rotation / reset: owner rotates a leaked stream key.
         .merge(crate::stream_key::routes())
         // AI writing assistant ("help me write"): rewrite / tone / concise.

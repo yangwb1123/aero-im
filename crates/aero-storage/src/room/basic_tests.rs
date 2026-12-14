@@ -138,6 +138,7 @@ async fn channel_list_public_excludes_private_and_archived() {
     let (ws, actor) = fixture(&p).await;
 
     let public = insert_channel(&p, ws, actor, false).await;
+    let sibling = insert_channel(&p, ws, actor, false).await;
     let private = insert_channel(&p, ws, actor, true).await;
     let archived = insert_channel(&p, ws, actor, false).await;
     let public_group = insert_room_of_kind(&p, ws, actor, "group", false).await;
@@ -152,6 +153,135 @@ async fn channel_list_public_excludes_private_and_archived() {
         !ids.contains(&public_group),
         "a public-looking group is never a channel discovery result"
     );
+
+    sqlx::query(
+        "UPDATE rooms SET name = 'shared name', created_at = '2020-01-01T00:00:00Z'
+         WHERE id = ANY($1)",
+    )
+    .bind(vec![public.to_uuid(), sibling.to_uuid()])
+    .execute(&p)
+    .await
+    .unwrap();
+    let bounded = repo
+        .list_public_channels_authorized(actor, ws, Some("SHARED"), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(bounded.len(), 1);
+    assert_eq!(bounded[0].id, public.max(sibling));
+}
+
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL"]
+async fn channel_discovery_waits_for_membership_revocation() {
+    let url = std::env::var("DATABASE_URL").expect("requires disposable DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_lazy(&url)
+        .unwrap();
+    let repo = RoomRepo::new(pool.clone());
+    let (workspace, owner) = fixture(&pool).await;
+    let (_, member) = fixture(&pool).await;
+    crate::WorkspaceRepo::new(pool.clone())
+        .add_member(workspace, member, aero_common::WorkspaceRole::Member)
+        .await
+        .unwrap();
+    let channel = insert_channel(&pool, workspace, owner, false).await;
+    assert_eq!(
+        repo.list_public_channels_authorized(member, workspace, None, Some(1))
+            .await
+            .unwrap()[0]
+            .id,
+        channel
+    );
+
+    let mut revocation = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *revocation)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND participant_id = $2")
+        .bind(workspace.to_uuid())
+        .bind(member.to_uuid())
+        .execute(&mut *revocation)
+        .await
+        .unwrap();
+    let reading = tokio::spawn({
+        let repo = repo.clone();
+        async move {
+            repo.list_public_channels_authorized(member, workspace, None, Some(1))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waits_on_revocation = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE query = 'SELECT aero_effective_workspace_access($1, $2)'
+                    AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waits_on_revocation {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("directory read must wait on the revocation transaction");
+    revocation.commit().await.unwrap();
+    assert!(matches!(
+        reading.await.unwrap(),
+        Err(aero_common::Error::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL"]
+async fn channel_discovery_confines_both_guest_membership_shapes() {
+    use aero_common::WorkspaceRole;
+
+    let url = std::env::var("DATABASE_URL").expect("requires disposable DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy(&url)
+        .unwrap();
+    let repo = RoomRepo::new(pool.clone());
+    let (workspace, owner) = fixture(&pool).await;
+    let shared = insert_channel(&pool, workspace, owner, false).await;
+    let other = insert_channel(&pool, workspace, owner, false).await;
+    let workspaces = crate::WorkspaceRepo::new(pool.clone());
+
+    for (role, flagged) in [(WorkspaceRole::Guest, false), (WorkspaceRole::Member, true)] {
+        let (_, guest) = fixture(&pool).await;
+        workspaces.add_member(workspace, guest, role).await.unwrap();
+        sqlx::query(
+            "UPDATE workspace_members SET is_guest = $3 WHERE workspace_id = $1 AND participant_id = $2",
+        )
+        .bind(workspace.to_uuid())
+        .bind(guest.to_uuid())
+        .bind(flagged)
+        .execute(&pool)
+        .await
+        .unwrap();
+        repo.add_member(shared, guest).await.unwrap();
+        let visible = repo
+            .list_public_channels_authorized(guest, workspace, None, Some(51))
+            .await
+            .unwrap();
+        assert_eq!(
+            visible.iter().map(|room| room.id).collect::<Vec<_>>(),
+            [shared]
+        );
+    }
+
+    let visible = repo
+        .list_public_channels_authorized(owner, workspace, None, Some(51))
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().any(|room| room.id == other));
 }
 
 #[tokio::test]

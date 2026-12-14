@@ -11,7 +11,7 @@
 //! Migration 0221 adds the proof tables/columns and validates every
 //! impression-backed write without rewriting old click history.
 
-use std::collections::BTreeSet;
+mod impression;
 
 use aero_common::{Error, MessageId, ParticipantId, RoomId, WorkspaceId};
 use serde::Serialize;
@@ -106,13 +106,6 @@ pub struct CtrStats {
     pub top_result_ctr: f64,
 }
 
-#[derive(sqlx::FromRow)]
-struct ResultScopeRow {
-    room_id: Option<uuid::Uuid>,
-    workspace_id: Option<uuid::Uuid>,
-    is_live: bool,
-}
-
 #[derive(Clone, sqlx::FromRow)]
 struct ImpressionRow {
     workspace_id: uuid::Uuid,
@@ -135,84 +128,6 @@ impl SearchFeedbackRepo {
     /// Build a repository over the given pool.
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
-    }
-
-    /// Persist the exact ordered results of a successful advanced search.
-    ///
-    /// The transaction fences current workspace and room access, validates every
-    /// result's canonical workspace/live state, and then inserts the 15-minute
-    /// proof. Empty result snapshots are valid and still receive an impression.
-    ///
-    /// # Errors
-    /// Returns [`Error::Invalid`] for an invalid query/snapshot,
-    /// [`Error::Forbidden`] when effective access has been revoked, or a database
-    /// error.
-    pub async fn create_impression(
-        &self,
-        participant: ParticipantId,
-        workspace: WorkspaceId,
-        query_text: &str,
-        results: &[MessageId],
-    ) -> Result<SearchImpression, Error> {
-        validate_feedback_query(query_text)?;
-        if results.len() > MAX_IMPRESSION_RESULTS {
-            return Err(Error::Invalid(format!(
-                "search impression exceeds {MAX_IMPRESSION_RESULTS} results"
-            )));
-        }
-
-        let result_ids = results.iter().map(MessageId::to_uuid).collect::<Vec<_>>();
-        if result_ids.iter().copied().collect::<BTreeSet<_>>().len() != result_ids.len() {
-            return Err(Error::Invalid(
-                "search impression contains duplicate results".into(),
-            ));
-        }
-
-        let mut tx = self.pool.begin().await?;
-        assert_effective_workspace_access(&mut tx, workspace, participant).await?;
-
-        if !result_ids.is_empty() {
-            let scope = resolve_result_scope(&mut tx, &result_ids).await?;
-            if scope.len() != result_ids.len()
-                || scope.iter().any(|row| {
-                    !row.is_live
-                        || row.workspace_id != Some(workspace.to_uuid())
-                        || row.room_id.is_none()
-                })
-            {
-                return Err(Error::NotFound("search result not found".into()));
-            }
-
-            let rooms = scope
-                .iter()
-                .filter_map(|row| row.room_id)
-                .collect::<BTreeSet<_>>();
-            for room in rooms {
-                assert_effective_room_access(
-                    &mut tx,
-                    RoomId::from_uuid(room),
-                    workspace,
-                    participant,
-                )
-                .await?;
-            }
-            lock_live_results(&mut tx, workspace, &result_ids).await?;
-        }
-
-        let (id, expires_at): (uuid::Uuid, time::OffsetDateTime) = sqlx::query_as(
-            r"INSERT INTO search_impressions
-                 (participant_id, workspace_id, query_text, result_ids)
-               VALUES ($1, $2, $3, $4)
-               RETURNING id, expires_at",
-        )
-        .bind(participant.to_uuid())
-        .bind(workspace.to_uuid())
-        .bind(query_text)
-        .bind(&result_ids)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(SearchImpression { id, expires_at })
     }
 
     /// Consume an impression and record one click.
@@ -636,23 +551,6 @@ async fn load_click_receipt(
     })
 }
 
-async fn assert_effective_workspace_access(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace: WorkspaceId,
-    participant: ParticipantId,
-) -> Result<(), Error> {
-    let allowed: bool = sqlx::query_scalar("SELECT aero_effective_workspace_access($1, $2)")
-        .bind(workspace.to_uuid())
-        .bind(participant.to_uuid())
-        .fetch_one(&mut **tx)
-        .await?;
-    if allowed {
-        Ok(())
-    } else {
-        Err(Error::Forbidden("workspace access denied".into()))
-    }
-}
-
 async fn assert_effective_room_access(
     tx: &mut Transaction<'_, Postgres>,
     room: RoomId,
@@ -672,62 +570,6 @@ async fn assert_effective_room_access(
     }
 }
 
-async fn resolve_result_scope(
-    tx: &mut Transaction<'_, Postgres>,
-    results: &[uuid::Uuid],
-) -> Result<Vec<ResultScopeRow>, sqlx::Error> {
-    sqlx::query_as(
-        r"SELECT message.room_id,
-                 room.workspace_id,
-                 (
-                   message.id IS NOT NULL
-                   AND message.deleted_at IS NULL
-                   AND (
-                     message.expires_at IS NULL
-                     OR message.expires_at > clock_timestamp()
-                   )
-                 ) AS is_live
-            FROM unnest($1::uuid[]) WITH ORDINALITY
-                 AS listed(result_id, ordinal)
-            LEFT JOIN messages message ON message.id = listed.result_id
-            LEFT JOIN rooms room ON room.id = message.room_id
-           ORDER BY listed.ordinal",
-    )
-    .bind(results)
-    .fetch_all(&mut **tx)
-    .await
-}
-
-async fn lock_live_results(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace: WorkspaceId,
-    results: &[uuid::Uuid],
-) -> Result<(), Error> {
-    let locked = sqlx::query_scalar::<_, uuid::Uuid>(
-        r"SELECT message.id
-            FROM messages message
-            JOIN rooms room ON room.id = message.room_id
-           WHERE message.id = ANY($1)
-             AND room.workspace_id = $2
-             AND message.deleted_at IS NULL
-             AND (
-               message.expires_at IS NULL
-               OR message.expires_at > clock_timestamp()
-             )
-           ORDER BY message.id
-           FOR SHARE OF message, room",
-    )
-    .bind(results)
-    .bind(workspace.to_uuid())
-    .fetch_all(&mut **tx)
-    .await?;
-    if locked.len() == results.len() {
-        Ok(())
-    } else {
-        Err(Error::NotFound("search result not found".into()))
-    }
-}
-
 async fn resolve_live_result_room(
     tx: &mut Transaction<'_, Postgres>,
     result: MessageId,
@@ -740,6 +582,7 @@ async fn resolve_live_result_room(
            WHERE message.id = $1
              AND room.workspace_id = $2
              AND message.deleted_at IS NULL
+             AND message.recalled_at IS NULL
              AND (
                message.expires_at IS NULL
                OR message.expires_at > clock_timestamp()
@@ -767,6 +610,7 @@ async fn lock_live_result(
              AND message.room_id = $2
              AND canonical_room.workspace_id = $3
              AND message.deleted_at IS NULL
+             AND message.recalled_at IS NULL
              AND (
                message.expires_at IS NULL
                OR message.expires_at > clock_timestamp()

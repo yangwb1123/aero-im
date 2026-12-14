@@ -4,6 +4,11 @@ import type { UploadedBlob } from '../../core/api/types'
 let activeDownloads = 0
 
 export const messagingApi = {
+  revalidateRoomMessages(roomId: string, ids: string[], signal: AbortSignal): Promise<unknown> {
+    return request('POST', `/api/rooms/${encodeURIComponent(roomId)}/messages/revalidate`, {
+      body: { ids }, signal, maxResponseBytes: 8 * 1024 * 1024,
+    })
+  },
   unreadSummary(): Promise<{ rooms: Array<{ room_id: string; unread_count: number }> }> {
     return request('GET', '/api/me/unread-summary')
   },

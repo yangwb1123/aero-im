@@ -1,25 +1,29 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack, type JSX } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack, type JSX } from 'solid-js'
 import {
   IrisButton, IrisDialog, IrisDialogClose, IrisDialogContent, IrisDialogDescription,
   IrisDialogTitle, IrisDialogTrigger, IrisInput, IrisTextarea,
 } from '@iris-ui-kit/solid'
 import { createRoomCollaboration } from './createRoomCollaboration'
+import { CollaborationPager } from './CollaborationPager'
 import { confirmedTitles, editPatch, isId, toLocalInput, utf8Length } from './contracts'
 import { TaskList, type TaskEditDraft } from './TaskList'
+import { TaskAssigneePicker, type TaskAssigneeMembers } from './TaskAssigneePicker'
 import { api, ApiError } from '../../api'
 import { checkedMemberPage, type RoomMemberIdentity, type Task } from './api'
 import { PollBallot } from './PollBallot'
-import type { WriteIntent } from './write_intent'
+import { loadWriteIntent, type WriteIntent } from './write_intent'
+import type { MessageTaskSource } from './messageTaskSource'
 import './collaboration.css'
 
-interface EditBaseline { title: string; due_at?: string | null }
 function intentLabel(intent: WriteIntent): string {
   switch (intent.kind) {
     case 'task': return `创建任务：${intent.body.title}`
     case 'batch': return `确认 ${intent.titles.length} 条任务：${intent.titles.join('；')}`
     case 'poll': return `创建投票：${intent.body.question}（${intent.body.options.join('；')}）`
     case 'status': return `更新任务 ${intent.taskId} 为 ${intent.status}`
-    case 'edit': return `编辑任务 ${intent.taskId.slice(0, 8)}：${intent.title ?? '仅截止时间'}${intent.due_at ? `（截止 ${new Date(intent.due_at).toLocaleString()}）` : ''}`
+    case 'edit': return [`编辑任务 ${intent.taskId.slice(0, 8)}`, intent.title,
+      intent.clear_assignee ? '取消分配' : intent.assignee_id && `负责人 ${intent.assignee_id.slice(0, 8)}`,
+      intent.clear_due_at ? '清空截止时间' : intent.due_at && `截止 ${new Date(intent.due_at).toLocaleString()}`].filter(Boolean).join(' · ')
     case 'delete': return `删除任务 ${intent.taskId}`
     case 'vote': return `投票 ${intent.pollId}，选项序号 ${intent.options.map((n) => n + 1).join('、')}`
     case 'close': return `关闭投票 ${intent.pollId}`
@@ -27,6 +31,8 @@ function intentLabel(intent: WriteIntent): string {
 }
 export function RoomCollaborationPanel(props: {
   roomId: string; participantId: string; onLocate: (id: string) => Promise<boolean>
+  taskFromMessage?: MessageTaskSource
+  taskSourceAvailable?: (source: MessageTaskSource) => boolean
   subscribe: (event: string, callback: (frame: { room_id?: string }) => void) => () => void
 }): JSX.Element {
   const roomId = createMemo(() => props.roomId)
@@ -39,23 +45,29 @@ export function RoomCollaborationPanel(props: {
   const [membersLoading, setMembersLoading] = createSignal(false)
   const [membersError, setMembersError] = createSignal('')
   const [source, setSource] = createSignal('')
+  const [boundSource, setBoundSource] = createSignal<MessageTaskSource>()
   const [due, setDue] = createSignal('')
   const [question, setQuestion] = createSignal('')
   const [options, setOptions] = createSignal('')
   const [multi, setMulti] = createSignal(false)
   const [anonymous, setAnonymous] = createSignal(false)
   const [inputError, setInputError] = createSignal('')
-  const [editTaskId, setEditTaskId] = createSignal('')
   const [editTitle, setEditTitle] = createSignal('')
   const [editDue, setEditDue] = createSignal('')
+  const [editAssignee, setEditAssignee] = createSignal<RoomMemberIdentity | null>(null)
   const [editError, setEditError] = createSignal('')
-  const [editBaseline, setEditBaseline] = createSignal<EditBaseline | null>(null)
+  const [editBaseline, setEditBaseline] = createSignal<Task | null>(null)
+  let titleInput: HTMLInputElement | undefined
+  const currentAssignee = (task: Task | null): RoomMemberIdentity | null => {
+    const id = task?.assignee_id
+    return id ? members().find((member) => member.id === id) ?? { id, display_name: '' } : null
+  }
   let locateRevision = 0
   onCleanup(() => { locateRevision += 1 })
   createEffect(() => { void roomId(); void open(); void props.participantId; locateRevision += 1 })
   const state = createRoomCollaboration({ participantId, roomId, open, subscribe: props.subscribe,
     onConfirmed: (kind) => {
-      if (kind === 'task') { setTitle(''); setAssignee(null); setSource(''); setDue('') }
+      if (kind === 'task') { setTitle(''); setAssignee(null); setSource(''); setDue(''); setBoundSource(undefined) }
       if (kind === 'poll') { setQuestion(''); setOptions('') }
     },
   })
@@ -77,7 +89,7 @@ export function RoomCollaborationPanel(props: {
       setMembers(page.members); setNextMember(page.next_after)
     } catch (error) {
       if (!current()) return
-      setAssignee(null); setMembers([]); setNextMember(null)
+      setAssignee(null); setEditAssignee(currentAssignee(editBaseline())); setMembers([]); setNextMember(null)
       setMembersError(error instanceof ApiError && [401, 403, 404].includes(error.status)
         ? '当前房间成员访问不可用，已清除选择；请恢复权限后重新读取。'
         : '房间成员读取失败或响应无效，请重新读取；未提交选择已清除。')
@@ -92,38 +104,76 @@ export function RoomCollaborationPanel(props: {
     onCleanup(() => { memberGeneration += 1; memberAbort?.abort() })
   })
   onCleanup(() => { memberDisposed = true; memberGeneration += 1; memberAbort?.abort() })
-  const editDraft = createMemo<TaskEditDraft | null>(() => editTaskId()
-    ? { taskId: editTaskId(), title: editTitle(), due: editDue(), error: editError() } : null)
+  const assigneeMembers = createMemo<TaskAssigneeMembers>(() => ({
+    members: members(), next: nextMember(), loading: membersLoading(), error: membersError(), participantId: participantId(),
+    load: (after) => { void loadMembers(after) },
+  }))
+  const editDraft = createMemo<TaskEditDraft | null>(() => {
+    const baseline = editBaseline()
+    return baseline ? { taskId: baseline.id, title: editTitle(), due: editDue(), assignee: editAssignee(), updatedAt: baseline.updated_at, error: editError() } : null
+  })
   const cancelEdit = (): void => {
-    setEditTaskId(''); setEditTitle(''); setEditDue(''); setEditError(''); setEditBaseline(null)
+    setEditTitle(''); setEditDue(''); setEditAssignee(null); setEditError(''); setEditBaseline(null)
   }
   createEffect(() => { if (state.forbidden()) cancelEdit() })
   const disabled = (): boolean => state.writing() || !!state.pending() || state.storageError() || state.forbidden()
+  const loadEdit = (task: Task): void => {
+    setInputError(''); setEditError(''); setEditBaseline(task)
+    setEditTitle(task.title); setEditDue(toLocalInput(task.due_at)); setEditAssignee(currentAssignee(task))
+  }
   const startEdit = (task: Task): void => {
-    if (disabled() || editTaskId() === task.id) return
-    if (editTaskId() && !window.confirm('放弃另一个任务上未保存的编辑？')) return
-    setInputError(''); setEditError('')
-    setEditBaseline({ title: task.title, ...(task.due_at === undefined ? {} : { due_at: task.due_at }) })
-    setEditTaskId(task.id); setEditTitle(task.title); setEditDue(toLocalInput(task.due_at))
+    if (disabled() || editBaseline()?.id === task.id) return
+    if (editBaseline() && !window.confirm('放弃另一个任务上未保存的编辑？')) return
+    loadEdit(task)
   }
   const saveEdit = (): void => {
     setInputError(''); setEditError('')
-    const id = editTaskId(); const baseline = editBaseline()
-    if (!id || !baseline) return
-    if (!state.tasks().some((task) => task.id === id)) {
+    const baseline = editBaseline()
+    if (!baseline) return
+    const current = state.tasks().find((task) => task.id === baseline.id)
+    if (!current) {
       setEditError('任务已不在当前列表中；请刷新核对，不会改换目标')
       return
     }
+    if (current.updated_at !== baseline.updated_at) return
     try {
-      const patch = editPatch(baseline, editTitle(), editDue())
-      if (patch.title === undefined && patch.due_at === undefined) { setEditError('没有需要保存的修改'); return }
-      if (!window.confirm(`保存任务“${baseline.title}”的标题/截止时间修改？`)) return
-      if (state.write({ kind: 'edit', taskId: id, ...patch })) cancelEdit()
+      const patch = editPatch(baseline, editTitle(), editDue(), editAssignee()?.id ?? '')
+      if (Object.keys(patch).length === 0) { setEditError('没有需要保存的修改'); return }
+      if (!window.confirm(`保存任务“${baseline.title}”的修改？`)) return
+      if (state.write({ kind: 'edit', taskId: baseline.id, expected_updated_at: baseline.updated_at, ...patch })) cancelEdit()
       else setEditError(state.error() || '修改尚未发送')
     } catch (e) { setEditError(e instanceof Error ? e.message : '修改无效') }
   }
   createEffect(() => {
-    void roomId(); void props.participantId; setOpen(false); setTitle(''); setAssignee(null); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError(''); cancelEdit()
+    void roomId(); void props.participantId; setOpen(false); setTitle(''); setAssignee(null); setSource(''); setDue(''); setQuestion(''); setOptions(''); setInputError(''); setBoundSource(undefined); cancelEdit()
+  })
+  createEffect(on(() => props.taskFromMessage, (origin) => {
+    if (!origin || !props.taskSourceAvailable?.(origin)) return
+    try {
+      if (loadWriteIntent(participantId(), roomId())) {
+        setOpen(true)
+        setInputError('请先核对原操作。此消息尚未带入新的任务草稿。')
+        return
+      }
+    } catch {
+      setOpen(true)
+      return
+    }
+    if ((title().trim() || source().trim() || assignee() || due() || editBaseline())
+      && !window.confirm('用这条消息替换尚未提交的任务草稿？')) return
+    cancelEdit()
+    setTitle(origin.title); setSource(origin.messageId); setBoundSource(origin)
+    setAssignee(null); setDue(''); setInputError(''); setOpen(true)
+    queueMicrotask(() => {
+      if (open() && boundSource() === origin && props.taskSourceAvailable?.(origin)
+        && titleInput?.isConnected && !titleInput.closest('[inert]')) titleInput.focus()
+    })
+  }))
+  createEffect(() => {
+    const origin = boundSource()
+    if (!origin || (!state.forbidden() && props.taskSourceAvailable?.(origin))) return
+    setBoundSource(undefined); setTitle(''); setSource('')
+    setInputError('原消息已不可用，已清除带入的标题和来源。')
   })
   const locate = async (id: string): Promise<void> => {
     const revision = locateRevision; const scope = roomId(); const actor = participantId()
@@ -139,6 +189,8 @@ export function RoomCollaborationPanel(props: {
     try {
       const name = title().trim()
       if (!name || utf8Length(name) > 512) throw new Error('任务标题必填且不超过 512 UTF-8 字节')
+      const origin = boundSource()
+      if (origin && !props.taskSourceAvailable?.(origin)) throw new Error('原消息已不可用，请重新选择来源')
       if (source().trim() && !isId(source().trim())) throw new Error('来源消息 ID 无效')
       const dueAt = due() ? new Date(due()).toISOString() : undefined
       if (!window.confirm(`创建任务“${name}”？`)) return
@@ -177,11 +229,12 @@ export function RoomCollaborationPanel(props: {
       <Show when={!state.forbidden()} fallback={<p>当前访问不可用，已清理私有内容。请恢复权限后刷新。</p>}>
         <Show when={state.pending()}>{(intent) => <section aria-label="未确认的原操作">
           <p>{intentLabel(intent())}</p><p>{intent().kind === 'edit'
-            ? '原目标与输入已保存在此账户/房间；重载后仍可重试。编辑没有创建回执或 exactly-once 保证；结果不明时先刷新核对，再手动重试。'
+            ? '已保存原修改。结果不明时先刷新核对，任务仍是原版本时可以手动重试。'
             : '原输入和键已保存在此账户/房间；重载后仍可重试。不会自动发送。'}</p>
-          <div class="collaboration-actions"><IrisButton size="sm" disabled={state.writing() || (intent().kind === 'edit' && state.editNeedsRecheck())} onClick={() => { void state.replayWrite(intent()) }}>重试原写入</IrisButton>
+          <div class="collaboration-actions"><IrisButton size="sm" disabled={state.writing() || (intent().kind === 'edit' && (state.editNeedsRecheck() || !!state.editBlocked()))} onClick={() => { void state.replayWrite(intent()) }}>重试原写入</IrisButton>
             <IrisButton size="sm" variant="ghost" disabled={state.writing()} onClick={state.abandon}>放弃本地重试</IrisButton></div>
           <Show when={intent().kind === 'edit' && state.editNeedsRecheck()}><p role="status">编辑结果尚未核对：请先刷新协作列表；刷新成功前重试按钮不会发送请求。</p></Show>
+          <Show when={state.editBlocked()}>{(message) => <p role="status">{message()}</p>}</Show>
         </section>}</Show>
         <Show when={state.storageError()}><IrisButton size="sm" variant="ghost" onClick={state.abandon}>放弃损坏的本地记录</IrisButton></Show>
         <section aria-label="行动项预览"><h3>AI 行动项</h3>
@@ -197,36 +250,28 @@ export function RoomCollaborationPanel(props: {
           </>}</Show>
         </section>
         <section aria-label="任务管理"><h3>任务</h3>
-          <form class="collaboration-form" onSubmit={task}>
-            <IrisInput aria-label="新任务标题" placeholder="新任务标题" value={title()} disabled={disabled()} onInput={(event) => setTitle(event.currentTarget.value)} />
-            <label>任务负责人（可选）<select aria-label="任务负责人" value={assignee()?.id ?? ''} disabled={disabled() || membersLoading()}
-              onChange={(event) => {
-                const id = event.currentTarget.value
-                setAssignee(members().find((member) => member.id === id) ?? (assignee()?.id === id ? assignee() : null))
-              }}>
-              <option value="" selected={!assignee()}>不指定负责人</option>
-              <Show when={assignee() && !members().some((member) => member.id === assignee()?.id)}><option value={assignee()!.id} selected>{assignee()!.display_name || '未命名成员'}（已选择）</option></Show>
-              <For each={members()}>{(member) => <option value={member.id} selected={assignee()?.id === member.id}>{member.display_name || '未命名成员'} · {member.id.slice(-6)}</option>}</For>
-            </select></label>
-            <IrisButton type="button" size="sm" variant="ghost" disabled={disabled() || membersLoading() || !members().some((member) => member.id === participantId())}
-              onClick={() => setAssignee(members().find((member) => member.id === participantId()) ?? null)}>分配给我</IrisButton>
-            <IrisButton type="button" size="sm" variant="ghost" disabled={!assignee()} onClick={() => setAssignee(null)}>清除负责人选择</IrisButton>
-            <p>每页最多 30 位当前有效成员，仅保留本页和一个选择；提交时会重新检查资格。</p>
-            <Show when={membersLoading()}><p role="status">正在读取房间成员…</p></Show>
-            <Show when={membersError()}><p role="alert">{membersError()}</p></Show>
-            <Show when={!membersLoading() && !membersError() && members().length === 0}><p role="status">本页暂无可选成员。</p></Show>
-            <div class="collaboration-actions">
-              <IrisButton type="button" size="sm" variant="outline" disabled={disabled() || membersLoading()} onClick={() => { void loadMembers(null) }}>重新读取成员首页</IrisButton>
-              <IrisButton type="button" size="sm" variant="outline" disabled={disabled() || membersLoading() || !nextMember()} onClick={() => { void loadMembers(nextMember()) }}>成员下一页</IrisButton>
-            </div>
-            <IrisInput aria-label="任务来源消息 ID" placeholder="可选：当前房间来源消息 ID" value={source()} disabled={disabled()} onInput={(event) => setSource(event.currentTarget.value)} />
+          <Show when={!editDraft()}><form class="collaboration-form" onSubmit={task}>
+            <IrisInput ref={(element) => { titleInput = element }} aria-label="新任务标题" placeholder="新任务标题" value={title()} disabled={disabled()} onInput={(event) => setTitle(event.currentTarget.value)} />
+            <TaskAssigneePicker label="任务负责人" page={assigneeMembers()} selected={assignee()} onChange={setAssignee} disabled={disabled()} />
+            <IrisInput aria-label="任务来源消息 ID" placeholder="可选：当前房间来源消息 ID" value={source()} disabled={disabled()}
+              readOnly={!!boundSource()} onInput={(event) => { if (!boundSource()) setSource(event.currentTarget.value) }} />
             <label>截止时间（本机时区）<input aria-label="任务截止时间" type="datetime-local" value={due()} disabled={disabled()} onInput={(event) => setDue(event.currentTarget.value)} /></label>
             <IrisButton type="submit" size="sm" disabled={disabled() || !title().trim()}>创建任务</IrisButton>
-          </form>
-          <TaskList tasks={state.tasks()} participantId={props.participantId} disabled={disabled()} pending={state.pending()} write={state.write}
-            edit={editDraft()} onEditStart={startEdit} onEditCancel={cancelEdit} onEditSave={saveEdit}
+          </form></Show>
+          <Show when={editBaseline() && !state.tasks().some((row) => row.id === editBaseline()?.id)}>
+            <p role="status">正在编辑的任务已不在当前列表中。</p>
+            <IrisButton type="button" size="sm" variant="ghost" onClick={cancelEdit}>取消编辑</IrisButton>
+          </Show>
+          <TaskList tasks={state.tasks()} participantId={props.participantId} disabled={disabled()} write={state.write}
+            atLatest={state.atLatest('tasks')}
+            edit={editDraft()} assigneeMembers={assigneeMembers()} onEditAssignee={setEditAssignee}
+            onEditStart={startEdit} onEditRestart={(current) => { if (window.confirm('载入当前版本并放弃现有草稿？')) loadEdit(current) }}
+            onEditCancel={cancelEdit} onEditSave={saveEdit}
             onEditChange={(field, value) => { if (field === 'title') setEditTitle(value); else setEditDue(value) }}
             onLocate={(id) => { void locate(id) }} />
+          <CollaborationPager label="任务" atLatest={state.atLatest('tasks')} hasOlder={state.hasOlder('tasks')}
+            disabled={state.loading() || state.writing()} onOlder={() => state.navigatePage('tasks', 'older')}
+            onLatest={() => state.navigatePage('tasks', 'latest')} />
         </section>
         <section aria-label="投票管理"><h3>投票</h3>
           <form class="collaboration-form" onSubmit={poll}>
@@ -237,11 +282,14 @@ export function RoomCollaborationPanel(props: {
             <label><input type="checkbox" checked={anonymous()} disabled={disabled()} onChange={(event) => setAnonymous(event.currentTarget.checked)} />匿名投票（只显示总数）</label>
             <IrisButton type="submit" size="sm" disabled={disabled() || !question().trim()}>创建投票</IrisButton>
           </form>
-          <p>最近 100 个投票；只读取选中投票的详情，实时事件触发重新鉴权刷新。</p>
-          <Show when={state.polls().length} fallback={<p>此房间暂无投票。</p>}><ul class="collaboration-list poll-list"><For each={state.polls()}>{(item) => <li>
+          <p>只读取选中投票的详情。实时事件会刷新当前页。</p>
+          <Show when={state.polls().length} fallback={<p>{state.atLatest('polls') ? '此房间暂无投票。' : '当前页暂无投票。'}</p>}><ul class="collaboration-list poll-list"><For each={state.polls()}>{(item) => <li>
             <strong>{item.question}</strong><span>{item.closed_at ? '已关闭' : '开放中'}</span>
             <IrisButton size="sm" variant="ghost" onClick={() => { void state.showPoll(item.id) }}>查看投票</IrisButton>
           </li>}</For></ul></Show>
+          <CollaborationPager label="投票" atLatest={state.atLatest('polls')} hasOlder={state.hasOlder('polls')}
+            disabled={state.loading() || state.writing()} onOlder={() => state.navigatePage('polls', 'older')}
+            onLatest={() => state.navigatePage('polls', 'latest')} />
           <Show when={state.detail()}>{(detail) => <PollBallot detail={detail()} participantId={props.participantId} disabled={disabled()}
             onVote={(pollId, options) => state.write({ kind: 'vote', pollId, options })} onClose={(pollId) => state.write({ kind: 'close', pollId })} />}</Show>
         </section>

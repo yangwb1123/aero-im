@@ -31,6 +31,9 @@ export interface ActionItemsPreview { action_items: string; citations: string[] 
 export interface VoteResult { poll_id: string; counts: number[]; total: number; voted: boolean }
 export interface CloseResult { poll_id: string; closed: boolean }
 export interface TaskInput { title: string; assignee_id?: string; source_message_id?: string; due_at?: string }
+export interface TaskEditPatch {
+  title?: string; assignee_id?: string; clear_assignee?: true; due_at?: string; clear_due_at?: true
+}
 export interface PollInput { question: string; options: string[]; multi: boolean; anonymous: boolean }
 const roomPath = (id: string): string => `/api/rooms/${encodeURIComponent(id)}`
 const pollPath = (id: string): string => `/api/polls/${encodeURIComponent(id)}`
@@ -44,7 +47,7 @@ export const collaborationApi = {
   createTask(roomId: string, input: TaskInput, operationId: string): Promise<Task> {
     return request('POST', `${roomPath(roomId)}/tasks`, { body: { ...input, client_create_id: operationId } })
   },
-  updateTask(taskId: string, input: Partial<TaskInput> & { status?: TaskStatus }): Promise<Task> {
+  updateTask(taskId: string, input: TaskEditPatch & { status?: TaskStatus; expected_updated_at?: string }): Promise<Task> {
     return request('PATCH', `/api/tasks/${encodeURIComponent(taskId)}`, { body: input })
   },
   deleteTask(taskId: string): Promise<void> { return request('DELETE', `/api/tasks/${encodeURIComponent(taskId)}`) },

@@ -7,12 +7,24 @@ import { RoomCollaborationPanel } from '../src/features/collaboration/RoomCollab
 import { ApiError } from '../src/api'
 import { checkedMemberPage, collaborationApi, type Poll, type RoomMemberPage, type Task } from '../src/features/collaboration/api'
 import { toLocalInput } from '../src/features/collaboration/contracts'
-import { loadWriteIntent } from '../src/features/collaboration/write_intent'
+import { loadWriteIntent, stageWriteIntent } from '../src/features/collaboration/write_intent'
 const api = vi.hoisted(() => ({
   listTasks: vi.fn(), listPolls: vi.fn(), listRoomMembers: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
   extractActionItems: vi.fn(), confirmTaskBatch: vi.fn(), createPoll: vi.fn(), pollDetail: vi.fn(), votePoll: vi.fn(), closePoll: vi.fn(),
 }))
 vi.mock('../src/api', async () => ({ ...(await vi.importActual('../src/api')), api }))
+vi.mock('../src/core/api/http', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/api/http')>()
+  return { ...actual, request: async (method: string, path: string, options?: import('../src/core/api/http').RequestOptions) => {
+    const url = new URL(path, 'http://127.0.0.1')
+    const match = /^\/api\/rooms\/([^/]+)\/(tasks|polls)\/page$/.exec(url.pathname)
+    if (!match || method !== 'GET') return actual.request(method, path, options)
+    const room = decodeURIComponent(match[1])
+    const read = match[2] === 'tasks' ? api.listTasks : api.listPolls
+    const result = await read(room, url.searchParams.get('before'), options?.signal)
+    return Array.isArray(result) ? { room_id: room, items: result, next_cursor: null } : result
+  } }
+})
 import { createMemoryStorage } from '../test-support/memory_storage'
 const previousStorage = Object.getOwnPropertyDescriptor(window, 'localStorage')
 const localStorage = createMemoryStorage()
@@ -23,7 +35,8 @@ const pollId = '01ARZ3NDEKTSV4RRFFQ69G5FAX'
 const sourceId = '01ARZ3NDEKTSV4RRFFQ69G5FAY'
 const roomId = '01ARZ3NDEKTSV4RRFFQ69G5FAZ'
 const otherRoom = '01ARZ3NDEKTSV4RRFFQ69G5FB0'
-const date = '2026-07-14T01:00:00Z'
+const date = '2026-07-14T01:00:00.123456Z'
+const updatedDate = '2026-07-14T01:00:00.123457Z'
 const task = (title = 'existing task'): Task => ({ id: taskId, room_id: roomId, creator_id: actor, title, status: 'open', created_at: date, updated_at: date })
 const poll = (): Poll => ({ id: pollId, room_id: roomId, created_by: actor, question: 'Choose', options: ['A', 'B'], multi: false, anonymous: true, closed_at: null, created_at: date })
 const cleanups: Array<() => void> = []
@@ -68,7 +81,9 @@ beforeEach(() => {
   api.listTasks.mockResolvedValue([]); api.listPolls.mockResolvedValue([])
   api.listRoomMembers.mockImplementation(async (room: string) => ({ room_id: room, members: [{ id: actor, display_name: 'Current member' }, { id: otherActor, display_name: 'Other member' }], next_after: null }))
   api.createTask.mockImplementation(async (_room, input) => task(input.title))
-  api.updateTask.mockImplementation(async (id, input) => ({ ...task(input.title ?? 'existing task'), id, ...(input.due_at ? { due_at: input.due_at } : {}) }))
+  api.updateTask.mockImplementation(async (id, input) => ({ ...task(input.title ?? 'existing task'), id, updated_at: updatedDate,
+    ...(input.due_at ? { due_at: input.due_at } : {}), ...(input.assignee_id ? { assignee_id: input.assignee_id } : {}),
+  }))
   api.createPoll.mockResolvedValue(poll())
   api.extractActionItems.mockResolvedValue({ action_items: '- [ ] First\n2. Second', citations: [sourceId] })
   api.confirmTaskBatch.mockResolvedValue({ room_id: roomId, task_ids: [taskId, sourceId] })
@@ -90,6 +105,74 @@ function selectAssignee(id: string): void {
 function memberPage(room = roomId, ids = [actor, otherActor], next_after: string | null = null): RoomMemberPage {
   return { room_id: room, members: ids.map((id) => ({ id, display_name: `Member ${id.slice(-6)}` })), next_after }
 }
+
+function historicalSelection() {
+  const id = (n: number): string => `01J${String(n).padStart(23, '0')}`
+  const taskRows = Array.from({ length: 50 }, (_, i) => ({ ...task(`Latest task ${i}`), id: id(100 - i) }))
+  const pollRows = Array.from({ length: 50 }, (_, i) => ({ ...poll(), id: id(200 - i), question: `Latest poll ${i}` }))
+  const olderTask = { ...task('Earlier task'), id: id(49) }
+  const olderPoll = { ...poll(), id: id(149), question: 'Earlier poll', closed_at: date }
+  const taskCursor = `${date}|${taskRows.at(-1)!.id}`
+  const pollCursor = `${date}|${pollRows.at(-1)!.id}`
+  api.listTasks.mockImplementation(async (room, before) => ({ room_id: room,
+    items: before ? [olderTask] : taskRows, next_cursor: before ? null : taskCursor }))
+  api.listPolls.mockImplementation(async (room, before) => ({ room_id: room,
+    items: before ? [olderPoll] : pollRows, next_cursor: before ? null : pollCursor }))
+  api.pollDetail.mockImplementation(async (id) => ({
+    poll: id === olderPoll.id ? olderPoll : pollRows[0], counts: [0, 0], total: 0, voted: false, anonymous: true, my_option_idxs: [],
+  }))
+  return { taskCursor, pollCursor, olderTask, olderPoll, firstPoll: pollRows[0] }
+}
+
+describe('independent task and poll pages', () => {
+  it('refreshes the active pages and keeps poll selection only while it remains in view', async () => {
+    vi.useFakeTimers()
+    const { taskCursor, pollCursor, firstPoll, olderPoll } = historicalSelection()
+    mount(); await open()
+    const detail = () => document.querySelector('.poll-ballot')?.textContent
+    button('查看投票').click(); await flush()
+    expect(detail()).toContain(firstPoll.question)
+
+    button('更早任务').click(); await flush()
+    expect(document.querySelector('.task-list')?.textContent).toContain('Earlier task')
+    expect(document.querySelectorAll('.poll-list li')).toHaveLength(50)
+    expect(detail()).toContain(firstPoll.question)
+    await vi.advanceTimersByTimeAsync(15000); await flush()
+    expect(api.listTasks.mock.calls.at(-1)?.slice(0, 2)).toEqual([roomId, taskCursor])
+    expect(api.listPolls.mock.calls.at(-1)?.slice(0, 2)).toEqual([roomId, null])
+
+    button('更早投票').click(); await flush()
+    expect(detail()).toBeUndefined()
+    expect(document.querySelector('.poll-list')?.textContent).toContain(olderPoll.question)
+    button('查看投票').click(); await flush()
+    expect(detail()).toContain(olderPoll.question)
+    expect(button('提交投票').disabled).toBe(true)
+    button('返回最新任务').click(); await flush()
+    expect(document.querySelectorAll('.task-list li')).toHaveLength(50)
+    expect(detail()).toContain(olderPoll.question)
+    expect(api.listPolls.mock.calls.at(-1)?.slice(0, 2)).toEqual([roomId, pollCursor])
+    button('返回最新投票').click(); await flush()
+    expect(document.querySelectorAll('.poll-list li')).toHaveLength(50)
+    expect(detail()).toBeUndefined()
+  })
+
+  it('keeps its page after a temporary failure and drops the older response on close', async () => {
+    const { olderTask } = historicalSelection()
+    mount(); await open()
+    api.listTasks.mockRejectedValueOnce(new ApiError(503, null, 'offline'))
+    button('更早任务').click(); await flush()
+    expect(document.querySelectorAll('.task-list li')).toHaveLength(50)
+    let finish!: (items: Task[]) => void
+    api.listTasks.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    button('更早任务').click(); await flush()
+    const signal = api.listTasks.mock.calls.at(-1)?.[2] as AbortSignal
+    button('关闭').click(); await flush(); expect(signal.aborted).toBe(true)
+    await open()
+    finish([olderTask]); await flush()
+    expect(document.querySelectorAll('.task-list li')).toHaveLength(50)
+    expect(document.querySelector('.task-list')?.textContent).not.toContain(olderTask.title)
+  })
+})
 
 describe('bounded current-room assignee picker', () => {
   it('selects only a returned member, offers explicit clear, and omits a cleared assignee', async () => {
@@ -371,7 +454,7 @@ describe('current room collaboration UI', () => {
     button('保存修改').click(); await flush()
     expect(api.updateTask).toHaveBeenCalledTimes(1)
     unmount(view)
-    finish({ ...task('late save') }); await flush()
+    finish({ ...task('late save'), updated_at: updatedDate }); await flush()
     expect(api.updateTask).toHaveBeenCalledTimes(1)
   })
   it('sends a trimmed title-only PATCH that omits an untouched due date and never carries creation/status fields', async () => {
@@ -382,8 +465,8 @@ describe('current room collaboration UI', () => {
     input('编辑任务标题：original title', '  padded title  ')
     button('保存修改').click(); await flush()
     expect(api.updateTask.mock.calls[0][0]).toBe(taskId)
-    expect(api.updateTask.mock.calls[0][1]).toEqual({ title: 'padded title' })
-    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['title'])
+    expect(api.updateTask.mock.calls[0][1]).toEqual({ expected_updated_at: date, title: 'padded title' })
+    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['expected_updated_at', 'title'])
     expect(JSON.stringify(api.updateTask.mock.calls[0][1])).not.toContain('client_create_id')
     expect(document.body.textContent).toContain('服务器已确认原编辑')
   })
@@ -393,8 +476,8 @@ describe('current room collaboration UI', () => {
     button('编辑任务').click(); await flush()
     input('编辑任务截止时间：due task', '2026-08-01T10:30')
     button('保存修改').click(); await flush()
-    expect(api.updateTask.mock.calls[0][1]).toEqual({ due_at: new Date('2026-08-01T10:30').toISOString() })
-    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['due_at'])
+    expect(api.updateTask.mock.calls[0][1]).toEqual({ expected_updated_at: date, due_at: new Date('2026-08-01T10:30').toISOString() })
+    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['expected_updated_at', 'due_at'])
   })
   it('accepts a title-only save when the existing due date has non-zero seconds', async () => {
     const dueAt = '2026-07-14T01:00:17.123456Z'
@@ -407,7 +490,7 @@ describe('current room collaboration UI', () => {
     input('编辑任务标题：seconds task', 'seconds title')
     button('保存修改').click(); await flush()
     expect(api.updateTask).toHaveBeenCalledTimes(1)
-    expect(api.updateTask.mock.calls[0][1]).toEqual({ title: 'seconds title' })
+    expect(api.updateTask.mock.calls[0][1]).toEqual({ expected_updated_at: date, title: 'seconds title' })
     expect(localStorage.length).toBe(0)
   })
   it('saves a seconds-precision due date while omitting an untouched title', async () => {
@@ -416,34 +499,38 @@ describe('current room collaboration UI', () => {
     button('编辑任务').click(); await flush()
     input('编辑任务截止时间：seconds due', '2026-08-01T10:30:17')
     button('保存修改').click(); await flush()
-    expect(api.updateTask).toHaveBeenCalledWith(taskId, { due_at: new Date('2026-08-01T10:30:17').toISOString() })
+    expect(api.updateTask).toHaveBeenCalledWith(taskId, { expected_updated_at: date, due_at: new Date('2026-08-01T10:30:17').toISOString() })
   })
-  it('omits an untouched due date even when a 15s list refresh brings another member due change', async () => {
-    vi.useFakeTimers()
-    const originalDue = '2026-07-14T01:00:00Z'
-    const otherDue = '2026-08-01T10:30:00Z'
-    api.listTasks.mockResolvedValueOnce([{ ...task('original title'), due_at: originalDue }])
-    mount(); await open()
-    button('编辑任务').click(); await flush()
-    input('编辑任务标题：original title', 'only title changed')
-    api.listTasks.mockResolvedValueOnce([{ ...task('original title'), due_at: otherDue }])
-    await vi.advanceTimersByTimeAsync(15001); await flush()
-    expect(document.querySelector<HTMLInputElement>('input[aria-label^="编辑任务标题"]')?.value).toBe('only title changed')
-    button('保存修改').click(); await flush()
-    expect(api.updateTask.mock.calls[0][1]).toEqual({ title: 'only title changed' })
-    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['title'])
-  })
-  it('omits an untouched title even when a 15s list refresh brings another member title change', async () => {
+  it('preserves the draft and blocks save when a refresh detects another edit in the same millisecond', async () => {
     vi.useFakeTimers()
     api.listTasks.mockResolvedValueOnce([task('original title')])
     mount(); await open()
     button('编辑任务').click(); await flush()
-    input('编辑任务截止时间：original title', '2026-08-01T10:30')
-    api.listTasks.mockResolvedValueOnce([{ ...task('other member title'), due_at: '2026-09-01T09:00:00Z' }])
+    input('编辑任务标题：original title', 'my draft')
+    api.listTasks.mockResolvedValueOnce([{ ...task('concurrent title'), updated_at: updatedDate }])
     await vi.advanceTimersByTimeAsync(15001); await flush()
+    expect(document.querySelector<HTMLInputElement>('input[aria-label^="编辑任务标题"]')?.value).toBe('my draft')
+    expect(document.body.textContent).toContain('任务已有更新')
+    expect(button('保存修改').disabled).toBe(true)
     button('保存修改').click(); await flush()
-    expect(api.updateTask.mock.calls[0][1]).toEqual({ due_at: new Date('2026-08-01T10:30').toISOString() })
-    expect(Object.keys(api.updateTask.mock.calls[0][1])).toEqual(['due_at'])
+    expect(api.updateTask).not.toHaveBeenCalled()
+    button('载入当前版本').click(); await flush()
+    expect(document.querySelector<HTMLInputElement>('input[aria-label^="编辑任务标题"]')?.value).toBe('concurrent title')
+  })
+  it('keeps the original edit visible and blocks replay after a server conflict', async () => {
+    api.listTasks.mockResolvedValueOnce([task('old title')])
+    api.listTasks.mockResolvedValueOnce([{ ...task('another member title'), updated_at: updatedDate }])
+    api.updateTask.mockRejectedValueOnce(new ApiError(409, null, 'task changed'))
+    mount(); await open()
+    button('编辑任务').click(); await flush()
+    input('编辑任务标题：old title', 'my title')
+    button('保存修改').click(); await flush()
+    expect(api.updateTask).toHaveBeenCalledWith(taskId, { expected_updated_at: date, title: 'my title' })
+    expect(document.body.textContent).toContain('未应用本次请求')
+    expect(document.body.textContent).toContain('another member title')
+    expect(document.body.textContent).toContain('my title')
+    expect(button('重试原写入').disabled).toBe(true)
+    expect(loadWriteIntent(actor, roomId)).toMatchObject({ version: 2, expected_updated_at: date, title: 'my title' })
   })
   it('does not send an edit when the stable local intent cannot be saved', async () => {
     api.listTasks.mockResolvedValue([task('storage task')])
@@ -455,17 +542,43 @@ describe('current room collaboration UI', () => {
     expect(api.updateTask).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('尚未发送')
   })
-  it('rejects clearing an existing due date and an over-limit title without sending', async () => {
-    api.listTasks.mockResolvedValue([{ ...task('bounded task'), due_at: '2026-07-14T01:00:00Z' }])
+  it('reassigns the task to a current room member and clears its deadline in one edit', async () => {
+    api.listTasks.mockResolvedValue([{ ...task('bounded task'), assignee_id: actor, due_at: date }])
     mount(); await open()
     button('编辑任务').click(); await flush()
-    input('编辑任务截止时间：bounded task', '')
-    button('保存修改').click(); await flush()
-    expect(document.body.textContent).toContain('清空')
-    expect(api.updateTask).not.toHaveBeenCalled()
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="编辑任务负责人"]')!
+    expect(select.value).toBe(actor)
+    select.value = otherActor; select.dispatchEvent(new Event('change', { bubbles: true }))
+    button('清空截止时间').click()
     input('编辑任务标题：bounded task', '字'.repeat(171))
     button('保存修改').click(); await flush()
     expect(document.body.textContent).toContain('512 UTF-8')
+    expect(api.updateTask).not.toHaveBeenCalled()
+    input('编辑任务标题：bounded task', 'bounded task')
+    button('保存修改').click(); await flush()
+    expect(api.updateTask).toHaveBeenCalledWith(taskId, { expected_updated_at: date, assignee_id: otherActor, clear_due_at: true })
+    expect(document.body.textContent).toContain('服务器已确认原编辑')
+  })
+  it('blocks replay when an uncertain edit has the same fields at a later version', async () => {
+    api.listTasks.mockResolvedValueOnce([task('before')])
+    api.listTasks.mockResolvedValueOnce([{ ...task('uncertain'), updated_at: updatedDate }])
+    api.updateTask.mockRejectedValueOnce(new ApiError(0, null, 'lost response'))
+    mount(); await open()
+    button('编辑任务').click(); await flush()
+    input('编辑任务标题：before', 'uncertain')
+    button('保存修改').click(); await flush()
+    button('刷新协作列表').click(); await flush()
+    expect(document.body.textContent).toContain('无法确认是否由原请求写入')
+    expect(button('重试原写入').disabled).toBe(true)
+    expect(api.updateTask).toHaveBeenCalledTimes(1)
+  })
+  it('retains the original content of a legacy intent without retrying it without a version', async () => {
+    stageWriteIntent(actor, roomId, { kind: 'edit', taskId, title: 'legacy pending title' })
+    api.listTasks.mockResolvedValue([task('current title')])
+    mount(); await open()
+    expect(document.body.textContent).toContain('legacy pending title')
+    expect(document.body.textContent).toContain('缺少版本')
+    expect(button('重试原写入').disabled).toBe(true)
     expect(api.updateTask).not.toHaveBeenCalled()
   })
   it('keeps an unconfirmed edit target/input, never auto-resends, and retries the same PATCH only on demand', async () => {
@@ -478,10 +591,10 @@ describe('current room collaboration UI', () => {
     expect(api.updateTask).toHaveBeenCalledTimes(1)
     const original = api.updateTask.mock.calls[0]
     expect(original[0]).toBe(taskId)
-    expect(original[1]).toEqual({ title: 'replayed title' })
+    expect(original[1]).toEqual({ expected_updated_at: date, title: 'replayed title' })
     expect(localStorage.length).toBe(1)
     expect(document.body.textContent).toContain('编辑任务')
-    expect(document.body.textContent).toContain('exactly-once')
+    expect(document.body.textContent).toContain('已保存原修改')
     expect(document.body.textContent).toContain('先刷新核对')
     await flush()
     expect(api.updateTask).toHaveBeenCalledTimes(1)
@@ -539,7 +652,7 @@ describe('current room collaboration UI', () => {
     input('编辑任务标题：abandon target', 'new independent title')
     button('保存修改').click(); await flush()
     expect(api.updateTask).toHaveBeenCalledTimes(2)
-    expect(api.updateTask.mock.calls[1][1]).toEqual({ title: 'new independent title' })
+    expect(api.updateTask.mock.calls[1][1]).toEqual({ expected_updated_at: date, title: 'new independent title' })
   })
   it('does not unlock a restored unknown edit on close/reopen before the new list request succeeds', async () => {
     api.listTasks.mockResolvedValue([task('close target')])
@@ -627,7 +740,7 @@ describe('current room collaboration UI', () => {
     view.setParticipant(otherActor); await flush()
     expect(document.querySelector('input[aria-label^="编辑任务标题"]')).toBeNull()
     expect(document.body.textContent).not.toContain('account A task')
-    finish({ ...task('A edit') }); await flush()
+    finish({ ...task('A edit'), updated_at: updatedDate }); await flush()
     expect(document.body.textContent).not.toContain('A edit')
     expect(document.body.textContent).not.toContain('服务器已确认原编辑')
     // The late response belongs to A only; its successful cleanup may remove
@@ -648,10 +761,10 @@ describe('current room collaboration UI', () => {
     view.setParticipant(actor); await flush()
     api.listTasks.mockResolvedValueOnce([task('ABA task')])
     await open()
-    expect(document.body.textContent).toContain('exactly-once')
-    finish({ ...task('ABA edited') }); await flush()
+    expect(document.body.textContent).toContain('已保存原修改')
+    finish({ ...task('ABA edited'), updated_at: updatedDate }); await flush()
     expect(loadWriteIntent(actor, roomId)).toBeNull()
-    expect(document.body.textContent).not.toContain('exactly-once')
+    expect(document.body.textContent).not.toContain('已保存原修改')
     expect(button('编辑任务').disabled).toBe(false)
     expect(api.updateTask).toHaveBeenCalledTimes(1)
   })

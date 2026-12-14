@@ -60,6 +60,9 @@ export interface Message {
   deleted_at?: string | null
   recalled_at?: string | null
   recalled_by?: string | null
+  expires_at?: string | null
+  /** Local projection after a successful scoped history read omitted this row. */
+  cache_unavailable?: true
   reply_to?: string | null
   version?: number
   delivery_ordinal?: number

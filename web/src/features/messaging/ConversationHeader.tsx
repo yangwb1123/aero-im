@@ -3,11 +3,15 @@ import { IrisButton, IrisDialog, IrisDialogContent, IrisDialogDescription, IrisD
 import { api, ApiError, type Room } from '../../api'
 import { isUlid } from '../../core/api/validation'
 import { WebhookPanel } from '../governance/WebhookPanel'
+import { ChannelVisibilityPanel } from '../governance/ChannelVisibilityPanel'
 import type { ChannelJoinRequest, JoinDecision, JoinRequestPage } from '../governance/api'
 import { joinDecisionReceipt, joinRequestPage } from '../governance/contracts'
 import { RoomNotificationPanel } from '../notifications/RoomNotificationPanel'
 import { RoomResearchPanel } from '../research/RoomResearchPanel'
 import { RoomCollaborationPanel } from '../collaboration/RoomCollaborationPanel'
+import type { MessageTaskSource } from '../collaboration/messageTaskSource'
+import { CallHistoryPanel } from '../calls/CallHistoryPanel'
+import { createChannelTopic } from './createChannelTopic'
 import '../governance/governance.css'
 
 type QueueScope = Readonly<{ room: string; workspace: string; actor: string }>
@@ -170,19 +174,31 @@ export function ConversationHeader(props: {
   room: Room; participantId: string; readDisabled: boolean; onRead: () => void
   readNotice: string; readError: string; onLocate: (id: string) => Promise<boolean>
   onAccessLost?: (room: string, error: ApiError) => void
+  taskFromMessage?: MessageTaskSource
+  taskSourceAvailable: (source: MessageTaskSource) => boolean
+  callActions?: JSX.Element
+  callParticipantName?: (id: string) => string
   subscribe: (event: string, callback: (frame: { room_id?: string }) => void) => () => void
 }): JSX.Element {
+  const channelTopic = createChannelTopic(() => props.room, () => props.participantId, props.subscribe)
   return <>
     <header class="conversation-header">
       <div><span class="eyebrow">{props.room.kind ?? 'ROOM'}</span>
         <h1>{props.room.name?.trim() || `${props.room.kind ?? 'room'} · ${props.room.id.slice(0, 8)}`}</h1>
-        <p>{props.room.topic ?? '与团队实时交流'}</p></div>
+        <p>{channelTopic.topic() ?? '与团队实时交流'}</p></div>
       <div class="feature-actions">
+        {props.callActions}
+        <CallHistoryPanel roomId={props.room.id} participantId={props.participantId}
+          participantName={props.callParticipantName} onAccessLost={props.onAccessLost} />
         <RoomResearchPanel roomId={props.room.id} workspaceId={props.room.workspace_id ?? ''} participantId={props.participantId} onLocate={props.onLocate} onAccessLost={props.onAccessLost} />
         <Show when={props.room.kind === 'channel'}><JoinRequestPanel room={props.room} participantId={props.participantId} /></Show>
+        <Show when={props.room.kind === 'channel' && isUlid(props.room.workspace_id) && isUlid(props.room.id)}>
+          <ChannelVisibilityPanel workspace={props.room.workspace_id!} room={props.room.id} onTopicChanged={channelTopic.refresh} />
+        </Show>
         <WebhookPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />
         <RoomNotificationPanel room={props.room} participantId={props.participantId} onAccessLost={props.onAccessLost} />
-        <RoomCollaborationPanel roomId={props.room.id} participantId={props.participantId} onLocate={props.onLocate} subscribe={props.subscribe} />
+        <RoomCollaborationPanel roomId={props.room.id} participantId={props.participantId} onLocate={props.onLocate} subscribe={props.subscribe}
+          taskFromMessage={props.taskFromMessage} taskSourceAvailable={props.taskSourceAvailable} />
         <IrisButton type="button" size="sm" variant="outline" disabled={props.readDisabled} onClick={props.onRead}>标记当前房间已读</IrisButton>
         <span class="room-id">{props.room.id.slice(0, 12)}…</span>
       </div>

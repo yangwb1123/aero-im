@@ -1,10 +1,15 @@
 //! Live-stream repository (P4/P5).
 
 use aero_common::{ParticipantId, RoomId, Stream, StreamProtocol, StreamStatus, WorkspaceId};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Executor, PgPool, Postgres, Transaction};
 use ulid::Ulid;
 
 use crate::stream_go_live_outbox::{GoLiveTransition, MarkLiveOutcome};
+
+mod creator;
+mod public_catalog;
+pub use creator::{CreatedOwnerStream, CreatorStreamError};
+pub use public_catalog::UnboundStreamSummary;
 
 #[derive(Clone)]
 pub struct StreamRepo {
@@ -58,42 +63,9 @@ impl StreamRepo {
             }
         }
 
-        let id = Ulid::new();
-        let created_at = time::OffsetDateTime::now_utc();
-        let proto = match new.protocol {
-            StreamProtocol::Rtmp => "rtmp",
-            StreamProtocol::Whip => "whip",
-            StreamProtocol::Srt => "srt",
-        };
-        let key = new.stream_key.unwrap_or_else(random_key);
-        sqlx::query(
-            r"INSERT INTO streams (id, owner_id, room_id, title, stream_key, status, protocol, created_at)
-               VALUES ($1, $2, $3, $4, $5, 'idle', $6, $7)",
-        )
-        .bind(uuid::Uuid::from_u128(id.0))
-        .bind(new.owner_id.to_uuid())
-        .bind(new.room_id.map(|r| r.to_uuid()))
-        .bind(&new.title)
-        .bind(&key)
-        .bind(proto)
-        .bind(created_at)
-        .execute(&mut *tx)
-        .await?;
+        let stream = insert_stream(&mut tx, new, None).await?;
         tx.commit().await?;
-
-        Ok(Stream {
-            id,
-            owner_id: new.owner_id,
-            room_id: new.room_id,
-            title: new.title,
-            stream_key: key,
-            status: StreamStatus::Idle,
-            hls_path: None,
-            protocol: new.protocol,
-            started_at: None,
-            ended_at: None,
-            created_at,
-        })
+        Ok(stream)
     }
 
     /// Look up by `stream_key` — used by RTMP ingest at publish-time.
@@ -134,18 +106,9 @@ impl StreamRepo {
         id: Ulid,
         owner: ParticipantId,
     ) -> Result<Option<String>, sqlx::Error> {
-        let new_key = random_key();
-        let row: Option<(String,)> = sqlx::query_as(
-            r"UPDATE streams SET stream_key = $1
-               WHERE id = $2 AND owner_id = $3
-            RETURNING stream_key",
-        )
-        .bind(&new_key)
-        .bind(uuid::Uuid::from_u128(id.0))
-        .bind(owner.to_uuid())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|(k,)| k))
+        Ok(rotate_stream_key(&self.pool, id, owner, false)
+            .await?
+            .map(|(key, _)| key))
     }
 
     /// Change a stream's human-facing `title` (e.g. editing it while live —
@@ -281,6 +244,69 @@ impl StreamRepo {
     }
 }
 
+async fn insert_stream(
+    tx: &mut Transaction<'_, Postgres>,
+    new: NewStream,
+    creator_intent: Option<(uuid::Uuid, Vec<u8>)>,
+) -> Result<Stream, sqlx::Error> {
+    let id = Ulid::new();
+    let created_at = time::OffsetDateTime::now_utc();
+    let stream_key = new.stream_key.unwrap_or_else(random_key);
+    let (request_id, fingerprint) = match creator_intent {
+        Some((id, fingerprint)) => (Some(id), Some(fingerprint)),
+        None => (None, None),
+    };
+    sqlx::query(
+        "INSERT INTO streams (id, owner_id, room_id, title, stream_key, status, protocol, created_at,
+                              creator_request_id, creator_request_fingerprint)
+         VALUES ($1, $2, $3, $4, $5, 'idle', $6, $7, $8, $9)",
+    )
+    .bind(uuid::Uuid::from_u128(id.0))
+    .bind(new.owner_id.to_uuid())
+    .bind(new.room_id.map(|room| room.to_uuid()))
+    .bind(&new.title)
+    .bind(&stream_key)
+    .bind(stream_protocol_db_value(new.protocol))
+    .bind(created_at)
+    .bind(request_id)
+    .bind(fingerprint)
+    .execute(&mut **tx)
+    .await?;
+    Ok(Stream {
+        id,
+        owner_id: new.owner_id,
+        room_id: new.room_id,
+        title: new.title,
+        stream_key,
+        status: StreamStatus::Idle,
+        hls_path: None,
+        protocol: new.protocol,
+        started_at: None,
+        ended_at: None,
+        created_at,
+    })
+}
+
+async fn rotate_stream_key<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    id: Ulid,
+    owner: ParticipantId,
+    unbound_only: bool,
+) -> Result<Option<(String, StreamProtocol)>, sqlx::Error> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "UPDATE streams SET stream_key = $1
+          WHERE id = $2 AND owner_id = $3 AND (NOT $4 OR room_id IS NULL)
+          RETURNING stream_key, protocol",
+    )
+    .bind(random_key())
+    .bind(uuid::Uuid::from_u128(id.0))
+    .bind(owner.to_uuid())
+    .bind(unbound_only)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|(key, protocol)| (key, stream_protocol_from_db(&protocol))))
+}
+
 fn random_key() -> String {
     use rand::Rng;
     let bytes: [u8; 16] = rand::thread_rng().gen();
@@ -311,27 +337,41 @@ struct StreamRow {
     created_at: time::OffsetDateTime,
 }
 
+fn stream_protocol_from_db(value: &str) -> StreamProtocol {
+    match value {
+        "whip" => StreamProtocol::Whip,
+        "srt" => StreamProtocol::Srt,
+        _ => StreamProtocol::Rtmp,
+    }
+}
+
+fn stream_protocol_db_value(protocol: StreamProtocol) -> &'static str {
+    match protocol {
+        StreamProtocol::Whip => "whip",
+        StreamProtocol::Srt => "srt",
+        StreamProtocol::Rtmp => "rtmp",
+    }
+}
+
+fn stream_status_from_db(value: &str) -> StreamStatus {
+    match value {
+        "live" => StreamStatus::Live,
+        "ended" => StreamStatus::Ended,
+        _ => StreamStatus::Idle,
+    }
+}
+
 impl From<StreamRow> for Stream {
     fn from(r: StreamRow) -> Self {
-        let status = match r.status.as_str() {
-            "live" => StreamStatus::Live,
-            "ended" => StreamStatus::Ended,
-            _ => StreamStatus::Idle,
-        };
-        let protocol = match r.protocol.as_str() {
-            "whip" => StreamProtocol::Whip,
-            "srt" => StreamProtocol::Srt,
-            _ => StreamProtocol::Rtmp,
-        };
         Self {
             id: Ulid(r.id.as_u128()),
             owner_id: ParticipantId::from_uuid(r.owner_id),
             room_id: r.room_id.map(RoomId::from_uuid),
             title: r.title,
             stream_key: r.stream_key,
-            status,
+            status: stream_status_from_db(&r.status),
             hls_path: r.hls_path,
-            protocol,
+            protocol: stream_protocol_from_db(&r.protocol),
             started_at: r.started_at,
             ended_at: r.ended_at,
             created_at: r.created_at,

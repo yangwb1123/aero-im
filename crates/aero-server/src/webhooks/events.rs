@@ -12,6 +12,7 @@ pub(super) fn event_kind(event: &RoomEvent) -> &'static str {
         RoomEvent::Notify { .. } | RoomEvent::NotifyBatch { .. } => "notify",
         RoomEvent::Pin { .. } => "pin",
         RoomEvent::Membership { .. } => "membership",
+        RoomEvent::ChannelTopicChanged { .. } => "channel_topic_changed",
         RoomEvent::Poll { .. } => "poll",
         RoomEvent::CanvasOp { .. } => "canvas_op",
         RoomEvent::MessageSeen { .. } => "message_seen",

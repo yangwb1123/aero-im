@@ -1,0 +1,7 @@
+.channel-discovery-entry { margin-bottom: .75rem; }
+.channel-id-share { display: grid; gap: .3rem; margin-bottom: 1rem; }
+.channel-id-share input { width: 100%; }
+.channel-discovery .workspace-section { min-width: 0; }
+.channel-discovery .workspace-form { align-items: stretch; }
+.channel-discovery .directory-list { max-height: 45vh; overflow-y: auto; }
+.channel-discovery .directory-list li { padding-inline: .15rem; }

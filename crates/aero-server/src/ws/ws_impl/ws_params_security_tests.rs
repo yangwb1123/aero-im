@@ -13,6 +13,9 @@ use tower::ServiceExt as _;
 fn websocket_query_debug_never_formats_the_bearer_token() {
     let secret = "aero-secret-access-token";
     let params = WsParams {
+        direct_call: None,
+        group_call: None,
+        public_live_view: None,
         token: Some(RedactedAccessToken::for_test(secret)),
         since: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
         summarize: Some(true),

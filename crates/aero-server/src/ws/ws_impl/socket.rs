@@ -3,15 +3,22 @@
 use super::{
     backfill::{backfill_from_cursors, backfill_since},
     delivery::{forward_live_frame, ConnectionDelivery, DeliveryScope},
-    frame, server_shutdown_close_frame, sfu, AeroError, AppState, CallId, Message, MessageId,
-    ParticipantId, ServerFrame, SessionId, WsSender, SERVER_SHUTDOWN_CLOSE_TIMEOUT,
-    SESSION_RECHECK_INTERVAL, WS_CAPABILITIES,
+    direct_call, frame, public_live, server_shutdown_close_frame, sfu, AeroError, AppState, CallId,
+    Message, MessageId, ParticipantId, ServerFrame, SessionId, WsSender,
+    SERVER_SHUTDOWN_CLOSE_TIMEOUT, SESSION_RECHECK_INTERVAL,
 };
 use futures::{SinkExt, StreamExt};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
+
+#[derive(Debug)]
+pub(super) struct SocketCapabilities {
+    pub(super) direct_call: bool,
+    pub(super) group_call: bool,
+    pub(super) public_live_view: bool,
+}
 
 #[instrument(skip(socket, state, since), fields(%pid))]
 // Internal handler with a fixed signature; grouping params into a struct would
@@ -26,7 +33,13 @@ pub(super) async fn run_socket(
     since: Option<MessageId>,
     summarize: bool,
     cursor_mode: Option<DeliveryScope>,
+    capabilities: SocketCapabilities,
 ) {
+    let SocketCapabilities {
+        direct_call: direct_enabled,
+        group_call: group_enabled,
+        public_live_view: public_live_enabled,
+    } = capabilities;
     let (mut sender, mut receiver) = socket.split();
     // `tx` is the ordered socket-output queue. Hub traffic is deliberately
     // registered on a separate bounded queue (`live_tx`) until reconnect
@@ -44,16 +57,37 @@ pub(super) async fn run_socket(
     let registered = match session_id {
         Some(session_id) => WsSender::for_session(live_tx, close.clone(), session_id),
         None => WsSender::new(live_tx, close.clone()),
-    };
+    }
+    .with_direct_call(direct_enabled);
     state.hub.register(pid, registered.clone());
+    let socket_control_enabled = direct_enabled || group_enabled || public_live_enabled;
+    let _control_drain = socket_control_enabled.then(|| state.runtime_tasks.token());
+    let mut direct =
+        direct_call::SocketCall::new(direct_enabled, pid, registered.socket_id(), close.clone());
+    let mut group = frame::GroupSocket::new(group_enabled, registered.socket_id(), close.clone());
+    let mut public_live = public_live::SocketWatch::new(pid, public_live_enabled, close.clone());
     let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0);
     let expires_in = std::time::Duration::from_secs(access_exp.saturating_sub(now));
     let expiry = {
         let close = close.clone();
+        let direct_lease = direct.lease_watch();
+        let group_lease = group.lease_watch();
         tokio::spawn(async move {
-            tokio::time::sleep(expires_in).await;
-            debug!(%pid, "ws access token expired");
-            close.cancel();
+            tokio::select! {
+                () = close.cancelled() => {}
+                () = direct_call::local_lease_expired(direct_lease) => {
+                    debug!(%pid, "direct call local lease expired");
+                    close.cancel();
+                }
+                () = direct_call::local_lease_expired(group_lease) => {
+                    debug!(%pid, "group call local lease expired");
+                    close.cancel();
+                }
+                () = tokio::time::sleep(expires_in) => {
+                    debug!(%pid, "ws access token expired");
+                    close.cancel();
+                }
+            }
         })
     };
     let session_watchdog = session_id.map(|session_id| {
@@ -91,7 +125,11 @@ pub(super) async fn run_socket(
     let _ = tx.try_send(Message::Text(
         serde_json::to_string(&ServerFrame::Welcome {
             participant: pid,
-            capabilities: WS_CAPABILITIES,
+            capabilities: public_live::capabilities(
+                direct_enabled,
+                group_enabled,
+                public_live_enabled,
+            ),
         })
         .unwrap_or_default(),
     ));
@@ -121,7 +159,12 @@ pub(super) async fn run_socket(
                     msg = rx.recv() => match msg {
                         Some(msg) => {
                             let closing = matches!(msg, Message::Close(_));
-                            if sender.send(msg).await.is_err() || closing {
+                            let flushed = if socket_control_enabled {
+                                close.run_until_cancelled(sender.send(msg)).await.is_some_and(|r| r.is_ok())
+                            } else {
+                                sender.send(msg).await.is_ok()
+                            };
+                            if !flushed || closing {
                                 close.cancel();
                                 break;
                             }
@@ -235,19 +278,44 @@ pub(super) async fn run_socket(
             }
         })
     });
-    let mut call_generations = HashMap::new();
+    let mut call_tick = tokio::time::interval(std::time::Duration::from_secs(25));
+    call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut public_live_tick = tokio::time::interval(public_live::HEARTBEAT_INTERVAL);
+    public_live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !close.is_cancelled() {
+        let public_deadline = public_live.deadline();
         tokio::select! {
             biased;
             // The Hub asked us to drop this connection (laggy / evicted).
             () = close.cancelled() => break,
+            _ = call_tick.tick(), if direct_enabled || group_enabled => {
+                direct.ping(&tx);
+                group.ping(&tx);
+            }
+            () = async {
+                if let Some(deadline) = public_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => public_live.expire(&state, &tx).await,
+            _ = public_live_tick.tick(), if public_live_enabled => public_live.tick(&state, &tx).await,
             incoming = receiver.next() => {
                 let Some(Ok(msg)) = incoming else { break };
                 match msg {
                     Message::Text(text) => {
-                        if let Err(e) =
-                            frame::handle_text(&text, &state, pid, &tx, &mut call_generations, &mut delivery).await
-                        {
+                        // Let a fresh SFU join record its generation for exact
+                        // cleanup. A stuck frame cannot extend a confirmed lease.
+                        let enforce_call_lease = direct.owns_call() || group.owns_call();
+                        let controls = frame::ConnectionControls { group: &mut group, direct_call: &mut direct, public_live: &mut public_live };
+                        let handle = frame::handle_text(&text, &state, pid, &tx, controls, &mut delivery);
+                        let result = if enforce_call_lease {
+                            let Some(result) = Box::pin(close.run_until_cancelled(handle)).await else { break };
+                            result
+                        } else {
+                            handle.await
+                        };
+                        if let Err(e) = result {
                             // Surface the stable error code (rate_limited /
                             // forbidden / …) instead of the generic "handler":
                             // the ws-rate gate rejects over-budget recall/send
@@ -280,14 +348,35 @@ pub(super) async fn run_socket(
                             .unwrap_or_default(),
                         ));
                     }
+                    Message::Pong(payload) if public_live_enabled && payload.len() == 17 && payload[0] == b'P' => {
+                        if close.run_until_cancelled(public_live.pong(&payload, &state, &tx)).await.is_none() {
+                            break;
+                        }
+                    }
+                    Message::Pong(payload) if group_enabled && payload.len() == 17 && payload[0] == b'G' => {
+                        if close.run_until_cancelled(group.pong(&payload, &state, pid, &tx)).await.is_none() {
+                            break;
+                        }
+                    }
+                    Message::Pong(payload) if direct_enabled => {
+                        if close.run_until_cancelled(direct.pong(&payload, &state, &tx)).await.is_none() {
+                            break;
+                        }
+                    }
                     Message::Pong(_) => {}
                 }
             }
         }
     }
+    if socket_control_enabled {
+        drop(receiver);
+    }
     let joined_rooms = state.hub.rooms_of(pid);
     let last_socket_closed = state.hub.unregister(pid, &registered);
-    cleanup_connection_call_generations(&state, pid, call_generations).await;
+    public_live.retire(&state).await;
+    direct.retire(&state).await;
+    let owned_group = group.owned_identity();
+    cleanup_connection_call_generations(&state, pid, group.generations, owned_group).await;
     // Cluster-wide presence (ROADMAP 方向一): drop this participant from every
     // room's Redis presence set only after the last local socket is gone.
     // Retry transient Redis failures so a brief timeout doesn't leave a ghost
@@ -350,6 +439,7 @@ async fn cleanup_connection_call_generations(
     state: &AppState,
     participant: ParticipantId,
     call_generations: HashMap<CallId, i64>,
+    owned_group: Option<(CallId, i64, uuid::Uuid)>,
 ) {
     for (call_id, leg_generation) in call_generations {
         let _lifecycle_guard = state.call_supervisor.lock_sfu_lifecycle(call_id).await;
@@ -362,45 +452,26 @@ async fn cleanup_connection_call_generations(
         // Commit the exact durable leave before claiming any cluster-visible
         // departure. Retry transient failures briefly; local media is removed
         // for safety even when persistence remains unavailable.
-        let mut durable_room = None;
+        let mut durable_exit = None;
         for attempt in 1u32..=3 {
-            let call = match state.calls.get(call_id).await {
-                Ok(call) => call,
-                Err(error) => {
-                    warn!(
-                        %call_id,
-                        %participant,
-                        ?error,
-                        attempt,
-                        "disconnect: canonical call lookup failed"
-                    );
-                    if attempt < 3 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            100 * u64::from(attempt),
-                        ))
-                        .await;
-                        continue;
-                    }
-                    break;
-                }
-            };
-            let Some(call) = call.filter(|call| call.ended_at.is_none()) else {
-                break;
-            };
-            match state
-                .im
-                .leave_call(participant, call.room_id, call_id, leg_generation)
-                .await
+            let departure = if let Some((_, _, socket)) = owned_group
+                .filter(|(call, generation, _)| *call == call_id && *generation == leg_generation)
             {
-                Ok(()) => {
-                    durable_room = Some(call.room_id);
+                state
+                    .calls
+                    .retire_group_socket(call_id, participant, leg_generation, socket)
+                    .await
+            } else {
+                state
+                    .calls
+                    .retire_group_leg(call_id, participant, leg_generation)
+                    .await
+            };
+            match departure {
+                Ok(exit) => {
+                    durable_exit = exit;
                     break;
                 }
-                Err(
-                    aero_common::Error::Conflict(_)
-                    | aero_common::Error::NotFound(_)
-                    | aero_common::Error::Forbidden(_),
-                ) => break,
                 Err(error) => {
                     warn!(
                         %call_id,
@@ -421,9 +492,11 @@ async fn cleanup_connection_call_generations(
 
         // If the media owner stopped just before the socket closed, supersede
         // its queued lifecycle event while holding the same per-call lock.
-        state
-            .call_supervisor
-            .invalidate_ended_sfu_session(call_id, participant);
+        if local_owned {
+            state
+                .call_supervisor
+                .invalidate_ended_sfu_session(call_id, participant);
+        }
         let (removed_sfu, topology) = state
             .call_supervisor
             .remove_sfu_session_generation_with_topology(call_id, participant, leg_generation);
@@ -444,11 +517,23 @@ async fn cleanup_connection_call_generations(
             .call_orchestrator
             .cleanup_group_call_participant_generation(call_id, participant, leg_generation)
             .await;
-        if let Some(room_id) = durable_room {
-            if let Err(error) =
-                sfu::publish_departure(state, participant, call_id, room_id, leg_generation).await
-            {
-                warn!(%call_id, %participant, %error, "disconnect: SFU topology publish failed");
+        if let Some(exit) = durable_exit {
+            state
+                .im
+                .publish_retired_group_leg(call_id, participant, leg_generation, exit)
+                .await;
+            if !exit.managed && !exit.ended && (exit.left || removed_sfu) {
+                if let Err(error) = sfu::publish_departure(
+                    state,
+                    participant,
+                    call_id,
+                    exit.room_id,
+                    leg_generation,
+                )
+                .await
+                {
+                    warn!(%call_id, %participant, %error, "disconnect: SFU topology publish failed");
+                }
             }
         }
         if local_owned && call_empty {
@@ -459,7 +544,7 @@ async fn cleanup_connection_call_generations(
             %participant,
             leg_generation,
             removed_sfu,
-            durable_transition = durable_room.is_some(),
+            durable_transition = durable_exit.is_some_and(|exit| exit.left),
             call_empty,
             "disconnect SFU call-leg cleanup completed"
         );

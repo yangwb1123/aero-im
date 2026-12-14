@@ -59,7 +59,10 @@ export function createThread(context: Context) {
   const root = createMemo(() => context.messages().find((m) => m.id === rootId()) ?? rootSnapshot())
   const replies = createMemo(() => snapshots().map((snapshot) => context.messages().find((m) => m.id === snapshot.id) ?? snapshot))
   const pending = createMemo(() => context.messages().filter((m) => !!m.delivery_status && m.reply_to === rootId()))
-  const live = createMemo(() => !!root() && !root()!.deleted_at && !root()!.recalled_at)
+  const live = createMemo(() => {
+    const message = root()
+    return Boolean(message && !message.deleted_at && !message.recalled_at && !message.cache_unavailable)
+  })
   const failure = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : '线程操作失败')
     if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) {
@@ -70,7 +73,7 @@ export function createThread(context: Context) {
   }
   const load = async (cursor?: string, resolving = false, quiet = false): Promise<void> => {
     const room = context.roomId(); const selected = context.selectedId()
-    if (!room || !selected) return
+    if (!room || !selected || root()?.cache_unavailable) return
     // A non-ready cache owner must not start a private read; the readiness
     // effect resumes the original intent once the same/new owner is accepted.
     if (!context.ready()) { resumePending = true; return }
@@ -174,8 +177,11 @@ export function createThread(context: Context) {
   })
   createEffect(() => {
     const message = root()
-    if (message?.deleted_at || message?.recalled_at) {
-      setSnapshots([]); setSummary(null); setRetry(null); setError('原消息已删除或撤回，线程操作不可用。')
+    if (message?.deleted_at || message?.recalled_at || message?.cache_unavailable) {
+      fenceReads(true)
+      setRootSnapshot(null); setSnapshots([]); setSummary(null); setRetry(null)
+      setLoading(false); setSaving(false)
+      setError(message.cache_unavailable ? '原消息已不可用，线程操作已停止。' : '原消息已删除或撤回，线程操作不可用。')
     }
   })
   const newest = (): void => { if (loading() || !context.ready()) return; void load(undefined, !rootId()) }

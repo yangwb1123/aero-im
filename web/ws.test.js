@@ -68,6 +68,8 @@ test('an expired token is refreshed before a WebSocket reconnect', async () => {
       },
     });
     assert.equal(new URL(sockets[0].url).searchParams.get('token'), initialToken);
+    assert.equal(new URL(sockets[0].url).searchParams.has('direct_call'), false);
+    assert.equal(new URL(sockets[0].url).searchParams.has('group_call'), false);
 
     // Model the server's expiry-driven close without waiting an hour.
     client.token = expiredToken;
@@ -80,6 +82,8 @@ test('an expired token is refreshed before a WebSocket reconnect', async () => {
     assert.equal(refreshes, 1);
     assert.equal(sockets.length, 2);
     assert.equal(new URL(sockets[1].url).searchParams.get('token'), refreshedToken);
+    assert.equal(new URL(sockets[1].url).searchParams.has('direct_call'), false);
+    assert.equal(new URL(sockets[1].url).searchParams.has('group_call'), false);
     assert.ok(!sockets[1].url.includes(encodeURIComponent(expiredToken)));
     client.close();
   } finally {

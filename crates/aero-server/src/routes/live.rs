@@ -5,23 +5,29 @@ use std::str::FromStr;
 
 use aero_auth::AuthUser;
 use aero_common::{Error as AeroError, Result as AeroResult, Stream, StreamProtocol};
-use aero_storage::StreamWriteError;
+use aero_storage::{stream::UnboundStreamSummary, StreamWriteError};
 use axum::{
     extract::{Path, Query, State},
     http::header,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::error::ApiResult;
 use crate::routes::helpers::parse_room_id;
 use crate::state::AppState;
 
+mod creator;
+mod public_chat;
+mod public_viewers;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/streams", post(stream_create).get(stream_list))
+        .route("/api/live/public-streams", get(list_public_live_streams))
         .route("/api/streams/:id", get(stream_get))
         .route("/api/streams/:id/end", post(stream_end))
         .route("/api/live/gifts", get(live_gift_catalog))
@@ -34,6 +40,9 @@ pub fn routes() -> Router<AppState> {
             get(stream_gift_list).post(stream_gift_send),
         )
         .route("/api/streams/:id/leaderboard", get(stream_leaderboard))
+        .merge(creator::routes())
+        .merge(public_chat::routes())
+        .merge(public_viewers::routes())
 }
 
 #[derive(Deserialize)]
@@ -154,6 +163,28 @@ async fn stream_list(
     Ok(Json(serde_json::Value::Array(
         live.into_iter().map(public_stream_json).collect(),
     )))
+}
+
+#[derive(Serialize)]
+struct PublicLiveCatalog {
+    streams: Vec<UnboundStreamSummary>,
+}
+
+/// List current public live streams for signed-in viewers. The directory has
+/// no bearing on existing playback access for room-associated streams.
+async fn list_public_live_streams(
+    State(s): State<AppState>,
+    _auth: AuthUser,
+) -> ApiResult<impl IntoResponse> {
+    let streams = s
+        .streams
+        .list_public_live()
+        .await
+        .map_err(AeroError::from)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(PublicLiveCatalog { streams }),
+    ))
 }
 
 async fn stream_get(

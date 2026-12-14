@@ -44,12 +44,14 @@ export function reconnectDelay(attempts, closeCode = null) {
 }
 
 export class WsClient {
-  constructor({ cursorStorage, cursorScope = 'session' } = {}) {
+  constructor({ cursorStorage, cursorScope = 'session', directCall = false, groupCall = false, publicLiveView = false } = {}) {
     this.cursorScope = cursorScope;
+    this.directCall = directCall === true;
+    this.groupCall = groupCall === true;
+    this.publicLiveView = publicLiveView === true;
     newDeliveryCache(this);
     this.ws = null;
     this.token = null;
-    this.attempts = 0;
     this.closedByUser = false;
     this.handlers = new Map(); // event -> Set<fn>
     this.pingTimer = null;
@@ -211,6 +213,9 @@ export class WsClient {
     // Modern servers use per-room delivery cursors; legacy servers ignore this
     // additive query parameter and continue using `since` below.
     url += `&cursors=1&cursor_scope=${this.cursorScope === 'cache' ? 'cache' : 'session'}`;
+    if (this.directCall) url += '&direct_call=1';
+    if (this.groupCall) url += '&group_call=1';
+    if (this.publicLiveView) url += '&public_live_view=1';
     // On reconnect, ask the server to replay everything created after the last
     // message we saw. A cursor-capable server prefers `cursors=1`; an older
     // server ignores it and retains this legacy global fallback.
@@ -232,7 +237,8 @@ export class WsClient {
 
     ws.addEventListener('open', () => {
       if (!isCurrent() || ws.readyState !== 1) return;
-      this.attempts = 0;
+      // Cache connections are usable only after their delivery barrier succeeds.
+      if (this.cursorScope !== 'cache') this.attempts = 0;
       this.connectionId += 1;
       this.capabilities.clear();
       this._deliveryCursorSupported = false;

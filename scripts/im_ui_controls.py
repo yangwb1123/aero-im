@@ -15,9 +15,18 @@ async def condition(page, expression: str, label: str, timeout: float = 20):
     except Exception as reason:
         alerts = await page.evaluate('[...document.querySelectorAll("[role=alert]")].map(el => el.textContent.slice(0, 300))')
         navigation = await page.evaluate('({workspace:document.querySelector("select[aria-label=切换工作区]")?.value, room:document.querySelector(".conversation-header")?.textContent.slice(0,150), located:document.querySelector(".located-message")?.textContent.slice(0,150), dialog:document.querySelector("[role=dialog]")?.textContent.slice(0,500)})')
+        drawer = await page.evaluate('''(() => {
+            const panel = document.querySelector('[data-navigation-panel]');
+            const focused = document.activeElement;
+            return { compact: matchMedia('(max-width: 620px)').matches, state: panel?.dataset.state,
+                focusedInside: panel?.contains(focused), focusedTag: focused?.tagName,
+                focusedLabel: focused?.getAttribute('aria-label'), focusedClass: focused?.className,
+                backgroundInert: document.querySelector('main')?.inert, topbarInert: document.querySelector('.topbar')?.inert,
+                overflow: document.body.style.overflow, width: innerWidth };
+        })()''')
         buttons = await page.evaluate('[...document.querySelectorAll("[role=dialog] button")].map(el => ({text:el.textContent.trim(),disabled:el.disabled}))')
         exceptions = [event.get('params', {}).get('exceptionDetails', {}).get('text', '') for event in page.events if event.get('method') == 'Runtime.exceptionThrown']
-        raise RuntimeError(f'{label} failed; UI alerts={json.dumps(alerts, ensure_ascii=False)}; navigation={json.dumps(navigation, ensure_ascii=False)}; buttons={json.dumps(buttons, ensure_ascii=False)}; exceptions={json.dumps(exceptions)}') from reason
+        raise RuntimeError(f'{label} failed; UI alerts={json.dumps(alerts, ensure_ascii=False)}; navigation={json.dumps(navigation, ensure_ascii=False)}; drawer={json.dumps(drawer, ensure_ascii=False)}; buttons={json.dumps(buttons, ensure_ascii=False)}; exceptions={json.dumps(exceptions)}') from reason
 
 
 async def open_navigation(page):
@@ -93,14 +102,15 @@ async def input_value(page, selector: str, value: str):
     }})()''')
 
 
-async def register(page, name: str, nonce: str):
+async def register(page, name: str, nonce: str, *, wait_for_shell: bool = True):
     await condition(page, 'document.querySelector(".auth-form")', 'login surface')
     await click(page, '注册', 'document.querySelector(".auth-tabs")')
     await input_value(page, '.auth-form input[type="email"]', f'{name.lower()}-{nonce}@example.test')
     await input_value(page, '.auth-form input[type="text"]', name)
     await input_value(page, '.auth-form input[type="password"]', f'Ui-smoke-{nonce}-A9!')
     await page.evaluate('document.querySelector("form.auth-form").requestSubmit()')
-    await condition(page, 'document.querySelector(".chat-page")', 'registered chat shell')
+    if wait_for_shell:
+        await condition(page, 'document.querySelector(".chat-page")', 'registered chat shell')
 
 
 async def select_team(page):

@@ -25,7 +25,7 @@ import time
 import uuid
 
 from sfu_browser_smoke import create_page, wait_for_devtools_port
-from im_ui_backend import isolated_backend, run, stop
+from im_ui_backend import CallGateways, isolated_backend, run, stop
 from im_ui_controls import query, condition, open_navigation, close_navigation, press_key, click, click_when_available, input_value, register, select_team, lose_committed_write_response, close_dialog
 from im_ui_controls import initialize_cache_if_lost
 from im_connection_smoke import observe_transport, exercise_connection, pause_transport, resume_transport
@@ -109,19 +109,33 @@ async def verify_notification_projection(directory: Path, reader, text: str, sup
         raise RuntimeError(f'notification projection mismatch: expected suppressed={suppressed}, rows={count}')
 
 
-async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs_only: bool = False):
+def report_scenario(evidence, pages):
+    if any(event.get('method') == 'Runtime.exceptionThrown' for page in pages for event in page.events):
+        raise RuntimeError('browser reported unhandled runtime exceptions')
+    print(json.dumps(evidence, ensure_ascii=False))
+
+
+async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs_only: bool = False,
+                   channel_discovery_only: bool = False, agent_mention_only: bool = False,
+                   loaded_history_only: bool = False, collaboration_history_only: bool = False, call_report_only: bool = False,
+                   saved_search_only: bool = False, workspace_search_only: bool = False,
+                   call_gateways: CallGateways | None = None, group_call_only: bool = False,
+                   group_crash: str | None = None):
+    direct_call_only = call_gateways is not None and not group_call_only and group_crash is None
     processes = []
     pages = []
     nonce = secrets.token_hex(5)
     try:
-        for index in range(2):
+        for index in range(3 if direct_call_only else 2):
             profile = directory / f'chrome-{index}'
             profile.mkdir()
             with (directory / f'chrome-{index}.log').open('wb') as log:
+                media_options = ['--use-fake-device-for-media-stream',
+                                 '--disable-features=WebRtcHideLocalIpsWithMdns'] if call_gateways else []
                 process = subprocess.Popen([chrome, '--headless=new', '--no-sandbox', '--disable-gpu',
                     '--disable-dev-shm-usage', '--disable-background-timer-throttling', '--no-first-run',
                     '--no-default-browser-check', '--remote-debugging-port=0', '--remote-allow-origins=*',
-                    f'--user-data-dir={profile}', 'about:blank'], stdout=subprocess.DEVNULL,
+                    *media_options, f'--user-data-dir={profile}', 'about:blank'], stdout=subprocess.DEVNULL,
                     stderr=log, start_new_session=True)
             processes.append(process)
             try:
@@ -131,8 +145,9 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
                 # than deleting the only evidence with the disposable profile.
                 diagnostics = (directory / f'chrome-{index}.log').read_text(errors='replace')[-4000:]
                 raise RuntimeError(f'isolated Chrome {index} startup failed: {diagnostics}') from reason
-            pages.append(await create_page(port, base + '/', 15))
-        a, b = pages
+            origin = call_gateways.callee if call_gateways and index > 0 else base
+            pages.append(await create_page(port, origin + '/', 15))
+        a, b = pages[:2]
         for page in pages:
             # Automation accepts the explicit native confirmation; preserve this across fixture reloads.
             await page.command('Page.addScriptToEvaluateOnNewDocument', {'source': 'window.confirm = () => true'})
@@ -150,6 +165,8 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
           window.__navigationTrigger=document.querySelector('.mobile-navigation-trigger');
           window.__navigationTrigger.focus();
         })()''')
+        await condition(b, 'document.hasFocus() && document.activeElement === window.__navigationTrigger && window.__navigationTrigger.getClientRects().length',
+                        'mobile navigation opener has real keyboard focus')
         await press_key(b, 'Enter')
         await condition(b, 'document.querySelector("[data-navigation-panel]")?.contains(document.activeElement) && document.querySelector("main").inert && document.querySelector(".topbar").inert && document.body.style.overflow === "hidden"', 'native navigation Enter opens focus/scroll/inert boundary')
         await b.evaluate('''(() => {const panel=window.__persistentNavigation;[...panel.querySelectorAll('button:not(:disabled),select:not(:disabled),input:not(:disabled)')].at(-1).focus();})()''')
@@ -191,8 +208,24 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await close_dialog(a)
         await a.evaluate('document.querySelector("button[aria-label=新建房间]").click()')
         await input_value(a, '.new-room-form input', 'UI smoke room')
+        if channel_discovery_only or agent_mention_only:
+            await a.evaluate('''(() => {
+              const kind = document.querySelector('select[aria-label="新房间类型"]');
+              kind.value = 'channel';
+              kind.dispatchEvent(new Event('change', {bubbles:true}));
+            })()''')
         await a.evaluate('document.querySelector(".new-room-form").requestSubmit()')
         await condition(a, 'document.querySelector(".conversation-header")?.textContent.includes("UI smoke room")', 'created room selected')
+        if workspace_search_only:
+            from im_workspace_search_browser import exercise_workspace_search
+
+            report_scenario(await exercise_workspace_search(a, directory, team_id, nonce), pages)
+            return
+        if agent_mention_only:
+            from im_agent_mention_browser import exercise_agent_mention
+
+            report_scenario(await exercise_agent_mention(a, directory, team_id), pages)
+            return
         await click(a, '工作区与成员')
         await condition(a, '[...document.querySelectorAll("button")].some(el => el.textContent.trim() === "生成邀请链接")', 'current owner role')
         await click(a, '生成邀请链接')
@@ -204,6 +237,16 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await click(b, '接受邀请')
         await condition(b, 'document.querySelector("select[aria-label=切换工作区]").selectedOptions[0]?.textContent === "UI smoke team"', 'invitation accepted on mobile')
         await close_dialog(b)
+        if direct_call_only:
+            from im_direct_call_browser import exercise_direct_call
+
+            report_scenario(await exercise_direct_call(a, b, pages[2], directory, call_gateways), pages)
+            return
+        if channel_discovery_only:
+            from im_channel_discovery_browser import exercise_channel_discovery
+
+            report_scenario(await exercise_channel_discovery(a, b), pages)
+            return
         await click(a, '工作区与成员')
         await condition(a, query('button[aria-label="添加 UI-Bob 至当前房间"]'), 'directory shows colleague')
         # Confirmation dialogs are handled by disabling just native confirm in this automation profile.
@@ -211,11 +254,38 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await a.evaluate(query('button[aria-label="添加 UI-Bob 至当前房间"]') + '.click()')
         await condition(a, 'document.querySelector("[role=dialog]")?.textContent.includes("已将 UI-Bob 添加至当前房间")', 'membership committed')
         await close_dialog(a)
+        if call_report_only:
+            from im_call_report_browser import exercise_call_report
+
+            report_scenario(await exercise_call_report(a, b, directory, team_id), pages)
+            return
+        if saved_search_only:
+            from im_saved_search_browser import exercise_saved_search
+
+            report_scenario(await exercise_saved_search(a, b, directory), pages)
+            return
+        if group_call_only:
+            from im_group_call_browser import exercise_group_call
+
+            report_scenario(await exercise_group_call(a, b, directory, team_id, call_gateways), pages)
+            return
+        if group_crash is not None:
+            from im_group_call_browser import exercise_group_crash
+
+            report_scenario(await exercise_group_crash(a, b, directory, call_gateways, group_crash == 'with-survivor'), pages)
+            return
+        if loaded_history_only:
+            from im_loaded_history_browser import exercise_loaded_history
+
+            report_scenario(await exercise_loaded_history(a, b, directory, team_id), pages)
+            return
+        if collaboration_history_only:
+            from im_collaboration_history_browser import exercise_collaboration_history
+
+            report_scenario(await exercise_collaboration_history(a, b, directory, team_id), pages)
+            return
         if membership_epochs_only:
-            evidence = await exercise_membership_epochs(a, b, nonce, directory, team_id)
-            if any(event.get('method') == 'Runtime.exceptionThrown' for page in pages for event in page.events):
-                raise RuntimeError('browser reported unhandled runtime exceptions')
-            print(json.dumps(evidence, ensure_ascii=False))
+            report_scenario(await exercise_membership_epochs(a, b, nonce, directory, team_id), pages)
             return
         # Real incoming credential creation/post/revocation. A committed response
         # loss is reconciled with the SAME UUID without recovering plaintext.
@@ -474,8 +544,9 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await b.evaluate('document.querySelector("form.thread-composer").requestSubmit()')
         await condition(a, f'document.querySelector(".message-scroll").textContent.includes({json.dumps("UI thread reply " + nonce)})', 'thread reply delivered to other user')
         await condition(b, f'document.querySelector(".thread-replies").textContent.includes({json.dumps("UI thread reply " + nonce)})', 'canonical thread reply page refreshed')
-        await click(b, '标记线程全部已读')
-        await condition(b, 'document.querySelector(".thread-dialog").textContent.includes("未读回复 0")', 'explicit whole-thread read')
+        await click_when_available(b, '标记线程全部已读', 'document.querySelector(".thread-dialog")')
+        await condition(b, 'document.querySelector(".thread-dialog")?.textContent.includes("线程设置已确认。") && '
+                        'document.querySelector(".thread-dialog")?.textContent.includes("未读回复 0")', 'explicit whole-thread read')
         await close_dialog(b)
         await a.evaluate(query('button[aria-label="通知收件箱"]') + '.click()')
         await condition(a, 'document.querySelector(".notification-list li")', 'real caller-private reply notification')
@@ -570,12 +641,19 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await condition(a, 'document.querySelector(".located-message") && !document.querySelector("[role=dialog]")', 'fresh authorized source location')
         # Collaboration writes use the actual UI and real durable receipts. Drop
         # a response AFTER the server commits, reload, then retry the original key.
-        await click(a, '任务与投票')
-        await condition(a, '!document.querySelector(".collaboration-dialog")?.textContent.includes("正在读取当前房间")', 'collaboration lists loaded')
+        source_id = await a.evaluate('''[...document.querySelectorAll('.message-row[data-message-id]')]
+          .find(row=>row.querySelector('.message-text-block')?.textContent.includes('Hello from UI'))?.dataset.messageId''')
+        assert source_id
+        source_row = query(f'.message-row[data-message-id="{source_id}"]')
+        await click_when_available(a, '从消息创建任务', source_row)
+        source_input = query('input[aria-label="任务来源消息 ID"]')
+        title_input = query('input[aria-label="新任务标题"]')
+        await condition(a, f'{source_input}?.readOnly && {source_input}.value === {json.dumps(source_id)} && '
+                        f'{title_input}?.value.includes("Hello from UI") && !document.querySelector(".task-list li") '
+                        '&& !document.querySelector(".collaboration-dialog")?.textContent.includes("正在读取当前房间")',
+                        'message source and editable suggested title are prepared without creating a task')
         await input_value(a, 'input[aria-label="新任务标题"]', 'UI retry-safe task')
-        await click(a, '分配给我')
-        source_id = await a.evaluate('document.querySelector(".message-row[data-message-id]").dataset.messageId')
-        await input_value(a, 'input[aria-label="任务来源消息 ID"]', source_id)
+        await click_when_available(a, '分配给我', 'document.querySelector(".collaboration-dialog")')
         await lose_committed_write_response(a, '/tasks')
         await click(a, '创建任务')
         await condition(a, 'window.__lostWriteStatus === 200 && document.querySelector(".collaboration-dialog")?.textContent.includes("原操作结果未确认")', 'committed task response lost')
@@ -617,6 +695,9 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await initialize_cache_if_lost(b)
         await click(b, '任务与投票')
         await condition(b, 'document.querySelector(".task-list")?.children.length === 3 && document.querySelector(".poll-list")', 'other member sees durable tasks and poll')
+        from im_task_edit_browser import exercise_task_edit
+
+        await exercise_task_edit(a, b)
         await click(b, '查看投票')
         await condition(b, 'document.querySelectorAll(".poll-ballot input").length === 2', 'mobile multi-choice ballot')
         await b.evaluate('document.querySelector(".poll-ballot input").click()')
@@ -652,8 +733,9 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
         await close_dialog(b)
         # A notification crosses tenant UI scopes only after authorized context + fresh location.
         await a.evaluate('''(() => { const select = document.querySelector('select[aria-label=切换工作区]'); select.value = '00000000000000000000000000'; select.dispatchEvent(new Event('change', {bubbles:true})); })()''')
-        await condition(a, '[...document.querySelectorAll(".room-list button")].some(el => el.querySelector("small")?.textContent === "direct")', 'default DM appears for its other member')
-        await a.evaluate('[...document.querySelectorAll(".room-list button")].find(el => el.querySelector("small")?.textContent === "direct").click()')
+        direct_rooms = query('.room-list section[aria-label="私聊"]')
+        await condition(a, f'{direct_rooms}?.querySelectorAll("button").length === 1', 'default DM appears for its other member')
+        await a.evaluate(f'{direct_rooms}.querySelector("button").click()')
         await condition(a, 'document.querySelector(".message-scroll").textContent.includes("DM from mobile")', 'DM root authorized')
         await initialize_cache_if_lost(a)
         dm_root = await a.evaluate('[...document.querySelectorAll(".message-row[data-message-id]")].find(el => el.textContent.includes("DM from mobile")).dataset.messageId')
@@ -750,7 +832,7 @@ async def exercise(base: str, directory: Path, chrome: str, *, membership_epochs
             *(['isolated DB DLQ fixture/admin metadata/requeue committed-response replay/one atomic audit'] if fixture_delivery else []),
             *(['private room-level/independent room-thread mute/full-day UTC DND/fixed-snooze response-loss replay/real completed notification suppression without hiding messages', 'workspace independent mute/private status/committed-response original-boolean replay/real suppression-and-unmute without hiding messages'] if preferences_verified else []),
             'minimal live public participant card/shared message-directory entry/nullable profile/fresh profile-status/no remote avatar or email/keyboard Tab-Escape-focus/mobile bounds/scope PII cleanup',
-            'task committed-response loss/reload/retry', 'task status/source location',
+            'message-to-task with committed-response loss/reload/retry', 'task status/source location', 'task edit assignment/deadline/conflict',
             'action item preview/edited confirmation/batch replay', 'poll realtime/own choices/multi-choice incremental replay/single-choice replacement/close'],
             'connection_evidence': connection_verified,
             'membership_epoch_evidence': epoch_verified,
@@ -769,14 +851,28 @@ def main():
     parser.add_argument('--pg-image', default='pgvector/pgvector:pg17', help='Cached isolated PostgreSQL image with real pgvector (no stub)')
     parser.add_argument('--redis-image', default='redis:7-alpine', help='Cached isolated Redis image')
     parser.add_argument('--base-url')
-    parser.add_argument('--membership-epochs-only', action='store_true', help='Run the new current Solid eligibility ABA journeys after real UI setup')
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--membership-epochs-only', action='store_true', help='Run current Solid eligibility ABA journeys after real UI setup')
+    scenario.add_argument('--channel-discovery-only', action='store_true', help='Run public joining and private channel requests after real UI setup')
+    scenario.add_argument('--agent-mention-only', action='store_true', help='Send a structured offline mention and verify the real Agent reply')
+    scenario.add_argument('--loaded-history-only', action='store_true', help='Revalidate older loaded messages after real offline mutation')
+    scenario.add_argument('--collaboration-history-only', action='store_true', help='Exercise keyset pages in the current task and poll UI')
+    scenario.add_argument('--direct-call-only', action='store_true', help='Exercise managed direct calls with real Chrome virtual devices')
+    scenario.add_argument('--group-call-only', action='store_true', help='Exercise current group calls with real Chrome virtual devices')
+    scenario.add_argument('--group-crash', choices=('sole', 'with-survivor'), help='Kill an owned group gateway and verify durable leg cleanup')
+    scenario.add_argument('--call-report-only', action='store_true', help='Inspect a persisted paginated call report and verify access loss')
+    scenario.add_argument('--saved-search-only', action='store_true', help='Exercise saved query reuse and actual monitor notifications')
+    scenario.add_argument('--workspace-search-only', action='store_true', help='Verify current workspace search and proved result feedback')
     parser.add_argument('--chrome', default='/usr/bin/google-chrome')
     parser.add_argument('--evidence-dir', type=Path, help='Retain isolated run logs/profiles in a new private directory')
     args = parser.parse_args()
     if not args.isolated and not args.base_url:
         parser.error('use --isolated or an authorized disposable --base-url')
-    if args.membership_epochs_only and not args.isolated:
-        parser.error('membership epochs require --isolated owned PG evidence')
+    if not args.isolated and any((args.membership_epochs_only, args.channel_discovery_only, args.agent_mention_only,
+                                  args.loaded_history_only, args.collaboration_history_only, args.direct_call_only,
+                                  args.group_call_only, args.group_crash, args.call_report_only, args.saved_search_only,
+                                  args.workspace_search_only)):
+        parser.error('specialized scenarios require --isolated owned services')
     if args.evidence_dir:
         if not args.isolated:
             parser.error('--evidence-dir requires owned --isolated services')
@@ -784,8 +880,20 @@ def main():
     evidence = contextlib.nullcontext(args.evidence_dir.resolve()) if args.evidence_dir else tempfile.TemporaryDirectory(prefix='aero-im-ui-smoke-')
     with evidence as temp:
         directory = Path(temp)
-        with isolated_backend(directory, pg_image=args.pg_image, redis_image=args.redis_image) if args.isolated else contextlib.nullcontext(args.base_url) as base:
-            asyncio.run(exercise(base, directory, args.chrome, membership_epochs_only=args.membership_epochs_only))
+        backend = (isolated_backend(directory, pg_image=args.pg_image, redis_image=args.redis_image,
+                                    direct_calls=args.direct_call_only, group_calls=args.group_call_only or args.group_crash is not None,
+                                    saved_search_monitor=args.saved_search_only)
+                   if args.isolated else contextlib.nullcontext(args.base_url))
+        with backend as environment:
+            gateways = environment if isinstance(environment, CallGateways) else None
+            base = gateways.caller if gateways else environment
+            asyncio.run(exercise(base, directory, args.chrome, membership_epochs_only=args.membership_epochs_only,
+                                 channel_discovery_only=args.channel_discovery_only,
+                                 agent_mention_only=args.agent_mention_only, loaded_history_only=args.loaded_history_only,
+                                 collaboration_history_only=args.collaboration_history_only, call_gateways=gateways,
+                                 group_call_only=args.group_call_only, call_report_only=args.call_report_only,
+                                 saved_search_only=args.saved_search_only, group_crash=args.group_crash,
+                                 workspace_search_only=args.workspace_search_only))
 
 
 if __name__ == '__main__':

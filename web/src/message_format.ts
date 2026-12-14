@@ -18,6 +18,7 @@ export function messageTime(value?: string): string {
 export function replyPreview(message: Message | undefined, fallbackId: string): string {
   if (!message) return `消息 ${fallbackId.slice(0, 8)}`
   if (message.deleted_at) return '原消息已删除'
+  if (message.cache_unavailable) return '原消息已不可用'
   if (message.recalled_at) return '原消息已撤回'
   const text = messageText(message).trim()
   return text ? (text.length > 120 ? `${text.slice(0, 120)}…` : text) : '[非文本消息]'

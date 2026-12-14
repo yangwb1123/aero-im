@@ -31,7 +31,8 @@ async def select_room(page, name):
 
 async def exercise_membership_epochs(a, b, nonce, directory, workspace):
     # Late import avoids a dependency cycle in the existing smoke's fixture helpers.
-    from im_browser_smoke import fixture_sql, ulid_uuid, observe_delivery_cursor, observe_message_receipt
+    from im_browser_smoke import observe_delivery_cursor, observe_message_receipt
+    from im_cache_storage_recovery import seed_missing_history
     if not (directory / 'pg-container.txt').exists():
         raise RuntimeError('epoch browser journey requires this run\'s owned isolated PostgreSQL')
     original = 'UI smoke room'
@@ -57,7 +58,7 @@ async def exercise_membership_epochs(a, b, nonce, directory, workspace):
     cache = await b.evaluate('window.__imTransport.cacheScope')
     for _ in range(80):
         before = observe_delivery_cursor(directory, actor, room, sid, cache)
-        if before is not None:
+        if before == 1:
             break
         await asyncio.sleep(.05)
     else:
@@ -100,28 +101,32 @@ async def exercise_membership_epochs(a, b, nonce, directory, workspace):
             await request(b, 'POST', f'/api/rooms/{room}/leave')
         else:
             await request(a, 'POST', f'/api/workspaces/{workspace}/members/{actor}/deactivate')
-        fixture_sql(directory, f"""INSERT INTO messages(id,room_id,sender_id,blocks)
-            SELECT gen_random_uuid(),'{ulid_uuid(room)}','{ulid_uuid(owner)}',
-              jsonb_build_array(jsonb_build_object('type','text','content',CASE WHEN n=1 THEN '{early}' ELSE 'owned epoch history '||n END))
-            FROM generate_series(1,205) AS n;""")
+        seed_missing_history(directory, owner, room, early, f'Owned epoch history {mode} ')
         if mode == 'membership':
             await request(b, 'POST', f'/api/rooms/{room}/join')
         else:
             await request(a, 'POST', f'/api/workspaces/{workspace}/members/{actor}/reactivate')
         # The early gap is older than both head100 and cursorless latest50.
         # This real current-UI send reaches the old socket through outbox/NATS.
-        await input_value(a, '.composer textarea', 'UI epoch live ' + mode + nonce)
+        live = 'UI epoch live ' + mode + nonce
+        await input_value(a, '.composer textarea', live)
         await a.evaluate('document.querySelector("form.composer").requestSubmit()')
         await condition(b, 'window.__epochJourney.closed && window.__imTransport.created > ' + str(created), 'server retired old socket and original client reconnected')
         await condition(b, 'document.querySelector(".message-scroll")?.textContent.includes(' + json.dumps(early) + ')', 'early missing create applied, not just latest100/50')
         await condition(b, '!!window.__epochJourney.queuedId && [...document.querySelectorAll(".message-row")].some(el=>el.textContent.includes(' + json.dumps(queued) + ') && !el.querySelector(".message-delivery-status"))', 'same original queue UUID actually confirmed after epoch reconnect')
+        await condition(b, 'document.querySelector(".message-scroll")?.textContent.includes(' + json.dumps(live) + ')', 'trigger message was delivered on the revalidated connection')
         evidence = await b.evaluate('({session:window.__imTransport.sessionScope,cache:window.__imTransport.cacheScope,maxOpen:window.__imTransport.maxOpen,queuedId:window.__epochJourney.queuedId,replay:window.__epochJourney.replay})')
         if evidence['session'] != sid or evidence['cache'] != cache or evidence['maxOpen'] > 1:
             raise RuntimeError('epoch recovery changed authenticated session or opened parallel gateway sockets')
-        # There may be a new queued create as well, but every missing prefix
-        # ordinal must be present in the actual database-backfill frames.
-        if not set(range(before + 1, before + 207)).issubset(evidence['replay']):
-            raise RuntimeError('current UI transport did not replay complete missing prefix across page200')
+        # All 205 DB fixture messages have no outbox and must come through
+        # replay. The real trigger message can instead arrive as a live frame
+        # if its publish races a successful reconnect, so verify it separately.
+        missing = set(range(before + 1, before + 206)) - set(evidence['replay'])
+        if missing:
+            raise RuntimeError(f'current UI transport missed {len(missing)} replay ordinals in {mode}: {sorted(missing)[:8]}')
+        head = await request(b, 'GET', f'/api/rooms/{room}/messages?limit=100')
+        if any(block.get('content') == early for row in head for block in row.get('blocks', [])):
+            raise RuntimeError('the early replay proof was present in the actual REST head100')
         canonical = observe_message_receipt(directory, actor, evidence['queuedId'], room)
         if not canonical:
             raise RuntimeError('original queue UUID has no canonical server receipt')
@@ -130,14 +135,15 @@ async def exercise_membership_epochs(a, b, nonce, directory, workspace):
             raise RuntimeError('original reliable UUID was rebuilt or maps to a different visible message')
         for _ in range(80):
             current = observe_delivery_cursor(directory, actor, room, sid, cache)
-            if current is not None and current >= before + 206:
+            if current == before + 207:
                 break
             await asyncio.sleep(.05)
         else:
             raise RuntimeError('recovered application ACK never reached this session PG floor')
         await b.evaluate('window.WebSocket=window.__epochNative;delete window.__epochNative')
         results.append({'mode':mode,'early_gap_applied':True,'session_unchanged':True,'max_open':evidence['maxOpen'],
-                        'replayed_missing_count':206,'original_queue_uuid_verified':True,'floor_before':before,'floor_after':current})
+                        'replayed_missing_count':205,'trigger_delivered':True,'original_queue_uuid_verified':True,
+                        'floor_before':before,'floor_after':current})
     await select_room(a, original)
     await select_room(b, original)
     return {'current_solid_membership_epochs': results, 'production_acceptance':False, 'device_sync_acceptance':False}

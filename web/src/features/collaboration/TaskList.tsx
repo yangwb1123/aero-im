@@ -1,22 +1,25 @@
 import { For, Show, type JSX } from 'solid-js'
 import { IrisButton, IrisInput } from '@iris-ui-kit/solid'
-import type { Task, TaskStatus } from './api'
-import type { WriteIntent } from './write_intent'
+import type { RoomMemberIdentity, Task, TaskStatus } from './api'
+import { TaskAssigneePicker, type TaskAssigneeMembers } from './TaskAssigneePicker'
 const statusLabel: Record<TaskStatus, string> = { open: '待办', in_progress: '进行中', done: '已完成' }
-export interface TaskEditDraft { taskId: string; title: string; due: string; error: string }
+export interface TaskEditDraft { taskId: string; title: string; due: string; assignee: RoomMemberIdentity | null; updatedAt: string; error: string }
 export function TaskList(props: {
   tasks: Task[]; disabled: boolean; participantId: string; onLocate: (id: string) => void
+  atLatest: boolean
   write: (input: { kind: 'status'; taskId: string; status: TaskStatus } | { kind: 'delete'; taskId: string }) => void
-  pending: WriteIntent | null
   edit: TaskEditDraft | null
+  assigneeMembers: TaskAssigneeMembers
+  onEditAssignee: (member: RoomMemberIdentity | null) => void
   onEditStart: (task: Task) => void
+  onEditRestart: (task: Task) => void
   onEditChange: (field: 'title' | 'due', value: string) => void
   onEditCancel: () => void
   onEditSave: () => void
 }): JSX.Element {
   return <>
-    <p>最近 100 条；房间成员可更新、编辑或删除。列表打开时每 15 秒重新读取。</p>
-    <Show when={props.tasks.length} fallback={<p>此房间暂无任务。</p>}>
+    <p>房间成员可更新、编辑或删除。列表打开时每 15 秒刷新当前页。</p>
+    <Show when={props.tasks.length} fallback={<p>{props.atLatest ? '此房间暂无任务。' : '当前页暂无任务。'}</p>}>
       <ul class="collaboration-list task-list"><For each={props.tasks}>{(task) => <li data-task-id={task.id}>
         <Show when={props.edit?.taskId === task.id ? props.edit : null} fallback={<>
           <strong>{task.title}</strong><span>{statusLabel[task.status]}</span>
@@ -37,16 +40,24 @@ export function TaskList(props: {
           </div>
         </>}>{(draft) => <form class="collaboration-form collaboration-edit-form" onSubmit={(event) => { event.preventDefault(); props.onEditSave() }}>
           <strong>编辑“{task.title}”</strong><span>{statusLabel[task.status]}</span>
-          <p>只修改标题与截止时间；状态、负责人、来源消息和创建凭据保持原值。多人同时编辑时后保存会覆盖前一次，本页不做冲突检测。</p>
+          <Show when={task.updated_at !== draft().updatedAt}>
+            <p role="alert">任务已有更新。请查看当前版本后重新编辑。</p>
+          </Show>
           <IrisInput aria-label={`编辑任务标题：${task.title}`} value={draft().title} disabled={props.disabled}
             onInput={(event) => props.onEditChange('title', event.currentTarget.value)} />
-          <label>截止时间（本机时区；暂不支持清空）
+          <TaskAssigneePicker label="编辑任务负责人" page={props.assigneeMembers} selected={draft().assignee}
+            onChange={props.onEditAssignee} disabled={props.disabled} />
+          <label>截止时间（本机时区）
             <input aria-label={`编辑任务截止时间：${task.title}`} type="datetime-local" step="1" value={draft().due} disabled={props.disabled}
               onInput={(event) => props.onEditChange('due', event.currentTarget.value)} />
           </label>
+          <IrisButton type="button" size="sm" variant="ghost" disabled={props.disabled || !draft().due}
+            onClick={() => props.onEditChange('due', '')}>清空截止时间</IrisButton>
           <Show when={draft().error}><p role="alert">{draft().error}</p></Show>
           <div class="collaboration-actions">
-            <IrisButton type="submit" size="sm" disabled={props.disabled}>保存修改</IrisButton>
+            <IrisButton type="submit" size="sm" disabled={props.disabled || task.updated_at !== draft().updatedAt}>保存修改</IrisButton>
+            <Show when={task.updated_at !== draft().updatedAt}><IrisButton type="button" size="sm" variant="outline" disabled={props.disabled}
+              onClick={() => props.onEditRestart(task)}>载入当前版本</IrisButton></Show>
             <IrisButton type="button" size="sm" variant="ghost" disabled={props.disabled} onClick={props.onEditCancel}>取消编辑</IrisButton>
           </div>
         </form>}</Show>

@@ -121,6 +121,7 @@ pub fn room_event_to_frame_json(event: &RoomEvent, seq: Option<u64>) -> String {
             participant,
             op,
         },
+        RoomEvent::ChannelTopicChanged { room_id } => ServerFrame::ChannelTopicChanged { room_id },
         RoomEvent::Call(call) => ServerFrame::Call { event: call },
         RoomEvent::Poll {
             room_id,

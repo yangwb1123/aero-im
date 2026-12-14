@@ -6,6 +6,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
   type JSX,
 } from 'solid-js'
 import {
@@ -31,11 +32,22 @@ import { SecurityPanel } from './features/settings/SecurityPanel'
 import { ProfilePanel } from './features/settings/ProfilePanel'
 import { ParticipantCardDialog } from './features/identity/ParticipantCardDialog'
 import { isUlid } from './core/api/validation'
-import { MessageComposer } from './features/messaging/MessageComposer'
+import { EMPTY_COMPOSER_DRAFT, MessageComposer, type ComposerDraft } from './features/messaging/MessageComposer'
 import { readScopePreference, saveScopePreference } from './core/cache/scope_preference'
 import { ConversationHeader } from './features/messaging/ConversationHeader'
+import { DirectCallActions, DirectCallPanel } from './features/calls/DirectCallPanel'
+import { GroupCallActions, GroupCallPanel } from './features/calls/GroupCallPanel'
+import { createCallMediaOwner } from './features/calls/callMediaOwner'
+import { createCallDeviceSelection } from './features/calls/callDeviceSelection'
+import { createDirectCall } from './features/calls/createDirectCall'
+import { createGroupCall } from './features/calls/createGroupCall'
+import { readDirectCallConfig, readDirectCallPeer } from './features/calls/directCallConfig'
+import { canSourceTask, taskTitleFromMessage, type MessageTaskSource } from './features/collaboration/messageTaskSource'
 import { ConversationWelcome } from './features/messaging/ConversationWelcome'
 import { ThreadPanel } from './features/threads/ThreadPanel'
+import { PublicLivePanel } from './features/live/PublicLivePanel'
+import { CreatorLivePanel } from './features/live/CreatorLivePanel'
+import { WorkspaceSearchPanel } from './features/research/WorkspaceSearchPanel'
 import { NotificationPanel } from './features/notifications/NotificationPanel'
 import { NotificationPreferencesPanel } from './features/notifications/NotificationPreferencesPanel'
 import { createNotificationNavigation } from './features/notifications/navigation'
@@ -52,6 +64,7 @@ import { summarizePendingForRoom } from './features/messaging/pending_summary'
 import { participantLabel } from './message_format'
 import { createMessageEditing } from './features/messaging/createMessageEditing'
 import { createRoomHistory } from './features/messaging/createRoomHistory'
+import { createHistoryRevalidation, validatedHistoryRows } from './features/messaging/createHistoryRevalidation'
 import { preserveHistoryAnchor, revealLocatedMessage } from './features/messaging/history_scroll'
 import { createAttachmentQueue } from './features/messaging/createAttachmentQueue'
 import { AttachmentQueueView } from './features/messaging/AttachmentQueueView'
@@ -116,7 +129,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const [rooms, setRooms] = createSignal<Room[]>([])
   const [workspaceId, setWorkspaceId] = createSignal('')
   const [participantNames, setParticipantNames] = createSignal<Record<string, string>>({})
-  const [draftsByRoom, setDraftsByRoom] = createSignal<Record<string, string>>({})
+  const [draftsByRoom, setDraftsByRoom] = createSignal<Record<string, ComposerDraft>>({})
   const [creatingRoom, setCreatingRoom] = createSignal(false)
   const [roomCreationError, setRoomCreationError] = createSignal('')
   createEffect(() => { workspaceId(); setRoomCreationError('') })
@@ -143,7 +156,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     return mergeRoomMessages(messagesByRoom()[roomId] ?? [], pending)
   }
   const [online, setOnline] = createSignal<string[]>([])
-  const [draft, setDraft] = createSignal('')
+  const [draft, setDraft] = createSignal<ComposerDraft>(EMPTY_COMPOSER_DRAFT)
+  const hasDraftContent = (): boolean => Boolean(draft().text.trim()) || draft().mentions.length > 0
   const [loadingRooms, setLoadingRooms] = createSignal(true)
   const [roomLoadFailed, setRoomLoadFailed] = createSignal(false)
   const [sending, setSending] = createSignal(false)
@@ -161,7 +175,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     mergeRoomMessage: (roomId, message) => mergeRoomMessage(roomId, message), onLogout: () => props.onLogout(),
   })
   const { refreshReactions, markMessageDeleted, recallFeedback } = messageActions
-  const wsClient = new WsClient({ cursorScope: 'cache' })
+  const wsClient = new WsClient({ cursorScope: 'cache', directCall: true, groupCall: true, publicLiveView: true })
   const [cacheState, setCacheState] = createSignal('initializing')
   const [cacheReady, setCacheReady] = createSignal(false)
   // A new volatile cache owner is not the same authority even when the room and
@@ -172,6 +186,16 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const connection = createConnectionState({ subscribe: (event, callback) => wsClient.on(event, callback), retryConnection: () => wsClient.retryConnection() })
   const pendingSummary = createMemo(() => { pendingRevision(); return summarizePendingForRoom(pendingByTempId.values(), currentRoomId()) })
   let roomOpenEpoch = 0
+  const historyScope = (): string => `${identityScope()}:${roomOpenEpoch}:${cacheOwnerEpoch()}`
+  const [taskFromMessage, setTaskFromMessage] = createSignal<MessageTaskSource>()
+  let taskSourceRequest: AbortController | undefined
+  createEffect(() => {
+    historyScope()
+    taskSourceRequest?.abort()
+    taskSourceRequest = undefined
+    setTaskFromMessage(undefined)
+  })
+  onCleanup(() => taskSourceRequest?.abort())
   const unread = createUnread({
     participantId: props.participant.id, owner: () => props.participant.id, workspaceId, roomEpoch: () => roomOpenEpoch,
     currentRoomId,
@@ -181,13 +205,21 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       new ApiError(status, null, '房间访问权限已变化，已清理该房间显示缓存。')),
   })
   let messageScroll: HTMLElement | undefined
+  const revalidation = createHistoryRevalidation({
+    scope: historyScope, roomId: currentRoomId,
+    messages: (roomId) => messagesByRoom()[roomId] ?? [],
+    apply: (roomId, sent, received) => applyHistoryRevalidation(roomId, sent, received),
+    onAccessLost: (roomId, reason) => handleRoomReadError(roomId, reason),
+  })
   const {
     loadingMessages, loadingOlder, refreshingMessages, canLoadOlder, olderError, historyError, loadMessages, loadOlder, refreshMessages, reset: resetHistory,
   } = createRoomHistory({
     currentRoomId,
+    scope: historyScope,
     joinRoom: (roomId) => { setError(''); wsClient.joinRoom(roomId) },
     ingest: (roomId, history) => ingestHistory(roomId, history),
     beforePrepend: () => preserveHistoryAnchor(messageScroll, currentRoomId(), currentRoomId),
+    afterRefresh: (roomId, rows) => revalidation.start(roomId, rows),
     onError: (roomId, reason) => handleRoomReadError(roomId, reason),
   })
   const unsubscribe: Array<() => void> = []
@@ -198,6 +230,17 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
 
   const selectedRoom = (): Room | undefined =>
     rooms().find((room) => room.id === currentRoomId())
+  const callMediaOwner = createCallMediaOwner()
+  const callDevices = createCallDeviceSelection(() => props.participant.id)
+  const callRoom = () => {
+    const room = selectedRoom()
+    return room ? { id: room.id, kind: room.kind ?? undefined } : undefined
+  }
+  const directCall = createDirectCall({ actor: () => props.participant.id,
+    room: callRoom, socket: wsClient, mediaOwner: callMediaOwner, devices: callDevices, readPeer: readDirectCallPeer, readConfig: readDirectCallConfig })
+  const groupCall = createGroupCall({ actor: () => props.participant.id,
+    room: () => cacheReady() ? callRoom() : undefined,
+    socket: wsClient, mediaOwner: callMediaOwner, devices: callDevices, readConfig: readDirectCallConfig })
 
   const replyTarget = (): Message | undefined => {
     const replyId = replyToId()
@@ -210,7 +253,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   }
 
   const beginReply = (message: Message): void => {
-    if (message.room_id !== currentRoomId() || message.deleted_at || message.recalled_at) return
+    if (message.room_id !== currentRoomId() || message.deleted_at || message.recalled_at || message.cache_unavailable) return
     setReplyToId(message.id)
   }
 
@@ -239,7 +282,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     if (previous === roomId) return
     roomOpenEpoch += 1
     if (previous) setDraftsByRoom((current) => ({ ...current, [previous]: draft() }))
-    setDraft(draftsByRoom()[roomId] ?? '')
+    setDraft(draftsByRoom()[roomId] ?? EMPTY_COMPOSER_DRAFT)
     setCurrentRoomId(roomId)
     if (workspaceId()) saveScopePreference(props.participant.id, workspaceId(), roomId || undefined)
   }
@@ -264,7 +307,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       if (currentRoomId() && !accessible.has(currentRoomId())) {
         resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
         roomOpenEpoch += 1
-        setCurrentRoomId(''); setDraft(''); setOnline([])
+        setCurrentRoomId(''); setDraft(EMPTY_COMPOSER_DRAFT); setOnline([])
       }
       setRooms(result)
       const saved = readScopePreference(props.participant.id)
@@ -279,7 +322,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
           abandonMessageCache()
           resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
           roomOpenEpoch += 1
-          setCurrentRoomId(''); setDraft(''); setDraftsByRoom({}); setRooms([])
+          setCurrentRoomId(''); setDraft(EMPTY_COMPOSER_DRAFT); setDraftsByRoom({}); setRooms([])
           setMessagesByRoom({}); setParticipantNames({}); setOnline([])
         }
         setError(reason instanceof Error ? reason.message : '房间加载失败')
@@ -293,7 +336,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const selectWorkspace = async (id: string, targetRoom?: Room, force = false): Promise<boolean> => {
     if (disposed) return false
     if (id === workspaceId() && (!targetRoom || targetRoom.id === currentRoomId())) return true
-    if (!force && (hasUnsavedChanges() || Boolean(draft().trim()))
+    if (!force && (hasUnsavedChanges() || hasDraftContent())
       && !window.confirm('切换工作区或私聊会离开未保存的 Canvas、编辑或发送草稿（含附件），是否继续？')) return false
     clearMessageEdit()
     cancelReply()
@@ -303,7 +346,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       resetHistory()
       roomOpenEpoch += 1
       setCurrentRoomId('')
-      setDraft('')
+      setDraft(EMPTY_COMPOSER_DRAFT)
       setDraftsByRoom({})
       setMessagesByRoom({})
       setParticipantNames({})
@@ -330,6 +373,85 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       [roomId]: mergeRoomMessages(history, current[roomId] ?? []),
     }))
     if (history.length > 0) void refreshReactions(history.map((message) => message.id))
+  }
+
+  const applyHistoryRevalidation = (roomId: string, sent: Map<string, Message>, received: Map<string, Message>, preserveScroll = true): string[] => {
+    const cached = messagesByRoom()[roomId] ?? []
+    const changes = new Map<string, Message>()
+    const retry: string[] = []
+    for (const row of cached) {
+      if (!sent.has(row.id) || row.deleted_at) continue
+      if (sent.get(row.id) !== row) {
+        retry.push(row.id)
+        continue
+      }
+      const incoming = received.get(row.id)
+      if (!incoming) {
+        if (!row.cache_unavailable) changes.set(row.id, {
+          id: row.id, room_id: roomId, sender_id: '', created_at: row.created_at,
+          version: row.version, blocks: [], cache_unavailable: true,
+        })
+        continue
+      }
+      const baseline = row.cache_unavailable ? { ...row, cache_unavailable: undefined } : row
+      if (newestRoomMessage(baseline, incoming) !== incoming) retry.push(row.id)
+      else if (JSON.stringify(row) !== JSON.stringify(incoming)) changes.set(row.id, incoming)
+    }
+    if (!changes.size) return retry
+
+    const scope = historyScope()
+    const restore = preserveScroll ? preserveHistoryAnchor(messageScroll, roomId, () => historyScope() === scope ? currentRoomId() : '') : undefined
+    setMessagesByRoom((current) => ({ ...current, [roomId]: cached.map((row) => changes.get(row.id) ?? row) }))
+    const unavailable = (id: string): boolean => {
+      const row = changes.get(id)
+      return !!(row?.cache_unavailable || row?.recalled_at)
+    }
+    if (unavailable(editing.editingMessageId())) clearMessageEdit()
+    if (unavailable(replyToId())) cancelReply()
+    if (unavailable(threadId())) setThreadId('')
+    if (unavailable(locatedMessageId())) setLocatedMessageId('')
+    restore?.()
+    return retry
+  }
+
+  const taskSourceAvailable = (source: MessageTaskSource): boolean => source.scope === historyScope()
+    && source.roomId === currentRoomId()
+    && (source.expiresAt == null || Date.parse(source.expiresAt) > Date.now())
+    && canSourceTask(messagesByRoom()[source.roomId]?.find((row) => row.id === source.messageId), source.roomId)
+
+  const beginTaskFromMessage = async (message: Message, trigger: HTMLButtonElement): Promise<void> => {
+    const roomId = currentRoomId()
+    const cached = messagesByRoom()[roomId]?.find((row) => row.id === message.id)
+    if (!canSourceTask(cached, roomId)) return
+    const scope = historyScope()
+    taskSourceRequest?.abort()
+    const request = new AbortController()
+    taskSourceRequest = request
+    const active = (): boolean => !disposed && taskSourceRequest === request && scope === historyScope()
+      && trigger.isConnected && !trigger.closest('[inert]')
+    setError('')
+    try {
+      const value = await api.revalidateRoomMessages(roomId, [cached.id], request.signal)
+      if (!active()) return
+      const found = validatedHistoryRows(value, roomId, [cached.id])
+      const fresh = found.get(cached.id)
+      if (messagesByRoom()[roomId]?.find((row) => row.id === cached.id) !== cached) {
+        setError('消息状态已变化，请重新选择来源。')
+        return
+      }
+      if (!canSourceTask(fresh, roomId)) {
+        applyHistoryRevalidation(roomId, new Map([[cached.id, cached]]), found)
+        setError('原消息已不可用，未开始创建任务。')
+        return
+      }
+      setTaskFromMessage({ roomId, messageId: fresh.id, scope, title: taskTitleFromMessage(fresh), expiresAt: fresh.expires_at })
+    } catch (reason) {
+      if (!active()) return
+      if (reason instanceof ApiError && [401, 403].includes(reason.status)) handleRoomReadError(roomId, reason)
+      else setError('无法核对来源消息，请重试。')
+    } finally {
+      if (taskSourceRequest === request) taskSourceRequest = undefined
+    }
   }
 
   const mergeRoomMessage = (roomId: string, incoming: Message): void => {
@@ -409,6 +531,8 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     if (currentRoomId() === roomId) setError(reason instanceof Error ? reason.message : '消息加载失败')
     const status = Number((reason as { status?: unknown } | null)?.status)
     if (![401, 403, 404].includes(status)) return
+    directCall.onAccessLost(roomId)
+    groupCall.onAccessLost(roomId)
     abandonMessageCache()
     setMessagesByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
     setDraftsByRoom((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== roomId)))
@@ -417,7 +541,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     if (currentRoomId() === roomId) {
       resetHistory(); clearMessageEdit(); cancelReply(); attachmentQueue.clear()
       roomOpenEpoch += 1
-      setCurrentRoomId(''); setDraft(''); setThreadId(''); setOnline([])
+      setCurrentRoomId(''); setDraft(EMPTY_COMPOSER_DRAFT); setThreadId(''); setOnline([])
     }
     if (status === 401) void props.onLogout()
   }
@@ -426,7 +550,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
 
   createEffect(() => { void currentRoomId(); setThreadId(''); setLocatedMessageId('') })
   const openThread = (message: Message): void => {
-    if (message.room_id !== currentRoomId() || message.delivery_status || message.deleted_at || message.recalled_at) return
+    if (message.room_id !== currentRoomId() || message.delivery_status || message.deleted_at || message.recalled_at || message.cache_unavailable) return
     if (threadDraftDirty() && !window.confirm('切换线程会丢弃尚未发送的线程草稿，是否继续？')) return
     setThreadId(message.id)
   }
@@ -523,12 +647,13 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     // interaction target can be confirmed, the locate is not treated as active.
     return lastInteractionTarget?.isConnected ? lastInteractionTarget : undefined
   }
-  const locateMessage = async (messageId: string, stillActive?: () => boolean): Promise<boolean> => {
+  const locateMessage = async (messageId: string, stillActive?: () => boolean, explicitOrigin?: HTMLElement): Promise<boolean> => {
     const generation = ++locateGeneration
     const roomId = currentRoomId()
     const roomEpoch = roomOpenEpoch
     const cacheEpoch = cacheOwnerEpoch()
-    const origin = locateOrigin()
+    const cachedAtRequest = messagesByRoom()[roomId]?.find((row) => row.id === messageId)
+    const origin = explicitOrigin ?? locateOrigin()
     const originInstance = origin?.closest<HTMLElement>('[role="dialog"]') ?? origin
     // A closed dialog unmounts its content, so its concrete DOM instance is a UI
     // cancel fence. It never replaces the server authorization check, and a
@@ -536,12 +661,15 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     const currentOwner = (): boolean => !disposed && generation === locateGeneration
       && currentRoomId() === roomId && roomOpenEpoch === roomEpoch && cacheOwnerEpoch() === cacheEpoch
       && (!stillActive || stillActive()) && Boolean(originInstance?.isConnected)
+      && (!explicitOrigin || explicitOrigin.isConnected)
     if (!currentOwner()) return false
     const message = await api.getMessage(messageId)
     if (!currentOwner() || message?.room_id !== roomId || message.id !== messageId
       || message.deleted_at || message.recalled_at || !Array.isArray(message.blocks)) return false
-    mergeRoomMessage(roomId, message)
-    if (!currentOwner()) return false
+    if (cachedAtRequest?.cache_unavailable) {
+      applyHistoryRevalidation(roomId, new Map([[messageId, cachedAtRequest]]), new Map([[messageId, message]]), false)
+    } else mergeRoomMessage(roomId, message)
+    if (!currentOwner() || messagesByRoom()[roomId]?.some((row) => row.id === messageId && row.cache_unavailable)) return false
     setLocatedMessageId(messageId)
     return revealLocatedMessage(() => messageScroll, messageId,
       () => currentOwner() && locatedMessageId() === messageId)
@@ -629,7 +757,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   }
   const sendThreadReply = (text: string, rootId: string): boolean => {
     const root = messages().find((message) => message.id === rootId)
-    if (!root || root.reply_to || root.deleted_at || root.recalled_at || !text.trim() || text.length > 8000) return false
+    if (!root || root.reply_to || root.deleted_at || root.recalled_at || root.cache_unavailable || !text.trim() || text.length > 8000) return false
     return queueMessage(currentRoomId(), [{ type: 'text', content: text.trim() }], rootId)
   }
   const openNotificationMessage = createNotificationNavigation({
@@ -641,14 +769,16 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
   const sendMessage = (event: Event): void => {
     event.preventDefault()
     const roomId = currentRoomId()
-    const text = draft().trim()
-    if (!roomId || (!text && attachmentQueue.items().length === 0) || sending() || !attachmentQueue.allReady()) return
+    const { text: body, mentions } = draft()
+    const text = body.trim()
+    if (!roomId || (!hasDraftContent() && attachmentQueue.items().length === 0) || sending() || !attachmentQueue.allReady()) return
     const blocks: MessageBlock[] = [
+      ...mentions.map((member) => ({ type: 'mention', participant: member.id })),
       ...(text ? [{ type: 'text', content: text }] : []), ...attachmentQueue.blocks(),
     ]
     if (!queueMessage(roomId, blocks, replyToId() || null)) return
     setSending(true)
-    setDraft('')
+    setDraft(EMPTY_COMPOSER_DRAFT)
     attachmentQueue.clear()
     cancelReply()
     if (sendResetTimer !== undefined) window.clearTimeout(sendResetTimer)
@@ -679,7 +809,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
       wsClient.on('accepted_ready', () => {
         joinCurrentRoom()
         // Reuse the history reader: a resumed transport is not an access/sync proof.
-        if (connection.recoveries() > 0) void refreshMessages()
+        if (connection.recoveries() > 0) void refreshMessages(true)
       }),
       wsClient.on('message', (frame) => handleFrame(frame as ServerFrame)),
       wsClient.on('auth_expired', () => {
@@ -706,7 +836,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
     const roomId = currentRoomId()
     if (roomId) {
       setOnline([])
-      void loadMessages(roomId)
+      untrack(() => { void loadMessages(roomId) })
     }
   })
 
@@ -731,6 +861,12 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
           <NotificationPreferencesPanel participantId={props.participant.id} onAuthError={() => void props.onLogout()} />
           <NotificationPanel participantId={props.participant.id} onOpenMessage={openNotificationMessage}
             subscribe={(event, callback) => wsClient.on(event === 'notify' ? 'msg:notify' : event, callback)} />
+          <WorkspaceSearchPanel participantId={props.participant.id} workspaceId={workspaceId()}
+            roomName={(roomId) => rooms().find((room) => room.id === roomId)?.name ?? ''}
+            onLocate={(target, origin, stillActive) => openNotificationMessage(target.messageId, target.roomId, stillActive,
+              { expectedWorkspace: target.workspaceId, origin })} />
+          <PublicLivePanel participantId={props.participant.id} socket={wsClient} />
+          <CreatorLivePanel participantId={props.participant.id} />
           <SecurityPanel onChanged={() => setWorkspaceRevision((value) => value + 1)} />
           <ProfilePanel participant={props.participant} onIdentityChanged={(identity) => props.onIdentityChanged?.(identity)} />
           <Show when={props.onToggleTheme}><IrisButton variant="ghost" size="sm" onClick={() => props.onToggleTheme?.()}>切换明暗主题</IrisButton></Show>
@@ -750,7 +886,7 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
         <main class="conversation" inert={navigation.active()}>
           <ConnectionBanner state={connection} pending={pendingSummary()} onLogin={() => props.onLogout()} />
           <DeliveryCacheBanner state={cacheState()} onRetryStorage={() => { wsClient.retryDeliveryCacheStorage() }} onInitialize={() => {
-            setMessagesByRoom({}); resetHistory()
+            setMessagesByRoom({}); resetHistory(); revalidation.clear()
             if (wsClient.initializeDeliveryCache() && currentRoomId()) void loadMessages(currentRoomId())
           }} />
           <Show when={error() && !selectedRoom()}><IrisAlert tone="danger" class="inline-alert">{error()}</IrisAlert></Show>
@@ -791,6 +927,15 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
             {(room) => (
               <>
                 <ConversationHeader room={room()} participantId={props.participant.id} onLocate={locateMessage} onAccessLost={handleRoomReadError}
+                  callParticipantName={nameForParticipant}
+                  callActions={<>
+                    <DirectCallActions available={directCall.available()} disabled={!directCall.canDial()} devices={callDevices}
+                      onDial={(kind) => { void directCall.dial(kind) }} />
+                    <GroupCallActions available={groupCall.available()} disabled={!groupCall.canStart()} calls={groupCall.calls()} devices={callDevices}
+                      discoveryStatus={groupCall.discoveryStatus()} onStart={(kind) => { void groupCall.start(kind) }}
+                      onJoin={(callId) => { void groupCall.join(callId) }} onRefresh={() => { void groupCall.refresh() }} />
+                  </>}
+                  taskFromMessage={taskFromMessage()} taskSourceAvailable={taskSourceAvailable}
                   subscribe={(event, callback) => wsClient.on(event === 'open' ? event : `msg:${event}`, callback)}
                   readDisabled={unread.reading() || unread.markingUnread()
                     || unread.unknownTarget()?.roomId === currentRoomId() || !unread.latestServerMessage()}
@@ -829,16 +974,24 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
                   liveArrival={liveArrival}
                   editing={editing} actions={messageActions} pendingRevision={pendingRevision} locatedId={locatedMessageId}
                   loading={loadingMessages()} loadingOlder={loadingOlder()} refreshing={refreshingMessages()} canLoadOlder={canLoadOlder()} olderError={olderError()} error={historyError()}
+                  revalidating={revalidation.running()} revalidationRemaining={revalidation.remaining()} revalidationError={revalidation.error()}
+                  onContinueRevalidation={() => void revalidation.resume()}
                   onLoadOlder={() => void loadOlder()} onRefresh={() => void refreshMessages()}
                   onScrollElement={(element, previous) => { if (element || messageScroll === previous) messageScroll = element }}
                   replyParent={replyParent} onReply={beginReply} onThread={openThread} onViewParticipant={viewParticipant}
+                  onCreateTaskFromMessage={(message, trigger) => void beginTaskFromMessage(message, trigger)}
                   onMarkUnread={(message) => void unread.markUnread(message)} markUnreadBusy={unread.markingUnread}
                   onRetry={(id) => { retryPendingMessage(id) }} />
 
                 <AttachmentQueueView queue={attachmentQueue} disabled={!workspaceId() || !currentRoomId()} />
-                <MessageComposer draft={draft} replyId={replyToId} replyTarget={replyTarget} participantName={nameForParticipant}
-                  disabled={(!draft().trim() && attachmentQueue.items().length === 0) || sending() || !attachmentQueue.allReady() || connection.phase() === 'auth'}
-                  queueing={connection.phase() !== 'connected'} onChange={setDraft} onSubmit={sendMessage} onCancelReply={cancelReply} />
+                <MessageComposer draft={draft} scope={identityScope()} roomId={currentRoomId()} replyId={replyToId} replyTarget={replyTarget}
+                  participantName={nameForParticipant} disabled={(!hasDraftContent() && attachmentQueue.items().length === 0)
+                    || sending() || !attachmentQueue.allReady() || connection.phase() === 'auth'} queueing={connection.phase() !== 'connected'}
+                  onChange={(text) => setDraft((current) => ({ ...current, text }))} onAccessLost={handleRoomReadError}
+                  onMentionsChange={(mentions) => {
+                    setDraft((current) => ({ ...current, mentions }))
+                    setParticipantNames((names) => ({ ...names, ...Object.fromEntries(mentions.map((member) => [member.id, member.display_name])) }))
+                  }} onSubmit={sendMessage} onCancelReply={cancelReply} />
               </>
             )}
           </Show>
@@ -863,6 +1016,15 @@ export function ChatShell(props: ChatShellProps): JSX.Element {
         </aside>
         <ParticipantCardDialog subjectId={identityTarget()?.scope === identityScope() ? identityTarget()?.id ?? '' : ''}
           scope={identityScope()} returnFocus={identityTarget()?.returnFocus} onClose={() => setIdentityTarget(undefined)} onAuthError={() => void props.onLogout()} />
+        <DirectCallPanel view={directCall.view()} localStream={directCall.localStream()} remoteStream={directCall.remoteStream()} devices={callDevices}
+          peerName={nameForParticipant} muted={directCall.muted()} cameraOff={directCall.cameraOff()}
+          acceptDisabled={!directCall.canAccept()} onAccept={() => { void directCall.accept() }}
+          onDecline={directCall.decline} onEnd={directCall.end} onDismiss={directCall.dismiss}
+          onToggleMute={directCall.toggleMute} onToggleCamera={directCall.toggleCamera} />
+        <GroupCallPanel view={groupCall.view()} localStream={groupCall.localStream()} remoteStreams={groupCall.remoteStreams()} devices={callDevices}
+          participantName={nameForParticipant} muted={groupCall.muted()} cameraOff={groupCall.cameraOff()}
+          onToggleMute={groupCall.toggleMute} onToggleCamera={groupCall.toggleCamera} onLeave={groupCall.leave}
+          onRejoin={() => { void groupCall.rejoin() }} onDismiss={groupCall.dismiss} />
         <ThreadPanel roomId={currentRoomId} selectedId={threadId} messages={messages} ingest={(room, rows) => {
           if (room === currentRoomId()) ingestHistory(room, rows)
         }} participantName={nameForParticipant} onClose={() => setThreadId('')} onSend={sendThreadReply}

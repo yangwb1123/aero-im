@@ -355,6 +355,22 @@ impl CallRouteRegistry {
         Ok(true)
     }
 
+    /// Compare-and-delete an exact generation when the caller only knows its
+    /// participant, as happens after the original hosting process is gone.
+    pub async fn unregister_routed_participant_generation(
+        &self,
+        call: CallId,
+        participant: aero_common::ParticipantId,
+        generation: i64,
+    ) -> anyhow::Result<()> {
+        let snapshot = self.snapshot(call).await?;
+        if let Some(node) = snapshot.entries.get(&participant.to_string()) {
+            self.unregister_participant_generation(call, participant, node, generation)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn eval_i64(
         &self,
         script: &'static str,

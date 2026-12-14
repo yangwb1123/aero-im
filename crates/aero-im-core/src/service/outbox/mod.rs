@@ -162,11 +162,12 @@ impl ImService {
         repo: &EventOutboxRepo,
         row: &EventOutboxRow,
     ) -> anyhow::Result<()> {
-        // Canvas operations use this mature room-event queue but are not message
-        // aggregates. Their immutable, transaction-validated payload is already
-        // canonical and must not be suppressed merely because the compatibility
-        // `message_id` column contains the op id.
-        let current = if row.event_kind == EventOutboxKind::CanvasOp {
+        // Canvas and call control payloads were fenced by their own aggregate
+        // transactions. Their queue identity has no matching message row.
+        let current = if matches!(
+            row.event_kind,
+            EventOutboxKind::CanvasOp | EventOutboxKind::CallControl
+        ) {
             None
         } else {
             self.messages
@@ -312,7 +313,9 @@ fn materialize_outbox_payload(
             }
             serde_json::to_value(RoomEvent::Edited(message.clone())).map(Some)
         }
-        EventOutboxKind::Deleted | EventOutboxKind::CanvasOp => Ok(Some(row.payload.clone())),
+        EventOutboxKind::Deleted | EventOutboxKind::CanvasOp | EventOutboxKind::CallControl => {
+            Ok(Some(row.payload.clone()))
+        }
         EventOutboxKind::Notify | EventOutboxKind::Reaction => {
             Ok(current_live.map(|_| row.payload.clone()))
         }

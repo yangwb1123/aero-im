@@ -24,7 +24,7 @@ use aero_server::state::AppState;
 struct SanitizedHttpMakeSpan;
 
 fn trace_request_path<B>(request: &axum::http::Request<B>) -> &str {
-    request.uri().path()
+    server_metrics::sanitized_http_path(request.uri().path())
 }
 
 impl<B> MakeSpan<B> for SanitizedHttpMakeSpan {
@@ -67,8 +67,7 @@ pub(crate) async fn serve(
     let concurrency_layer = (gateway_cfg.max_concurrency > 0)
         .then(|| tower::limit::ConcurrencyLimitLayer::new(gateway_cfg.max_concurrency));
     let middleware = ServiceBuilder::new()
-        // Keep tower-http's response timing/classification callbacks, but never
-        // attach the request query (notably `/ws?token=...`) to the request span.
+        // Keep response timing/classification without query or media bearer values.
         .layer(TraceLayer::new_for_http().make_span_with(SanitizedHttpMakeSpan))
         .layer(axum::middleware::from_fn(
             server_metrics::http_metrics_layer,
@@ -110,9 +109,9 @@ pub(crate) async fn serve(
         ))
         // Content-Security-Policy (ROADMAP 第四次分析·方向三): opt-in via
         // `AERO_CSP_POLICY` env var. Not set by default because the correct
-        // policy depends on the deployment's CDN dependencies. Example for the
-        // bundled web app (which loads hls.js from jsdelivr):
-        //   default-src 'self'; script-src 'self' https://cdn.jsdelivr.net;
+        // policy depends on the deployment. The bundled app serves hls.js
+        // locally and MediaSource uses a blob URL. Example:
+        //   default-src 'self'; script-src 'self'; media-src 'self' blob:;
         //   style-src 'self' 'unsafe-inline';
         //   img-src 'self' data: https://giphy.com https://*.giphy.com;
         //   connect-src 'self' ws: wss:
@@ -281,5 +280,28 @@ mod tests {
         assert!(!path.contains("token"));
         assert!(!path.contains("super-secret-bearer"));
         assert!(!path.contains("room=abc"));
+    }
+
+    #[test]
+    fn http_trace_redacts_live_media_bearer_paths() {
+        for (uri, expected) in [
+            ("/whip/private-publisher", "/whip/:stream_key"),
+            (
+                "/whip/resource/private-publisher?secret=extra",
+                "/whip/resource/:stream_key",
+            ),
+            ("/whip/private-publisher/unmatched", "/whip/:stream_key"),
+            (
+                "/whep/resource/public-stream/private-viewer",
+                "/whep/resource/:stream_id/:viewer_id",
+            ),
+            ("/whep/public-stream", "/whep/public-stream"),
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(())
+                .expect("valid test request");
+            assert_eq!(trace_request_path(&request), expected);
+        }
     }
 }

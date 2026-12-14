@@ -38,4 +38,20 @@ describe('notification cross-scope navigation', () => {
     api.messageContext.mockResolvedValueOnce({ ...context, target: { ...context.target, recalled_at: '2026-06-01T00:00:00Z' } })
     expect(await view.navigate(id(3), id(4), () => true)).toBe(false); expect(view.select).toHaveBeenCalledTimes(1)
   })
+  it('keeps a workspace-search intent in the selected workspace and exact original control', async () => {
+    const view = setup()
+    const origin = document.createElement('button')
+    document.body.append(origin)
+    try {
+      expect(await view.navigate(id(3), id(4), () => true, { expectedWorkspace: id(10), origin })).toBe(false)
+      expect(view.select).not.toHaveBeenCalled()
+      api.messageContext.mockResolvedValue({ ...context, workspace_id: id(10) })
+      expect(await view.navigate(id(3), id(4), () => true, { expectedWorkspace: id(10), origin })).toBe(true)
+      expect(view.select).toHaveBeenCalledWith(id(10), id(4))
+      expect(view.locate).toHaveBeenCalledWith(id(3), expect.any(Function), origin)
+      const fence = view.locate.mock.calls[0][1]
+      origin.remove()
+      expect(fence()).toBe(false)
+    } finally { origin.remove() }
+  })
 })

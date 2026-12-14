@@ -11,6 +11,7 @@ export const SFU_CAPABILITY = 'call_sfu_v2';
 export const DEFAULT_INITIAL_RECEIVE_SLOTS_PER_KIND = 7;
 const MEDIA_KINDS = new Set(['audio', 'video']);
 const MAX_SUBSCRIPTIONS = 64;
+const MAX_ICE_CANDIDATES = 64;
 const INITIAL_RECEIVE_KINDS = ['audio', 'video'];
 
 function asKind(value) {
@@ -128,7 +129,7 @@ function wireSubscriptions(subscriptions) {
 }
 
 /**
- * Stateful signaling controller. DOM rendering stays in calls.js; dependencies
+ * Stateful signaling controller. Rendering stays with the caller; dependencies
  * are injected so the topology planner remains testable without browser globals.
  */
 export class SfuGroupController {
@@ -142,6 +143,7 @@ export class SfuGroupController {
     onError = () => {},
     peerConnectionFactory = (config) => new RTCPeerConnection(config),
     initialReceiveSlotsPerKind = DEFAULT_INITIAL_RECEIVE_SLOTS_PER_KIND,
+    confirmSubscriptions = false,
   }) {
     this.ws = ws;
     this.getCall = getCall;
@@ -151,6 +153,7 @@ export class SfuGroupController {
     this.onConnectionState = onConnectionState;
     this.onError = onError;
     this.peerConnectionFactory = peerConnectionFactory;
+    this.confirmSubscriptions = confirmSubscriptions;
     this.initialReceiveSlotsPerKind = Number.isSafeInteger(initialReceiveSlotsPerKind)
       ? Math.min(
         Math.max(initialReceiveSlotsPerKind, 0),
@@ -161,10 +164,15 @@ export class SfuGroupController {
     this.callId = null;
     this.roomId = null;
     this.sessionGeneration = null;
+    this.lastSessionGeneration = null;
     this.desiredTopology = null;
     this.subscriptions = [];
+    this.renderedSubscriptions = [];
+    this.pendingSubscription = null;
     this.pendingCandidates = [];
+    this.candidateKeys = new Set();
     this.offerInFlight = false;
+    this.answerInFlight = false;
     this.offerQueued = false;
     this.closed = false;
     this.localSenders = new Map();
@@ -196,10 +204,19 @@ export class SfuGroupController {
       }
     }
     pc.addEventListener('icecandidate', (event) => {
-      if (!event.candidate || this.closed) return;
+      if (!event.candidate || !this.#currentPeer(pc)) return;
       const candidate = typeof event.candidate.toJSON === 'function'
         ? event.candidate.toJSON()
         : event.candidate;
+      // BUNDLE publishes the same network candidate on several m-lines. The
+      // SFU uses one ICE agent and consumes only the candidate SDP string.
+      const key = candidate.candidate;
+      if (!key || this.candidateKeys.has(key)) return;
+      if (this.candidateKeys.size >= MAX_ICE_CANDIDATES) {
+        this.onError(new Error('too many distinct SFU ICE candidates'));
+        return;
+      }
+      this.candidateKeys.add(key);
       if (this.sessionGeneration == null || this.offerInFlight) {
         this.pendingCandidates.push(candidate);
       } else {
@@ -207,19 +224,20 @@ export class SfuGroupController {
       }
     });
     pc.addEventListener('connectionstatechange', () => {
-      this.onConnectionState(pc.connectionState);
+      if (this.#currentPeer(pc)) this.onConnectionState(pc.connectionState);
     });
     // All topology-driven additions call requestOffer explicitly. This listener
     // catches browser-generated renegotiation for local direction/track changes.
     pc.addEventListener('negotiationneeded', () => {
-      if (this.callId && !this.offerInFlight) this.requestOffer();
+      if (this.#currentPeer(pc) && this.callId && !this.offerInFlight) this.requestOffer();
     });
     this.requestOffer();
   }
 
   async requestOffer() {
     if (this.closed || !this.pc || !this.callId) return;
-    if (this.offerInFlight || this.pc.signalingState !== 'stable') {
+    const pc = this.pc;
+    if (this.offerInFlight || pc.signalingState !== 'stable') {
       this.offerQueued = true;
       return;
     }
@@ -229,35 +247,49 @@ export class SfuGroupController {
     // Candidates gathered for an older server media generation must never be
     // replayed into the peer created for this offer.
     this.sessionGeneration = null;
+    this.pendingSubscription = null;
     this.pendingCandidates = [];
+    this.candidateKeys.clear();
     try {
       // The server creates a fresh ICE agent for every SFU offer. Firefox
       // rejects an answer with new ICE credentials unless the offer explicitly
       // requested an ICE restart; Chromium currently accepts that mismatch.
       const offer = replacesServerSession
-        ? await this.pc.createOffer({ iceRestart: true })
-        : await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
-      const sdp = this.pc.localDescription?.sdp || offer.sdp;
+        ? await pc.createOffer({ iceRestart: true })
+        : await pc.createOffer();
+      if (!this.#currentPeer(pc)) return;
+      await pc.setLocalDescription(offer);
+      if (!this.#currentPeer(pc)) return;
+      const sdp = pc.localDescription?.sdp || offer.sdp;
       if (!this.ws.callSfuOffer(this.callId, this.roomId, sdp)) {
         throw new Error('SFU offer was not accepted by the WebSocket');
       }
     } catch (error) {
+      if (!this.#currentPeer(pc)) return;
       this.offerInFlight = false;
       this.onError(error);
     }
   }
 
   async handleAnswer(frame) {
-    if (!this.#matches(frame) || !this.pc) return;
+    if (!this.#matches(frame) || !this.pc || !this.offerInFlight || this.answerInFlight) return;
+    const pc = this.pc;
+    const generation = Number(frame.session_generation);
+    if (!Number.isSafeInteger(generation) || generation < 0) {
+      this.onError(new Error('invalid SFU session generation'));
+      return;
+    }
+    if (this.lastSessionGeneration !== null && generation <= this.lastSessionGeneration) return;
+    this.answerInFlight = true;
     try {
-      await this.pc.setRemoteDescription({ type: 'answer', sdp: frame.sdp });
-      this.sessionGeneration = Number(frame.session_generation);
-      if (!Number.isSafeInteger(this.sessionGeneration) || this.sessionGeneration < 0) {
-        throw new Error('invalid SFU session generation');
-      }
+      await pc.setRemoteDescription({ type: 'answer', sdp: frame.sdp });
+      if (!this.#currentPeer(pc)) return;
+      this.sessionGeneration = generation;
+      this.lastSessionGeneration = generation;
+      this.answerInFlight = false;
       this.offerInFlight = false;
       for (const candidate of this.pendingCandidates.splice(0)) this.#sendIce(candidate);
+      if (!this.#currentPeer(pc)) return;
       this.#adoptTopology(frame);
       const added = this.#ensureReceiveSlots();
       if (added || this.offerQueued) {
@@ -267,6 +299,8 @@ export class SfuGroupController {
         this.#subscribe();
       }
     } catch (error) {
+      if (!this.#currentPeer(pc)) return;
+      this.answerInFlight = false;
       this.offerInFlight = false;
       this.onError(error);
     }
@@ -285,9 +319,12 @@ export class SfuGroupController {
 
   handleSubscribed(frame) {
     if (!this.#matches(frame)) return;
-    if (Number(frame.session_generation) !== this.sessionGeneration) return;
-    // The assignment is rendered optimistically when sent. This ACK is still
-    // consumed so stale generations cannot be mistaken for current success.
+    const pending = this.pendingSubscription;
+    if (!pending || Number(frame.session_generation) !== this.sessionGeneration
+      || Number(frame.revision) !== pending.revision) return;
+    this.pendingSubscription = null;
+    this.renderedSubscriptions = pending.subscriptions;
+    this.onSubscriptions(this.renderedSubscriptions);
   }
 
   async useScreenTrack(track) {
@@ -328,10 +365,15 @@ export class SfuGroupController {
     this.callId = null;
     this.roomId = null;
     this.sessionGeneration = null;
+    this.lastSessionGeneration = null;
     this.desiredTopology = null;
     this.subscriptions = [];
+    this.renderedSubscriptions = [];
+    this.pendingSubscription = null;
     this.pendingCandidates = [];
+    this.candidateKeys.clear();
     this.offerInFlight = false;
+    this.answerInFlight = false;
     this.offerQueued = false;
     this.localSenders.clear();
     this.onSubscriptions([]);
@@ -339,6 +381,10 @@ export class SfuGroupController {
 
   #matches(frame) {
     return !this.closed && frame?.call_id === this.callId;
+  }
+
+  #currentPeer(pc) {
+    return !this.closed && this.pc === pc;
   }
 
   #adoptTopology(frame) {
@@ -351,6 +397,16 @@ export class SfuGroupController {
       publishers: Array.isArray(frame.publishers) ? frame.publishers : [],
       required_recv_slots: Number(frame.required_recv_slots) || 0,
     };
+    if (this.confirmSubscriptions) {
+      const sources = new Set(remotePublishedTracks(this.desiredTopology.publishers, this.getSelfId())
+        .map(({ publisher, pub_mid: mid }) => sourceKey(publisher, mid)));
+      const remaining = this.renderedSubscriptions.filter(({ publisher, pub_mid: mid }) => sources.has(sourceKey(publisher, mid)));
+      if (remaining.length !== this.renderedSubscriptions.length) {
+        this.renderedSubscriptions = remaining;
+        this.onSubscriptions(remaining);
+      }
+      if (this.pendingSubscription && revision > this.pendingSubscription.revision) this.pendingSubscription = null;
+    }
   }
 
   #ensureReceiveSlots() {
@@ -390,23 +446,27 @@ export class SfuGroupController {
       return;
     }
     this.subscriptions = plan.subscriptions;
-    this.onSubscriptions(this.subscriptions);
-    this.ws.callSfuSubscribe(
+    const revision = this.desiredTopology.revision;
+    if (this.confirmSubscriptions) this.pendingSubscription = { revision, subscriptions: this.subscriptions };
+    else this.onSubscriptions(this.subscriptions);
+    const sent = this.ws.callSfuSubscribe(
       this.callId,
       this.roomId,
       this.sessionGeneration,
-      this.desiredTopology.revision,
+      revision,
       wireSubscriptions(this.subscriptions),
     );
+    if (this.confirmSubscriptions && !sent) this.onError(new Error('SFU subscription was not accepted by the WebSocket'));
   }
 
   #sendIce(candidate) {
     if (this.sessionGeneration == null || this.closed) return;
-    this.ws.callSfuIce(
+    const sent = this.ws.callSfuIce(
       this.callId,
       this.roomId,
       this.sessionGeneration,
       candidate,
     );
+    if (this.confirmSubscriptions && !sent) this.onError(new Error('SFU ICE was not accepted by the WebSocket'));
   }
 }

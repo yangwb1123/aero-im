@@ -76,7 +76,7 @@ describe('confirmed collaboration contracts', () => {
     expect(() => stageWriteIntent(actor, room, { kind: 'edit', taskId: actor, title: 'ok', due_at: 'not-a-date' })).toThrow('输入无效')
     expect(localStorage.length).toBe(0)
   })
-  it('whitelists edit patches, preserves untouched precision and refuses undefined null-clear', () => {
+  it('whitelists edit patches, preserves untouched precision and sends explicit clears', () => {
     const micros = '2026-07-14T01:00:00.123456Z'
     expect(toLocalInput(undefined)).toBe('')
     expect(Number.isFinite(Date.parse(toLocalInput(micros)))).toBe(true)
@@ -85,7 +85,9 @@ describe('confirmed collaboration contracts', () => {
     expect(editPatch({ title: 'old title' }, 'old title', '')).toEqual({})
     const duePatch = editPatch({ title: 'old title' }, 'old title', '2026-08-01T10:30')
     expect(duePatch).toEqual({ due_at: new Date('2026-08-01T10:30').toISOString() })
-    expect(() => editPatch({ title: 'old title', due_at: micros }, 'old title', '')).toThrow('清空')
+    expect(editPatch({ title: 'old title', due_at: micros }, 'old title', '')).toEqual({ clear_due_at: true })
+    expect(editPatch({ title: 'old title', assignee_id: actor }, 'old title', '', '')).toEqual({ clear_assignee: true })
+    expect(editPatch({ title: 'old title', assignee_id: actor }, 'old title', '', other)).toEqual({ assignee_id: other })
     expect(() => editPatch({ title: 'old title' }, 'old title', 'not-a-date')).toThrow('截止时间无效')
     expect(() => editPatch({ title: 'old title' }, '   ', '')).toThrow('512')
     expect(editPatch({ title: 'old title' }, 'a'.repeat(512), '')).toEqual({ title: 'a'.repeat(512) })

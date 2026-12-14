@@ -208,6 +208,50 @@ fn server_owned_sfu_signaling_has_distinct_wire_frames() {
 }
 
 #[test]
+fn group_call_control_is_opt_in_and_acknowledges_the_exact_leg() {
+    let legacy = super::direct_call::capabilities(false, false);
+    assert!(!legacy.contains(&"group_call_control_v1"));
+    assert!(super::direct_call::capabilities(false, true).contains(&"group_call_control_v1"));
+    assert!(super::direct_call::capabilities(true, true).contains(&"direct_call_v1"));
+    let request_id = uuid::Uuid::new_v4();
+    let call_id = aero_common::CallId::new();
+    let room_id = RoomId::new();
+    let request = serde_json::json!({
+        "type": "group_call_leave",
+        "request_id": request_id,
+        "call_id": call_id,
+        "room_id": room_id,
+        "leg_generation": 3,
+    });
+    assert!(matches!(
+        serde_json::from_value::<ClientFrame>(request).unwrap(),
+        ClientFrame::GroupCallLeave {
+            request_id: request,
+            call_id: call,
+            room_id: room,
+            leg_generation: 3,
+        } if request == request_id && call == call_id && room == room_id
+    ));
+    let ack = serde_json::to_value(ServerFrame::GroupCallLeft {
+        request_id,
+        call_id,
+        room_id,
+        leg_generation: 3,
+    })
+    .unwrap();
+    assert_eq!(
+        ack,
+        serde_json::json!({
+            "type": "group_call_left",
+            "request_id": request_id,
+            "call_id": call_id,
+            "room_id": room_id,
+            "leg_generation": 3,
+        })
+    );
+}
+
+#[test]
 fn graceful_shutdown_uses_rfc6455_going_away_close() {
     let axum::extract::ws::Message::Close(Some(frame)) = server_shutdown_close_frame() else {
         panic!("shutdown must produce a Close frame");

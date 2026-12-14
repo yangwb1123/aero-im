@@ -3,14 +3,15 @@
 use aero_common::{ParticipantId, Room, RoomId, RoomKind, WorkspaceId};
 use sqlx::PgPool;
 
+mod discovery;
 mod governance;
 mod member_picker;
 mod members;
-pub use member_picker::{MemberPageError, RoomMemberPage, MAX_MEMBER_PAGE_SIZE};
 pub use governance::{
-    ChannelMetaPatch, RoomMemberRole, RoomMembershipWriteError, MAX_CHANNEL_DESCRIPTION_CHARS,
-    MAX_CHANNEL_TOPIC_CHARS,
+    ChannelMetaExpectation, ChannelMetaPatch, ChannelTopic, ChannelVisibility, RoomMemberRole,
+    RoomMembershipWriteError, MAX_CHANNEL_DESCRIPTION_CHARS, MAX_CHANNEL_TOPIC_CHARS,
 };
+pub use member_picker::{MemberPageError, RoomMemberPage, MAX_MEMBER_PAGE_SIZE};
 
 /// Map a `RoomKind` to its lowercase DB token.
 fn room_kind_str(kind: RoomKind) -> &'static str {
@@ -489,54 +490,6 @@ impl RoomRepo {
         Ok(row
             .and_then(|(p,)| p)
             .unwrap_or_else(|| "everyone".to_owned()))
-    }
-
-    /// Public, non-archived channels in a workspace — the discovery listing a
-    /// workspace member browses to find joinable channels. Newest first. Uses the
-    /// partial index `rooms_public_channels_idx` (migration 0012).
-    ///
-    /// An optional `q` name-filter performs a case-insensitive substring match
-    /// (`ILIKE '%q%'`) on the channel name; `None` returns all channels.
-    pub async fn list_public_channels(
-        &self,
-        workspace: WorkspaceId,
-        q: Option<&str>,
-    ) -> Result<Vec<Room>, sqlx::Error> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                uuid::Uuid,
-                String,
-                Option<String>,
-                uuid::Uuid,
-                time::OffsetDateTime,
-            ),
-        >(
-            r"SELECT id, kind, name, created_by, created_at
-               FROM rooms
-               WHERE workspace_id = $1
-                 AND kind = 'channel'
-                 AND is_private = false
-                 AND is_archived = false
-                 AND ($2::text IS NULL OR name ILIKE '%' || $2 || '%')
-               ORDER BY created_at DESC",
-        )
-        .bind(workspace.to_uuid())
-        .bind(q)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|(id, kind, name, by, at)| Room {
-                id: RoomId::from_uuid(id),
-                workspace_id: workspace,
-                kind: room_kind_from_str(&kind),
-                name,
-                created_by: ParticipantId::from_uuid(by),
-                created_at: at,
-            })
-            .collect())
     }
 
     // ----------------------------------------- reaction spam limit (0118)

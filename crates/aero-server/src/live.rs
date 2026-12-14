@@ -20,6 +20,7 @@ use aero_im_core::{
     AllowAllModerator, KeywordModerator, LocalSeqProvider, ModerationVerdict, Moderator,
     SeqProvider,
 };
+use aero_storage::live::public_chat::normalized_chat_body;
 use aero_storage::{LiveRepo, ParticipantRepo, StreamRepo, SubscriptionRepo};
 use aero_storage::{StreamGoLiveOutboxRepo, StreamGoLiveOutboxRow};
 use anyhow::{anyhow, Context as _};
@@ -27,10 +28,10 @@ use tracing::{instrument, warn};
 use ulid::Ulid;
 use url::Url;
 
-/// Byte cap on a single danmaku line.
-const MAX_CHAT_BYTES: usize = 500;
 /// Upper bound on a single gift send (a combo, not a single tap).
 const MAX_GIFT_QTY: u32 = 9999;
+
+mod public_chat;
 
 /// Public ingest URLs rendered by `POST /api/streams`.
 ///
@@ -295,19 +296,9 @@ impl LiveService {
         body: String,
         is_subscriber: bool,
     ) -> Result<StreamChatLine> {
-        let body = body.trim();
-        if body.is_empty() {
-            return Err(Error::Invalid("empty chat".into()));
-        }
-        if body.len() > MAX_CHAT_BYTES {
-            return Err(Error::Invalid(format!(
-                "chat exceeds {MAX_CHAT_BYTES} bytes"
-            )));
-        }
+        let body = normalized_chat_body(&body)?;
         self.require_open(stream_id).await?;
-        if let ModerationVerdict::Block(reason) = self.moderator.check(&[Block::text(body)]) {
-            return Err(Error::Invalid(reason));
-        }
+        self.check_chat_content(body)?;
         let sender_name = self.sender_name(sender).await?;
         let (id, created_at) = self
             .live
@@ -324,6 +315,13 @@ impl LiveService {
         };
         self.publish(&StreamEvent::Chat(line.clone())).await;
         Ok(line)
+    }
+
+    fn check_chat_content(&self, body: &str) -> Result<()> {
+        match self.moderator.check(&[Block::text(body)]) {
+            ModerationVerdict::Block(reason) => Err(Error::Invalid(reason)),
+            _ => Ok(()),
+        }
     }
 
     pub async fn recent_chat(&self, stream_id: Ulid, limit: i64) -> Result<Vec<StreamChatLine>> {

@@ -19,14 +19,19 @@ interface MessageTimelineProps {
   loading: boolean
   loadingOlder: boolean
   refreshing: boolean
+  revalidating: boolean
+  revalidationRemaining: number
+  revalidationError: string
   canLoadOlder: boolean
   olderError: string
   error: string
   onLoadOlder: () => void
   onRefresh: () => void
+  onContinueRevalidation: () => void
   onScrollElement: (element: HTMLElement | undefined, previous?: HTMLElement) => void
   replyParent: (message: Message) => Message | undefined
   onReply: (message: Message) => void
+  onCreateTaskFromMessage: (message: Message, trigger: HTMLButtonElement) => void
   onMarkUnread: (message: Message) => void
   markUnreadBusy: Accessor<boolean>
   onThread: (message: Message) => void
@@ -70,7 +75,7 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
   const locatedTarget = (): Message | undefined => {
     const id = props.locatedId()
     return id ? props.messages.find((message) => message.id === id && !message.deleted_at
-      && !message.recalled_at && !message.delivery_status && !(message as Message & { cache_unavailable?: boolean }).cache_unavailable
+      && !message.recalled_at && !message.delivery_status && !message.cache_unavailable
       && Array.isArray(message.blocks)) : undefined
   }
 
@@ -192,8 +197,8 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
     }
   })
 
-  const loadOlderBlocked = (): boolean => props.loading || props.loadingOlder || props.refreshing || !props.canLoadOlder
-  const refreshBlocked = (): boolean => props.loading || props.loadingOlder || props.refreshing
+  const refreshBlocked = (): boolean => props.loading || props.loadingOlder || props.refreshing || props.revalidating
+  const loadOlderBlocked = (): boolean => refreshBlocked() || !props.canLoadOlder
   const focusLocated = (): void => {
     const id = props.locatedId()
     if (!id || locatedTarget()?.id !== id) return
@@ -209,7 +214,7 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
   }
 
   return <section ref={(element) => { scroll = element; props.onScrollElement(element) }} class="message-scroll"
-    aria-busy={props.loading || props.loadingOlder || props.refreshing}>
+    aria-busy={refreshBlocked()}>
     <div class="message-history-controls" role="group" aria-label="消息记录操作">
       <IrisButton type="button" size="sm" variant="outline"
         aria-disabled={loadOlderBlocked() ? 'true' : undefined}
@@ -222,6 +227,10 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
         onClick={() => { if (!refreshBlocked()) props.onRefresh() }}>
         {props.refreshing ? '刷新中…' : '刷新当前消息'}
       </IrisButton>
+      <Show when={props.revalidationRemaining > 0}>
+        <IrisButton type="button" size="sm" variant="outline" aria-disabled={refreshBlocked() ? 'true' : undefined}
+          onClick={() => { if (!refreshBlocked()) props.onContinueRevalidation() }}>继续复检已加载历史</IrisButton>
+      </Show>
       <Show when={locatedTarget()}>
         {(message) => <IrisButton type="button" size="sm" variant="outline"
           ref={(element) => { locatedControl = element }}
@@ -230,6 +239,10 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
     </div>
     <Show when={props.olderError}><p class="feature-error" role="alert">{props.olderError}</p></Show>
     <Show when={props.error}><p class="feature-error" role="alert">本次读取失败：{props.error}。已有消息仅为缓存，不代表最新同步。</p></Show>
+    <Show when={props.revalidationError}><p class="feature-error" role="alert">历史复检未完成：{props.revalidationError}</p></Show>
+    <Show when={props.revalidationRemaining > 0}>
+      <p class="message-history-status" role="status">{props.revalidating ? '正在复检已加载历史。' : `仍有 ${props.revalidationRemaining} 条已加载消息等待复检。`}</p>
+    </Show>
     <p class="message-history-status" data-history-status data-history-state={historyState()} role="status"
       aria-live="polite" aria-atomic="true">{historyStatus()}</p>
     <p class="visually-hidden" data-message-announcer role="status" aria-live="polite"
@@ -255,6 +268,7 @@ export function MessageTimeline(props: MessageTimelineProps): JSX.Element {
             clientMessageId={() => message.client_message_id} replyParent={props.replyParent}
             onBeginEdit={props.editing.beginMessageEdit} onRecall={(target) => void props.actions.recallMessage(target)}
             onDelete={(target) => void props.actions.deleteMessage(target)} onBeginReply={props.onReply}
+            onCreateTaskFromMessage={props.onCreateTaskFromMessage}
             onMarkUnread={props.onMarkUnread} markUnreadBusy={props.markUnreadBusy}
             onOpenThread={props.onThread} onViewParticipant={props.onViewParticipant} located={message.id === props.locatedId()}
             onToggleReaction={(target, emoji) => void props.actions.toggleReaction(target, emoji)} onRetryDelivery={props.onRetry}

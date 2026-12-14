@@ -20,8 +20,8 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **Agent in channel** | `@bot` 自动回复(基于 RAG)；`/api/agents` 必须显式绑定房间，仅当前 room manager 可创建，participant + workspace/room 成员边同事务提交后发送 `MemberAdded`；direct/标记 group DM 零写拒绝 | ✅ |
 | **Bot 开放平台** | `/api/bots` 的 workspace-scoped 创建把 participant、workspace membership、Bot registry 与 token hash 原子提交；无 `workspace_id` 时仍可创建个人/system Bot。`migrations/*_bot_workspace_membership_backfill.sql` 将存量 live scoped Bot 修为普通 member，且不降级已有更高角色 | ✅ |
 | **内容审核** | `AERO_BLOCKED_WORDS` 关键词预审 + AI 异步审核(`AERO_AI_MODERATION`) + 工作区 AutoMod（统一覆盖客户端可见结构化字段、每租户 100 条原子配额、发送/编辑 fail-closed） | ✅ |
-| **1:1 通话** | WebRTC P2P(浏览器原生),信令走 NATS | ✅ |
-| **群通话编排** | 通话 roster、邀请/接听/结束、漏接检测与 legacy mesh 信令兼容；持久 call-leg generation 为每次重连分配单调代际，PG 与 Redis route/roster 的 generation CAS、WS/SFU 事件和精确清理共同阻止旧 socket/心跳/leave 污染新腿；`call_legacy_caller_reconnect_compat` 迁移在不放宽伪造 caller 的前提下兼容旧 v3 initiator reconnect upsert；浏览器群通话媒体使用下方 `call_sfu_v2` 路径 | ✅ |
+| **1:1 通话** | 当前 Solid 私聊使用原 WebSocket 协商 `direct_call_v1`，支持设备预检、呼叫、接听/拒绝、静音、关闭视频与挂断。精确 socket 持有媒体，跨实例通过 NATS 转发信令，租约失效后持久收敛。`AERO_DIRECT_CALLS=1` 默认关闭。本机双 gateway 的 Chrome 音视频与断连/进程故障通过 | ✅ 当前 Web 本机；staging 待验 |
+| **群通话编排** | 当前 Solid 的频道和群聊可发现、创建或加入活动 SFU 通话。加入绑定原 WS 回执，麦克风默认静音，重连后显式取得新通话代际。媒体会复检主库权限并停止撤权成员的 RTP。保留旧信令和 PG/Redis 代际围栏。本机双 gateway Chrome 已验证双向音视频、离开、重入与撤权 | ✅ 当前 Web 本机；staging 待验 |
 | **实时字幕翻译** | 浏览器语音识别 → 字幕,最终行经 Anthropic 翻译 | ✅ |
 | **直播 RTMP→HLS** | rml_rtmp 摄入,真 MPEG-TS muxing(SPS/PPS/ADTS)；真实 ffmpeg RTMP 摄入已通过 | ✅ |
 | **直播弹幕 + 礼物** | 弹幕轨道 + 礼物目录/飘屏/榜单 + 实时观看人数(NATS `live.stream.*`) | ✅ |
@@ -44,7 +44,7 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **消息生命周期** | 定时发送 / 提醒(消息锚定) / 编辑历史(Wave 10) / 留存策略 / 链接预览(unfurl) / 撤回(作者限时,房主/管理员不受限) | ✅ |
 | **消息可靠性** | 创建/编辑/删除按消息聚合版本写入事务 outbox，严格顺序发布；提交前按 `AERO_OUTBOX_MAX_PAYLOAD_BYTES`（镜像 broker `max_payload`，默认 1 MiB）校验房间事件线上大小，超限直接 `400 invalid`、不落库；relay 重试有界（12 次租约声明 ≈ 24 min），耗尽后写入 `dead_at` 终态并计入 `aero_event_outbox_dead_total` / `aero_message_side_effect_dead_total`（**进程内计数，真正的 ground truth 是 `dead_at IS NOT NULL OR attempts >= 12` 谓词**）；死信行意味着该消息对已越过它的投递游标永久缺席于实时链路（REST 历史与游标回补仍可读）；通知/AI 等后置工作走 durable side-effect jobs；外发 consumer 以 `(consumer,event_id)` receipt 防重；回复及定时/草稿回复由数据库约束固定在同一房间 | ✅ |
 | **事务 / 资源围栏** | 定时与周期消息、MLS 不透明中继、关键词提醒、预测、置顶、直播治理、目标和预约直播均在数据库提交点复检 actor、租户/房间/stream 归属、生命周期与配额，raw SQL 不能绕过关键边界 | ✅ |
-| **离线投递** | 每房事务分配 `delivery_ordinal`；当前 WS/Web 在 verified session 内按易失 cache 凭据隔离 floor，空/重载缓存不借旧进度，丢失后显式新实例/latest50；保留 session/participant 兼容协议。完整分页/动态屏障后应用、写台账再 ACK，资格 ABA 绑定不可变证书并关闭/重连；不是设备认证/持久正文/完整修改流，见 [cache](docs/runbooks/cache-delivery-cursors.md) / [session](docs/runbooks/session-delivery-cursors.md) / [资格代际](docs/runbooks/delivery-eligibility-epochs.md)；当前两项恢复阻塞见[集成交接](docs/sprint/BATCH_INTEGRATION.md) | ⚠️ 已实现首批；恢复未闭环 |
+| **离线投递** | 每房事务分配 `delivery_ordinal`；当前 WS/Web 在 verified session 内按易失 cache 凭据隔离 floor，空/重载缓存不借旧进度，丢失后显式新实例/latest50；保留 session/participant 兼容协议。完整分页/动态屏障后应用、写台账再 ACK，资格 ABA 绑定不可变证书并关闭/重连；不是设备认证/持久正文/完整修改流，见 [cache](docs/runbooks/cache-delivery-cursors.md) / [session](docs/runbooks/session-delivery-cursors.md) / [资格代际](docs/runbooks/delivery-eligibility-epochs.md)；两项真实恢复故障专项已通过，见[集成交接](docs/sprint/BATCH_INTEGRATION.md) | ⚠️ 首批本机通过；完整同步待验 |
 | **搜索** | 房间内 + 跨房间成员边界 + 高级操作符；高级搜索签发短期 impression 作为点击反馈证明；保存搜索支持有界后台监控、首次启用基线、复合游标与幂等通知 | ✅ |
 | **会话** | JWT + 稳定 `sid` 会话行 + 原位刷新令牌轮换 + 即时单会话/全局吊销；无 `sid` access JWT fail-closed | ✅ |
 | **频道角色** | 查看成员角色 / 改角色 / 转让频道所有权(owner-only, Wave 15) | ✅ |
@@ -56,7 +56,7 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **可观测 / 治理** | Prometheus 指标 / OTLP 链路 / liveness·readiness / 限流 / 按租户 AI 预算 / 死信（含 `aero_event_outbox_dead_total`、`aero_message_side_effect_dead_total` 两个进程内计数器） | ✅ |
 | **频道画布 / 文档** | 每频道多文档 Canvas；不可变有序 op log、快照 `snapshot_op_seq` 基线、`client_op_id` 幂等重试、断线补齐与 Web 编辑器 | ✅ |
 | **频道书签** | 频道头部固定链接/资源(标题·URL·emoji·排序,区别于消息置顶与个人收藏, Wave 16) | ✅ |
-| **直播分类 / 发现** | 直播分类(Gaming/Music/…)+ 标签 + 按分类浏览在播流(创作者归类, Wave 16) | ✅ |
+| **直播分类 / 发现** | 保留分类和标签接口。当前 Solid 目录读取最近 50 个正在直播且当前未绑定房间的流，观看端元数据不携带推流密钥 | ✅ 当前 Web 本机 |
 | **创作者订阅** | 会员档位(名称·月费·权益)+ 订阅/退订 + 双向列表(补足一次性礼物的周期性支持, Wave 16) | ✅ |
 | **工作区分析** | 管理员聚合统计:总消息/近 7 日/房间数/成员数/活跃成员 + 热门频道 + 每日时间线(Wave 16) | ✅ |
 | **成员目录** | 工作区可搜索成员目录(姓名/职衔过滤,带 title·pronouns·timezone, Wave 16) | ✅ |
@@ -66,8 +66,8 @@ AI-Native 即时通讯 + 直播平台,Rust 实现。
 | **任务 / 待办** | 房间内可指派、带截止日与状态的任务；AI 行动项可仅提取，也可在 `persist=true` + `Idempotency-Key` 下原子持久化批次，重放返回原任务 ID，空结果也有 durable receipt；账户擦除保留团队任务，仅解绑批次元数据并删除私有 receipt/digest | ✅ |
 | **工作区文件浏览** | 跨成员所在全部房间聚合附件浏览(成员边界,Wave 17) | ✅ |
 | **审批流** | 工作区审批(Lark 审批-lite):请求人 → 单一审批人 批准/拒绝 + 备注(Wave 17) | ✅ |
-| **通话记录** | 每会话通话日志(read-only,复用已持久化的 call_sessions, Wave 18) | ✅ |
-| **推流密钥轮换** | 主播一键重置泄露的 stream key,无需重建直播(Wave 18) | ✅ |
+| **通话记录** | 当前 Solid 房间头部读取最近 50 条持久通话及结束结果。已结束通话可查看已保存的复盘和分页字幕，主库事务复检当前访问 | ✅ 当前 Web 本机 |
+| **公开创作者与推流密钥** | 当前 Solid 可创建公开直播、读取本人状态和显式轮换凭据。创建响应丢失可用原请求核对直播 ID，凭据按需显示。当前页面通过外部 FFmpeg 真实开播并在退流后显示结束 | ✅ 当前 Web 本机 |
 | **AI 写作助手** | 改写/调语气/精简/扩写(rewrite,复用翻译后端 seam, Wave 18) | ✅ |
 | **直播切片 clips** | 观众标记 [start,end] 时间段分享(复用 HLS 播放列表客户端 seek, Wave 18) | ✅ |
 | **主播数据面板** | 单场聚合:礼物数/收入·弹幕数·独立发言人·时长(Wave 18) | ✅ |
@@ -256,6 +256,8 @@ AERO__SERVER__WEB_DIR=./web/dist cargo run --bin aero-server
 | `AERO_STUN_URLS` | STUN(默认 stun.l.google.com:19302) |
 | `AERO_TURN_URL` / `AERO_TURN_USERNAME` / `AERO_TURN_PASSWORD` | TURN 凭据(浏览器 ICE 兜底) |
 | `AERO_ICE_TRANSPORT_POLICY` | 浏览器 ICE 策略：`all`（默认）或 `relay`；`relay` 仅应与可达且带凭据的 TURN 一起使用 |
+| `AERO_DIRECT_CALLS` | 默认关闭。配置为 `1` 后，当前 Web 可协商一对一通话。启用前应用迁移并升级所有 gateway，回退前关闭新通话接入并排空已建立的受管通话。 |
+| `AERO_GROUP_CALLS` | 默认关闭。配置为 `1` 后，当前 Web 可在频道和群聊协商群通话控制。启用前应用迁移，排空旧版受管通话，并升级所有 gateway 和通话 outbox 处理器。SFU 媒体会复检当前有效房间和通话资格。 |
 | `AERO_TURN_SHARED_SECRET` / `AERO_TURN_REALM` / `AERO_TURN_EXTERNAL_IP` | coturn 配置 |
 | `AERO_INGEST_HOST` / `AERO_INGEST_UDP_PORT` | WHIP SDP 候选地址 |
 | `AERO_PUBLIC_BASE_URL` | 渲染 RTMP / WHIP ingest URL |

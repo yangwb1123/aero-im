@@ -1,0 +1,14 @@
+.call-history-dialog { width: min(30rem, calc(100vw - 2rem)); max-height: 90dvh; overflow: auto; }
+.call-history-list { display: grid; gap: .6rem; margin: .75rem 0; padding: 0; list-style: none; }
+.call-history-list li { border: 1px solid var(--iris-border); border-radius: var(--iris-radius-md, .5rem); padding: .65rem .75rem; overflow-wrap: anywhere; }
+.call-history-heading { display: flex; gap: .35rem 1rem; flex-wrap: wrap; justify-content: space-between; }
+.call-history-list dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: .65rem; row-gap: .12rem; margin: .35rem 0 0; font-size: .88rem; }
+.call-history-list dt { color: var(--iris-muted); }
+.call-history-list dd { margin: 0; }
+.call-history-list li > button { margin-top: .5rem; }
+.call-report { display: grid; gap: .75rem; margin-block: .75rem; }
+.call-report-section { display: grid; gap: .4rem; }
+.call-report-section h3, .call-report-section p { margin: 0; }
+.call-report-lines { display: grid; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.call-report-lines li { display: grid; gap: .35rem; padding: .6rem; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-md, .5rem); }
+.call-report-text { white-space: pre-wrap; overflow-wrap: anywhere; }

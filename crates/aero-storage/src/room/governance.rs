@@ -7,7 +7,9 @@ use aero_common::{
 
 use super::RoomRepo;
 
+mod metadata;
 mod service_identity;
+pub use metadata::{ChannelMetaExpectation, ChannelTopic, ChannelVisibility};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomMemberRole {
@@ -60,6 +62,10 @@ pub enum RoomMembershipWriteError {
     TransferToSelf,
     #[error("invalid channel metadata: {0}")]
     InvalidInput(String),
+    #[error("channel visibility changed; reload before confirming")]
+    VisibilityChanged,
+    #[error("channel topic changed; reload before saving")]
+    TopicChanged,
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }
@@ -80,10 +86,12 @@ impl ChannelMetaPatch {
             .topic
             .as_ref()
             .and_then(Option::as_ref)
-            .is_some_and(|value| value.chars().count() > MAX_CHANNEL_TOPIC_CHARS)
+            .is_some_and(|value| {
+                value.contains('\0') || value.chars().count() > MAX_CHANNEL_TOPIC_CHARS
+            })
         {
             return Err(RoomMembershipWriteError::InvalidInput(format!(
-                "topic is too long (max {MAX_CHANNEL_TOPIC_CHARS} chars)"
+                "topic must not contain NUL and cannot exceed {MAX_CHANNEL_TOPIC_CHARS} chars"
             )));
         }
         if self
@@ -448,69 +456,6 @@ impl RoomRepo {
         )
         .await
         .map_err(map_storage_error)?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Apply all supplied metadata fields with one SQL UPDATE.
-    pub async fn patch_channel_authorized(
-        &self,
-        room: RoomId,
-        caller: ParticipantId,
-        patch: ChannelMetaPatch,
-    ) -> Result<(), RoomMembershipWriteError> {
-        patch.validate()?;
-        let mut tx = self.pool.begin().await?;
-        let workspace = lock_channel_aggregate(&mut tx, room).await?;
-        authorize_channel_manager(&mut tx, workspace, room, caller).await?;
-        // `lock_channel_aggregate` already owns the room row lock. Capture the
-        // canonical old topic under that lock so the history edge cannot be
-        // confused by a concurrent metadata patch.
-        let old_topic =
-            sqlx::query_scalar::<_, Option<String>>("SELECT topic FROM rooms WHERE id = $1")
-                .bind(room.to_uuid())
-                .fetch_one(&mut *tx)
-                .await?;
-        let topic_present = patch.topic.is_some();
-        let topic = patch.topic.flatten();
-        let description_present = patch.description.is_some();
-        let description = patch.description.flatten();
-        let visibility_present = patch.is_private.is_some();
-        let visibility = patch.is_private.unwrap_or(false);
-        update_one(
-            &sqlx::query(
-                r"UPDATE rooms
-                      SET topic = CASE WHEN $2 THEN $3 ELSE topic END,
-                          description = CASE WHEN $4 THEN $5 ELSE description END,
-                          is_private = CASE WHEN $6 THEN $7 ELSE is_private END
-                    WHERE id = $1 AND kind = 'channel'",
-            )
-            .bind(room.to_uuid())
-            .bind(topic_present)
-            .bind(topic.as_deref())
-            .bind(description_present)
-            .bind(description.as_deref())
-            .bind(visibility_present)
-            .bind(visibility)
-            .execute(&mut *tx)
-            .await?,
-        )?;
-        // History is part of the mutation, not a best-effort follow-up. A
-        // failure here rolls back the room UPDATE as well, and no-op/omitted
-        // topic patches do not manufacture audit entries.
-        if topic_present && old_topic != topic {
-            sqlx::query(
-                r"INSERT INTO channel_topic_history
-                       (room_id, changed_by, old_topic, new_topic, changed_at)
-                   VALUES ($1, $2, $3, $4, now())",
-            )
-            .bind(room.to_uuid())
-            .bind(caller.to_uuid())
-            .bind(old_topic.as_deref())
-            .bind(topic.as_deref())
-            .execute(&mut *tx)
-            .await?;
-        }
         tx.commit().await?;
         Ok(())
     }

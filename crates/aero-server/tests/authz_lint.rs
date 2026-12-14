@@ -89,7 +89,7 @@ const SERVICE_ENFORCED_CALLS: &[&str] = &[
     // assert_room_access inside.
     ".room_post_policy(",
     // workspace-membership gate.
-    ".list_workspace_channels(",
+    ".list_workspace_channels_with_limit(",
     // assert_room_access inside (all three pin operations).
     ".list_pins(",
     ".pin_message(",
@@ -179,8 +179,7 @@ const RAW_MEMBER_ROLE_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// Deliberate raw membership reads. These inspect an internal target, never
 /// authorize an HTTP/WS caller.
-const RAW_IS_MEMBER_ALLOWLIST: &[(&str, &str)] =
-    &[("agent_bot.rs", "state.rooms.is_member(room, bot.id)")];
+const RAW_IS_MEMBER_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// `Some(fn_name)` when `line` starts (column 0) a top-level `async fn`.
 /// Indented fns (impl blocks, nested test modules) are intentionally skipped —

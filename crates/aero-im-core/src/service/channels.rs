@@ -6,7 +6,10 @@ use aero_common::{
     Error, MembershipOp, Message, MessageId, ParticipantId, Result, Room, RoomEvent, RoomId,
     WorkspaceId,
 };
-use aero_storage::{ChannelMetaPatch, RoomMembershipWriteError};
+use aero_storage::{
+    room::{ChannelMetaExpectation, ChannelVisibility},
+    ChannelMetaPatch, RoomMembershipWriteError,
+};
 use tracing::{instrument, warn};
 
 use crate::ImService;
@@ -36,6 +39,9 @@ pub(super) fn map_channel_write_error(error: RoomMembershipWriteError) -> Error 
             Error::Invalid("cannot transfer channel ownership to yourself".into())
         }
         RoomMembershipWriteError::InvalidInput(message) => Error::Invalid(message),
+        RoomMembershipWriteError::VisibilityChanged | RoomMembershipWriteError::TopicChanged => {
+            Error::Conflict(error.to_string())
+        }
         RoomMembershipWriteError::Storage(error) => Error::from(error),
     }
 }
@@ -145,16 +151,45 @@ impl ImService {
         description: Option<Option<String>>,
         is_private: Option<bool>,
     ) -> Result<()> {
+        self.set_channel_meta_with_expectations(
+            actor,
+            room,
+            ChannelMetaPatch {
+                topic,
+                description,
+                is_private,
+            },
+            ChannelMetaExpectation::default(),
+        )
+        .await
+    }
+
+    pub async fn set_channel_meta_with_expectations(
+        &self,
+        actor: ParticipantId,
+        room: RoomId,
+        patch: ChannelMetaPatch,
+        expected: ChannelMetaExpectation,
+    ) -> Result<()> {
+        let topic_changed = self
+            .rooms
+            .patch_channel_with_expectations(room, actor, patch, expected)
+            .await
+            .map_err(map_channel_write_error)?;
+        if topic_changed {
+            self.publish_room_event(room, &RoomEvent::ChannelTopicChanged { room_id: room })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn channel_visibility(
+        &self,
+        actor: ParticipantId,
+        room: RoomId,
+    ) -> Result<ChannelVisibility> {
         self.rooms
-            .patch_channel_authorized(
-                room,
-                actor,
-                ChannelMetaPatch {
-                    topic,
-                    description,
-                    is_private,
-                },
-            )
+            .channel_visibility_authorized(room, actor)
             .await
             .map_err(map_channel_write_error)
     }
@@ -243,17 +278,33 @@ impl ImService {
         workspace: WorkspaceId,
         q: Option<&str>,
     ) -> Result<Vec<Room>> {
-        if self
-            .workspaces()?
-            .effective_member_role(workspace, actor)
-            .await?
-            .is_none()
-        {
-            return Err(Error::Forbidden(format!(
-                "{actor} may not access workspace {workspace}"
-            )));
+        self.list_workspace_channels_with_limit(actor, workspace, q, None)
+            .await
+    }
+
+    /// Bounded variant for discovery surfaces, retaining the legacy unbounded
+    /// response when clients omit `limit`.
+    #[instrument(skip(self), fields(?actor, ?workspace))]
+    pub async fn list_workspace_channels_with_limit(
+        &self,
+        actor: ParticipantId,
+        workspace: WorkspaceId,
+        q: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Room>> {
+        if q.is_some_and(|query| {
+            query.chars().take(129).count() > 128 || query.chars().any(char::is_control)
+        }) {
+            return Err(Error::Invalid(
+                "channel search accepts at most 128 characters and no control characters".into(),
+            ));
         }
-        Ok(self.rooms.list_public_channels(workspace, q).await?)
+        if limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
+            return Err(Error::Invalid("channel search limit must be 1–100".into()));
+        }
+        self.rooms
+            .list_public_channels_authorized(actor, workspace, q, limit)
+            .await
     }
 
     /// Snapshot the current member set of a room (for callee fan-out, etc).

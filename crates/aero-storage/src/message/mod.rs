@@ -21,6 +21,9 @@ pub mod index;
 pub mod orig;
 /// Query methods: list_recent, changes_since, list_since, by_sender, etc.
 pub mod query;
+mod revalidation;
+
+pub use revalidation::MAX_REVALIDATE_MESSAGE_IDS;
 
 #[cfg(test)]
 mod authorization_tests;

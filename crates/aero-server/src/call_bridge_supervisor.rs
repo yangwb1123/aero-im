@@ -303,6 +303,12 @@ impl Drop for EgressReservationGuard {
 }
 
 impl CallBridgeSupervisor {
+    #[must_use]
+    pub fn with_media_access_checks(mut self, calls: aero_storage::CallRepo) -> Self {
+        self.media.set_access_repo(calls);
+        self
+    }
+
     /// Build a supervisor that fans bridged media into `router` via `forwarder`
     /// and constructs per-peer upstreams via `factory`.
     #[must_use]
@@ -528,14 +534,8 @@ impl CallBridgeSupervisor {
         leg_generation: i64,
         offer: &str,
     ) -> Result<SfuSessionAnswer, SfuMediaError> {
-        let started = self
-            .media
-            .start_session(call, participant, leg_generation, offer)
-            .await?;
-        let _ = self
-            .ensure_egress_generation(call, started.egress_generation, started.egress_tap)
-            .await;
-        Ok(started.answer)
+        self.accept_sfu_offer_owned(call, participant, leg_generation, offer, None)
+            .await
     }
 
     /// Queue and apply one trickled browser ICE candidate on the session owner.

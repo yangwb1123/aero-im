@@ -610,6 +610,20 @@ pub fn per_tenant_http_metrics_enabled() -> bool {
     })
 }
 
+/// The raw path is a fallback for telemetry, so redact bearer path components
+/// even when a malformed media request never matches an Axum route.
+pub fn sanitized_http_path(path: &str) -> &str {
+    if path.starts_with("/whip/resource/") {
+        "/whip/resource/:stream_key"
+    } else if path.starts_with("/whip/") {
+        "/whip/:stream_key"
+    } else if path.starts_with("/whep/resource/") {
+        "/whep/resource/:stream_id/:viewer_id"
+    } else {
+        path
+    }
+}
+
 /// Axum middleware recording HTTP RED metrics for every request.
 ///
 /// Emits, on completion:
@@ -630,7 +644,7 @@ pub async fn http_metrics_layer(request: Request, next: Next) -> Response {
     // the request. Fall back to the raw path only when no route matched (404s);
     // that set is unbounded in theory but such requests don't reach a handler.
     let route = request.extensions().get::<MatchedPath>().map_or_else(
-        || request.uri().path().to_owned(),
+        || sanitized_http_path(request.uri().path()).to_owned(),
         |m| m.as_str().to_owned(),
     );
     let method = request.method().clone();

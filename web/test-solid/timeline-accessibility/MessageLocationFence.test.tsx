@@ -54,6 +54,18 @@ vi.mock('../../src/api', async () => ({
   },
 }))
 
+vi.mock('../../src/core/api/http', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/api/http')>()
+  return { ...actual, request: async (method: string, path: string, options?: import('../../src/core/api/http').RequestOptions) => {
+    const url = new URL(path, 'http://127.0.0.1')
+    const match = /^\/api\/rooms\/([^/]+)\/(tasks|polls)\/page$/.exec(url.pathname)
+    if (!match || method !== 'GET') return actual.request(method, path, options)
+    const room = decodeURIComponent(match[1])
+    const read = match[2] === 'tasks' ? mockApi.listTasks : mockApi.listPolls
+    return { room_id: room, items: await read(room), next_cursor: null }
+  } }
+})
+
 const room = { id: 'room-a', name: 'Room A', kind: 'group' }
 const baseMessage = message('00000000000000000000000099', room.id, 'Current message')
 

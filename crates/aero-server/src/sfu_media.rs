@@ -46,6 +46,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+mod access;
+pub(crate) use access::SfuSocketOwner;
 mod session;
 mod topology;
 #[cfg(test)]
@@ -115,6 +117,8 @@ pub struct SfuSessionEnded {
     pub session_generation: u64,
     /// Durable cluster-wide incarnation from `call_participants`.
     pub leg_generation: i64,
+    pub access_lost: bool,
+    pub(crate) owner: Option<SfuSocketOwner>,
     pub topology: SfuTopologySnapshot,
     pub call_empty: bool,
     /// Source epoch removed when this was the final local media session.
@@ -240,6 +244,7 @@ pub struct SfuMediaRegistry {
     lifecycle_locks: Arc<[tokio::sync::Mutex<()>]>,
     bind_addr: Arc<str>,
     advertise_host: Arc<str>,
+    access_repo: Option<aero_storage::CallRepo>,
     #[cfg(test)]
     start_commit_hook: Arc<Mutex<Option<StartCommitHook>>>,
     #[cfg(test)]
@@ -285,6 +290,7 @@ impl SfuMediaRegistry {
                 .into(),
             bind_addr: bind_addr.into(),
             advertise_host: advertise_host.into(),
+            access_repo: None,
             #[cfg(test)]
             start_commit_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -336,12 +342,25 @@ impl SfuMediaRegistry {
         self.lifecycle_rx.lock().take()
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_session(
         &self,
         call: CallId,
         participant: ParticipantId,
         leg_generation: i64,
         offer: &str,
+    ) -> Result<SfuSessionStart, SfuMediaError> {
+        self.start_session_owned(call, participant, leg_generation, offer, None)
+            .await
+    }
+
+    pub(crate) async fn start_session_owned(
+        &self,
+        call: CallId,
+        participant: ParticipantId,
+        leg_generation: i64,
+        offer: &str,
+        owner: Option<SfuSocketOwner>,
     ) -> Result<SfuSessionStart, SfuMediaError> {
         // Serializing starts keeps reconnect replacement atomic without ever
         // holding a synchronous registry lock across socket/DNS awaits.
@@ -471,8 +490,13 @@ impl SfuMediaRegistry {
         let registry = self.clone();
         let run_cancel = cancel.clone();
         let task = tokio::spawn(async move {
-            session.run(run_cancel).await;
-            registry.finished(call, participant, id);
+            let access_lost = tokio::select! {
+                () = session.run(run_cancel) => false,
+                () = access::lost(registry.access_repo.as_ref(), call, participant, leg_generation, id) => true,
+            };
+            registry
+                .finished(call, participant, id, access_lost, owner)
+                .await;
         });
         let mut pending_task = Some(task);
         let finalized = {
@@ -779,7 +803,16 @@ impl SfuMediaRegistry {
             .collect()
     }
 
-    fn finished(&self, call: CallId, participant: ParticipantId, id: u64) {
+    async fn finished(
+        &self,
+        call: CallId,
+        participant: ParticipantId,
+        id: u64,
+        access_lost: bool,
+        owner: Option<SfuSocketOwner>,
+    ) {
+        // Keep detaching the old transport atomic with attaching its replacement.
+        let _lifecycle_guard = self.lock_lifecycle(call).await;
         let ended = {
             let mut inner = self.inner.lock();
             if inner
@@ -812,6 +845,8 @@ impl SfuMediaRegistry {
                     participant,
                     session_generation: id,
                     leg_generation: task.leg_generation,
+                    access_lost,
+                    owner,
                     topology: inner.topology(call),
                     call_empty,
                     ended_egress_generation,

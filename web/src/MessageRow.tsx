@@ -2,6 +2,7 @@ import { For, Show, type Accessor, type JSX } from 'solid-js'
 import { IrisAlert, IrisAvatar, IrisButton } from '@iris-ui-kit/solid'
 import type { Message, Participant, ReactionSummary } from './api'
 import { isUlid } from './core/api/validation'
+import { canSourceTask } from './features/collaboration/messageTaskSource'
 import { MessageBlocks } from './features/messaging/MessageBlocks'
 import {
   editableMessageText,
@@ -38,6 +39,7 @@ export interface MessageRowProps {
   onRecall: (message: Message) => void
   onDelete: (message: Message) => void
   onBeginReply: (message: Message) => void
+  onCreateTaskFromMessage?: (message: Message, trigger: HTMLButtonElement) => void
   onMarkUnread: (message: Message) => void
   markUnreadBusy: Accessor<boolean>
   onOpenThread?: (message: Message) => void
@@ -58,6 +60,9 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
     ?? participantLabel(message().sender_id, props.participant)
 
   return (
+    <Show when={!message().cache_unavailable} fallback={<article class="message-row" data-message-id={message().id}>
+      <div class="message-body"><div class="message-bubble"><em>消息已不可用</em></div></div>
+    </article>}>
     <article class="message-row" data-message-id={message().id} classList={{ mine: message().sender_id === props.participant.id, 'located-message': props.located }}>
       <IrisAvatar name={senderName()} size={32} />
       <div class="message-body">
@@ -102,7 +107,7 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
                   <strong>
                     {(() => {
                       const parent = props.replyParent(message())
-                      return parent
+                      return parent && !parent.cache_unavailable
                         ? `回复 ${participantLabel(parent.sender_id, props.participant)}`
                         : '回复消息'
                     })()}:
@@ -141,6 +146,12 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
                   </Show>
                   <Show when={props.onOpenThread}><IrisButton type="button" variant="ghost" size="sm" aria-label={`查看线程 ${message().id}`}
                     onClick={() => props.onOpenThread?.(message())}>查看线程</IrisButton></Show>
+                  <Show when={props.onCreateTaskFromMessage && canSourceTask(message(), message().room_id)}>
+                    <IrisButton type="button" variant="ghost" size="sm" aria-label={`从消息创建任务 ${message().id}`}
+                      onClick={(event) => {
+                        if (event.currentTarget instanceof HTMLButtonElement) props.onCreateTaskFromMessage?.(message(), event.currentTarget)
+                      }}>从消息创建任务</IrisButton>
+                  </Show>
                 </div>
               </Show>
               <Show when={message().sender_id === props.participant.id
@@ -306,5 +317,6 @@ export function MessageRow(props: MessageRowProps): JSX.Element {
         </Show>
       </div>
     </article>
+    </Show>
   )
 }

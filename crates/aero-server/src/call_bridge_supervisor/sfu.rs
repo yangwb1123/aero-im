@@ -7,6 +7,35 @@ use super::CallBridgeSupervisor;
 use crate::sfu_media::{SfuMediaError, SfuSessionEnded, SfuTopologySnapshot};
 
 impl CallBridgeSupervisor {
+    pub(crate) async fn accept_sfu_offer_owned(
+        &self,
+        call: CallId,
+        actor: aero_common::ParticipantId,
+        leg: i64,
+        offer: &str,
+        owner: Option<crate::sfu_media::SfuSocketOwner>,
+    ) -> Result<super::SfuSessionAnswer, SfuMediaError> {
+        let started = self
+            .media
+            .start_session_owned(call, actor, leg, offer, owner)
+            .await?;
+        let _ = self
+            .ensure_egress_generation(call, started.egress_generation, started.egress_tap)
+            .await;
+        Ok(started.answer)
+    }
+
+    pub(crate) fn matches_sfu_session_generation(
+        &self,
+        call: CallId,
+        actor: aero_common::ParticipantId,
+        leg: i64,
+        session: u64,
+    ) -> bool {
+        self.media
+            .matches_session_generation(call, actor, leg, session)
+    }
+
     /// Take the sole stream of spontaneous SFU owner-task exits. Explicit
     /// leave/reconnect/end paths remove their registry entry before aborting the
     /// task, so only unexpected current-generation exits appear here.

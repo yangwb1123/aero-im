@@ -48,6 +48,18 @@ impl ImService {
             .await
     }
 
+    pub async fn assert_legacy_call_access(
+        &self,
+        participant: ParticipantId,
+        call_id: CallId,
+        room: RoomId,
+        mode: Option<CallMode>,
+    ) -> Result<CallSession> {
+        self.calls
+            .authorize_legacy_active(call_id, participant, room, mode, None)
+            .await
+    }
+
     /// Start a call session (1:1 or group) and broadcast an invite to the callees.
     #[instrument(skip(self, sdp), fields(?initiator, ?room, ?kind, ?mode))]
     pub async fn start_call(
@@ -103,6 +115,28 @@ impl ImService {
             },
         )
         .await
+    }
+
+    /// Announce an already-committed group leg retirement from a server owner.
+    pub async fn publish_retired_group_leg(
+        &self,
+        call_id: CallId,
+        participant: ParticipantId,
+        leg_generation: i64,
+        exit: aero_storage::call::GroupLegDeparture,
+    ) {
+        if exit.left && !exit.managed {
+            self.publish_room_event(
+                exit.room_id,
+                &RoomEvent::Call(CallEvent::Leave {
+                    call_id,
+                    room_id: exit.room_id,
+                    from: participant,
+                    leg_generation,
+                }),
+            )
+            .await;
+        }
     }
 
     /// Publish server-owned SFU publisher state after validating the canonical
@@ -198,6 +232,17 @@ impl ImService {
             CallEvent::Leave { leg_generation, .. } => {
                 self.calls
                     .leave_authorized_generation(call_id, caller, room, *leg_generation)
+                    .await?
+            }
+            CallEvent::Ice { .. } | CallEvent::Offer { .. } | CallEvent::Caption { .. } => {
+                self.calls
+                    .authorize_legacy_active(
+                        call_id,
+                        caller,
+                        room,
+                        required_mode,
+                        directed_to.map(|(recipient, _)| recipient),
+                    )
                     .await?
             }
             _ => {

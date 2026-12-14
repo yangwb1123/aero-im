@@ -7,18 +7,20 @@ import { api, ApiError } from '../../api'
 import { isUlid } from '../../core/api/validation'
 import { replyPreview } from '../../message_format'
 import {
-  SAVED_SEARCH_NAME_MAX, SAVED_SEARCH_PAGE_LIMIT, SAVED_SEARCH_QUERY_MAX,
+  DEFAULT_ROOM_SUMMARY_LIMIT, ROOM_SUMMARY_LIMITS, SAVED_SEARCH_NAME_MAX, SAVED_SEARCH_PAGE_LIMIT, SAVED_SEARCH_QUERY_MAX,
   savedSearchCreated, savedSearchDeleted, savedSearchMonitorReceipt, savedSearchPage, savedSearchReceiptOverflow,
-  type AiAnswer, type SavedSearch, type SearchMode, type SearchResponse,
+  type AiAnswer, type RoomSummaryLimit, type SavedSearch, type SavedSearchPageRow, type SearchMode, type SearchResponse,
 } from './api'
 import './research.css'
 
-type AiIntent = { kind: 'ask' | 'summary' | 'search'; roomId: string; question: string; mode: SearchMode; id: string }
+type AiIntent = { roomId: string; id: string } & (
+  { kind: 'ask'; question: string }
+  | { kind: 'summary'; lastN: RoomSummaryLimit }
+  | { kind: 'search'; question: string; mode: SearchMode }
+)
 type SavedIntent = Readonly<{ kind: 'delete'; id: string; name: string }>
   | Readonly<{ kind: 'monitor'; id: string; name: string; enabled: boolean }>
 type CreateIntent = Readonly<{ name: string; query: string }>
-type MonitorConfirmation = Readonly<{ id: string; enabled: boolean }>
-
 const charCount = (value: string): number => [...value].length
 
 export function RoomResearchPanel(props: {
@@ -37,13 +39,14 @@ export function RoomResearchPanel(props: {
   const [question, setQuestion] = createSignal('')
   const [results, setResults] = createSignal<SearchResponse['results']>([])
   const [answer, setAnswer] = createSignal<AiAnswer | null>(null)
-  const [summary, setSummary] = createSignal('')
+  const [summaryLimit, setSummaryLimit] = createSignal<RoomSummaryLimit>(DEFAULT_ROOM_SUMMARY_LIMIT)
+  const [summary, setSummary] = createSignal<{ text: string; requested: RoomSummaryLimit }>()
   const [busy, setBusy] = createSignal(false)
   const [searched, setSearched] = createSignal(false)
   const [error, setError] = createSignal('')
   const [retry, setRetry] = createSignal<AiIntent | null>(null)
   const [savedName, setSavedName] = createSignal('')
-  const [savedRows, setSavedRows] = createSignal<SavedSearch[]>([])
+  const [savedRows, setSavedRows] = createSignal<SavedSearchPageRow[]>([])
   const [savedBefore, setSavedBefore] = createSignal<string>()
   const [savedLoading, setSavedLoading] = createSignal(false)
   const [savedWriting, setSavedWriting] = createSignal(false)
@@ -52,7 +55,6 @@ export function RoomResearchPanel(props: {
   const [savedNotice, setSavedNotice] = createSignal('')
   const [savedPending, setSavedPending] = createSignal<SavedIntent>()
   const [createUnknown, setCreateUnknown] = createSignal(false)
-  const [monitorConfirmed, setMonitorConfirmed] = createSignal<MonitorConfirmation>()
   let scope = 0
   let aiAttempt = 0
   let disposed = false
@@ -66,20 +68,17 @@ export function RoomResearchPanel(props: {
     inScope(epoch, room, workspace, actor) && aiAttempt === attempt
   const clearAi = (): void => {
     aiAttempt += 1
-    setResults([]); setAnswer(null); setSummary(''); setError(''); setBusy(false); setSearched(false); setRetry(null)
-  }
-  const clearMonitor = (id: string): void => {
-    if (monitorConfirmed()?.id === id) setMonitorConfirmed(undefined)
+    setResults([]); setAnswer(null); setSummary(undefined); setError(''); setBusy(false); setSearched(false); setRetry(null)
   }
   const clearSaved = (): void => {
     readSlot?.abort(); writeSlot?.abort(); readSlot = undefined; writeSlot = undefined
     setSavedRows([]); setSavedBefore(undefined); setSavedLoading(false); setSavedWriting(false); setSavedAccess(false)
-    setSavedError(''); setSavedNotice(''); setSavedPending(undefined); setCreateUnknown(false); setMonitorConfirmed(undefined)
+    setSavedError(''); setSavedNotice(''); setSavedPending(undefined); setCreateUnknown(false)
   }
   const resetScope = (): void => {
     scope += 1
     clearAi(); clearSaved()
-    setQuery(''); setQuestion(''); setSavedName('')
+    setQuery(''); setQuestion(''); setSummaryLimit(DEFAULT_ROOM_SUMMARY_LIMIT); setSavedName('')
   }
   // One cleanup path for close, room/workspace/account switch, unmount and a
   // final 401/403. It aborts reads/writes and fences late results by generation.
@@ -95,7 +94,7 @@ export function RoomResearchPanel(props: {
   })
   onCleanup(() => { disposed = true; scope += 1; aiAttempt += 1; readSlot?.abort(); writeSlot?.abort() })
 
-  const loadSaved = async (before?: string, quiet = false): Promise<SavedSearch[] | null> => {
+  const loadSaved = async (before?: string, quiet = false): Promise<SavedSearchPageRow[] | null> => {
     if (!open() || disposed) return null
     if (!savedScopeValid()) return null
     if (writeSlot) { setSavedNotice('上一次写入正在结束；结束后再核对列表。'); return null }
@@ -103,7 +102,7 @@ export function RoomResearchPanel(props: {
     readSlot?.abort()
     const controller = new AbortController(); readSlot = controller
     const active = (): boolean => inScope(epoch, room, workspace, actor) && !controller.signal.aborted
-    setSavedLoading(true); setMonitorConfirmed(undefined)
+    setSavedLoading(true)
     if (!quiet) {
       setSavedRows([]); setSavedBefore(undefined); setSavedAccess(false); setSavedError(''); setSavedNotice('')
     }
@@ -130,13 +129,17 @@ export function RoomResearchPanel(props: {
     if (open()) untrack(() => { void loadSaved(undefined) })
   })
 
-  const search = (event: Event): void => {
-    event.preventDefault()
-    const text = query().trim()
+  const search = (value: string): void => {
+    const text = value.trim()
     if (busy() || !text) return
     if (charCount(text) > SAVED_SEARCH_QUERY_MAX) { setError(`查询不超过 ${SAVED_SEARCH_QUERY_MAX} 个字符`); return }
     setResults([]); setSearched(false)
     void runAi({ kind: 'search', roomId: roomId(), question: text, mode: mode(), id: crypto.randomUUID() })
+  }
+  const searchSaved = (row: SavedSearchPageRow): void => {
+    if (!open() || !savedAccess() || savedLoading() || busy() || !savedRows().includes(row)) return
+    setQuery(row.query)
+    search(row.query)
   }
   const runAi = async (intent: AiIntent): Promise<void> => {
     if (busy() || intent.roomId !== roomId()) return
@@ -156,10 +159,10 @@ export function RoomResearchPanel(props: {
         setResults(value.results.filter((hit) => !hit.message.deleted_at && !hit.message.recalled_at))
         setSearched(true)
       } else if (intent.kind === 'summary') {
-        const value = await api.summarizeRoom(intent.roomId, intent.id)
+        const value = await api.summarizeRoom(intent.roomId, intent.id, intent.lastN)
         if (!active()) return
         if (typeof value?.summary !== 'string' || value.summary.length > 128000) throw new Error('摘要响应无效')
-        setSummary(value.summary)
+        setSummary({ text: value.summary, requested: intent.lastN })
       } else {
         const value = await api.askRoom(intent.roomId, intent.question, intent.id)
         if (!active()) return
@@ -182,8 +185,11 @@ export function RoomResearchPanel(props: {
     if (kind === 'ask' && (!question().trim() || question().length > 4000)) {
       setError('问题必填且不超过 4000 个字符'); return
     }
-    setAnswer(null); setSummary('')
-    void runAi({ kind, roomId: roomId(), question: question().trim(), mode: mode(), id: crypto.randomUUID() })
+    setAnswer(null); setSummary(undefined)
+    const target = { roomId: roomId(), id: crypto.randomUUID() }
+    void runAi(kind === 'summary'
+      ? { ...target, kind, lastN: summaryLimit() }
+      : { ...target, kind, question: question().trim() })
   }
   const locate = async (id: string): Promise<void> => {
     if (busy()) return
@@ -286,7 +292,7 @@ export function RoomResearchPanel(props: {
   const requestMonitor = (row: SavedSearch, enabled: boolean): void => {
     if (savedBlocked() || !savedRows().some((item) => item.id === row.id)) return
     if (!window.confirm(enabled
-      ? `将保存搜索“${row.name}”（${row.id}）的监控设置为启用？首次启用只从启用后开始，不补发历史；服务端最多 50 个监控。`
+      ? `将保存搜索“${row.name}”（${row.id}）的监控设置为启用？只通知启用后创建的匹配消息；服务端最多 50 个监控。`
       : `将保存搜索“${row.name}”（${row.id}）的监控设置为停用？只停用监控，不删除保存项。`)) return
     void executeSaved(Object.freeze({ kind: 'monitor', id: row.id, name: row.name, enabled }))
   }
@@ -294,8 +300,10 @@ export function RoomResearchPanel(props: {
     if (!savedScopeValid() || savedWriting() || writeSlot || (!retryOriginal && !savedAccess())) return
     if (savedPending() && !retryOriginal) return
     const epoch = scope; const room = roomId(); const workspace = workspaceId(); const actor = props.participantId
+    const before = savedBefore()
     const controller = new AbortController(); writeSlot = controller
     const active = (): boolean => inScope(epoch, room, workspace, actor) && !controller.signal.aborted
+    let refreshMonitor = false
     setSavedWriting(true); setSavedError(''); setSavedNotice(''); setSavedPending(intent)
     try {
       if (intent.kind === 'delete') {
@@ -303,25 +311,24 @@ export function RoomResearchPanel(props: {
         if (!active()) return
         savedSearchDeleted(value)
         setSavedRows((previous) => previous.filter((row) => row.id !== intent.id))
-        setSavedPending(undefined); clearMonitor(intent.id)
+        setSavedPending(undefined)
         setSavedNotice(`服务器已确认删除保存搜索 ${intent.id}；不删除历史消息。`)
       } else {
         const value = await api.setSavedSearchMonitor(intent.id, intent.enabled, controller.signal)
         if (!active()) return
         savedSearchMonitorReceipt(value, intent.id, intent.enabled)
         setSavedPending(undefined)
-        setMonitorConfirmed(Object.freeze({ id: intent.id, enabled: intent.enabled }))
-        setSavedNotice(`服务器已确认本次${intent.enabled ? '启用' : '停用'}监控。这只代表该次命令，重载后当前状态仍为未知。`)
+        refreshMonitor = true
+        setSavedNotice(`本次设置已确认：${intent.enabled ? '已启用监控' : '已停用监控'}。`)
       }
     } catch (reason) {
       if (!active()) return
       if (reason instanceof ApiError && [401, 403].includes(reason.status)) { lost(reason); return }
-      clearMonitor(intent.id)
       if (savedSearchReceiptOverflow(reason)) {
         setSavedNotice(`${intent.kind === 'delete' ? '删除' : '监控'}成功回执超过客户端读取上限；服务器可能已执行，结果未确认。原资源 ID 与目标值只保留在本面板，不会自动重发。`)
       } else if (reason instanceof ApiError && reason.status === 404) {
         setSavedPending(undefined)
-        if (intent.kind === 'delete') setSavedRows((previous) => previous.filter((row) => row.id !== intent.id))
+        setSavedRows((previous) => previous.filter((row) => row.id !== intent.id))
         setSavedNotice('原保存搜索已不可见（可能已在其他设备删除或不属于本人）；没有据此推断房间失权。请刷新核对。')
       } else if (reason instanceof ApiError && [400, 409, 413, 422].includes(reason.status)) {
         setSavedPending(undefined)
@@ -333,6 +340,7 @@ export function RoomResearchPanel(props: {
       if (writeSlot === controller) writeSlot = undefined
       if (active()) setSavedWriting(false)
     }
+    if (refreshMonitor && active()) await loadSaved(before, true)
   }
   const retrySaved = (): void => {
     const intent = savedPending()
@@ -343,8 +351,8 @@ export function RoomResearchPanel(props: {
   }
   const abandonSaved = (): void => {
     if (savedWriting()) return
-    setSavedPending(undefined); setMonitorConfirmed(undefined)
-    setSavedNotice('已放弃本地原操作记录；服务器可能已执行。当前监控状态仍未知，刷新不会自动重发。')
+    setSavedPending(undefined)
+    setSavedNotice('已放弃本地原操作记录；可刷新核对服务器当前设置。')
   }
 
   return (
@@ -356,7 +364,7 @@ export function RoomResearchPanel(props: {
         <Show when={error()}><p role="alert" class="feature-error">{error()}</p></Show>
         <section>
           <h3>搜索消息</h3>
-          <form class="workspace-form" onSubmit={(event) => void search(event)}>
+          <form class="workspace-form" onSubmit={(event) => { event.preventDefault(); search(query()) }}>
             <IrisInput aria-label="搜索当前房间" value={query()} maxlength={SAVED_SEARCH_QUERY_MAX} onInput={(event) => setQuery(event.currentTarget.value)} />
             <select aria-label="搜索方式" value={mode()} onChange={(event) => setMode(event.currentTarget.value as SearchMode)}>
               <option value="fts">全文</option><option value="hybrid">混合</option><option value="vector">语义</option>
@@ -371,7 +379,7 @@ export function RoomResearchPanel(props: {
         </section>
         <section aria-label="保存搜索">
           <h3>我的保存搜索</h3>
-          <p>仅当前工作区、仅本人；每页最多 {SAVED_SEARCH_PAGE_LIMIT} 条且只保留当前页。列表不返回监控当前值，因此重载后每行都是未知；启用/停用按钮是显式命令，不代表当前状态。</p>
+          <p>仅显示当前工作区的本人记录。每行显示最近读取的监控设置，可用已保存的查询搜索当前房间。</p>
           <Show when={savedScopeValid()} fallback={<p>当前房间未绑定有效工作区，保存搜索不可用；不会猜测默认租户。</p>}>
             <form class="workspace-form" onSubmit={createSaved}>
               <IrisInput aria-label="保存搜索名称" placeholder="保存名称" value={savedName()} maxlength={SAVED_SEARCH_NAME_MAX}
@@ -380,7 +388,7 @@ export function RoomResearchPanel(props: {
                 {createUnknown() ? '再次保存（会新建一条）' : '保存当前查询'}
               </IrisButton>
             </form>
-            <p>查询取自上方搜索框，最多 {SAVED_SEARCH_QUERY_MAX} 个字符；名称最多 {SAVED_SEARCH_NAME_MAX} 个字符。首次启用监控只从启用后开始，不补发历史；服务端原子检查每账户最多 50 个监控。</p>
+            <p>保存上方查询，查询最多 {SAVED_SEARCH_QUERY_MAX} 个字符，名称最多 {SAVED_SEARCH_NAME_MAX} 个字符。监控最多 50 个，只通知每次启用后创建的匹配消息。</p>
             <Show when={createUnknown()}><p role="alert" class="research-uncertain">上一次保存结果未确认；再次保存会新建记录且没有幂等键。请先核对列表并人工决定。</p></Show>
             <Show when={savedError()}><p role="alert" class="feature-error">{savedError()}</p></Show>
             <Show when={savedNotice()}><p role="status">{savedNotice()}</p></Show>
@@ -398,10 +406,6 @@ export function RoomResearchPanel(props: {
             <Show when={savedAccess() && savedRows().length === 0 && !savedLoading()}><p>当前页没有保存搜索。</p></Show>
             <ul class="research-results saved-search-list">
               <For each={savedRows()}>{(row) => {
-                const confirmation = (): MonitorConfirmation | undefined => {
-                  const value = monitorConfirmed()
-                  return value?.id === row.id ? value : undefined
-                }
                 const pendingMonitor = (): (SavedIntent & { kind: 'monitor' }) | undefined => {
                   const value = savedPending()
                   return value?.id === row.id && value.kind === 'monitor' ? value : undefined
@@ -411,15 +415,15 @@ export function RoomResearchPanel(props: {
                   <small>ID：{row.id}</small>
                   <p class="saved-search-query">{row.query}</p>
                   <small>创建：{row.created_at}</small>
-                  <Show when={confirmation()}>{(value) => <p role="status" class="saved-search-confirmed">
-                    本次设置已确认：{value().enabled ? '已启用监控' : '已停用监控'}。只代表该次命令，重载后当前值未知。
-                  </p>}</Show>
+                  <p>监控：{row.notify_new ? '已启用' : '已停用'}</p>
                   <Show when={pendingMonitor()}>{(value) => <p role="status" class="research-uncertain">
-                    监控结果未确认：目标{value().enabled ? '启用' : '停用'}；当前状态未知。只能重试原布尔值或刷新核对。
+                    监控操作结果未确认：目标{value().enabled ? '启用' : '停用'}。可刷新核对服务器当前设置。
                   </p>}</Show>
                   <div class="feature-actions">
-                    <IrisButton size="sm" disabled={savedBlocked()} onClick={() => requestMonitor(row, true)}>启用监控</IrisButton>
-                    <IrisButton size="sm" variant="outline" disabled={savedBlocked()} onClick={() => requestMonitor(row, false)}>停用监控</IrisButton>
+                    <IrisButton size="sm" variant="outline" disabled={busy() || savedLoading()} onClick={() => searchSaved(row)}>在当前房间搜索</IrisButton>
+                    <Show when={row.notify_new} fallback={
+                      <IrisButton size="sm" disabled={savedBlocked()} onClick={() => requestMonitor(row, true)}>启用监控</IrisButton>
+                    }><IrisButton size="sm" variant="outline" disabled={savedBlocked()} onClick={() => requestMonitor(row, false)}>停用监控</IrisButton></Show>
                     <IrisButton size="sm" variant="ghost" disabled={savedBlocked()} onClick={() => requestDelete(row)}>删除保存搜索</IrisButton>
                   </div>
                 </li>
@@ -435,14 +439,30 @@ export function RoomResearchPanel(props: {
         </section>
         <section>
           <h3>AI 助手</h3>
-          <IrisButton size="sm" disabled={busy()} onClick={() => startAi('summary')}>摘要最近 50 条消息</IrisButton>
+          <div class="workspace-form">
+            <label>
+              摘要范围
+              <select aria-label="摘要范围" value={summaryLimit()} disabled={busy()} onChange={(event) => {
+                const limit = ROOM_SUMMARY_LIMITS.find((candidate) => String(candidate) === event.currentTarget.value)
+                if (limit !== undefined) setSummaryLimit(limit)
+              }}>
+                <For each={ROOM_SUMMARY_LIMITS}>{(limit) => <option value={limit}>最近 {limit} 条</option>}</For>
+              </select>
+            </label>
+            <IrisButton size="sm" disabled={busy()} onClick={() => startAi('summary')}>摘要最近 {summaryLimit()} 条消息</IrisButton>
+          </div>
           <form class="workspace-form" onSubmit={(event) => { event.preventDefault(); startAi('ask') }}>
             <IrisInput aria-label="向当前房间提问" value={question()} maxlength={4000} onInput={(event) => setQuestion(event.currentTarget.value)} />
             <IrisButton type="submit" size="sm" disabled={busy() || !question().trim()}>向当前房间提问</IrisButton>
           </form>
           <Show when={retry()}>{(intent) => <IrisButton size="sm" variant="outline" disabled={busy()}
             onClick={() => void runAi(intent())}>{intent().kind === 'search' ? '重试原搜索请求' : '重试原 AI 请求'}</IrisButton>}</Show>
-          <Show when={summary()}><pre class="research-text">{summary()}</pre></Show>
+          <Show when={summary()}>{(current) => <div class="room-summary-result" role="region" aria-label="摘要结果">
+            <p>请求范围：最近 {current().requested} 条消息</p>
+            <Show when={current().text.trim()} fallback={<p role="status">本次没有生成摘要。</p>}>
+              <pre class="research-text">{current().text}</pre>
+            </Show>
+          </div>}</Show>
           <Show when={answer()}>{(value) => <div>
             <pre class="research-text">{value().answer}</pre>
             <p>原消息引用（不是模型保证）：</p>

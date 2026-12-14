@@ -1,7 +1,9 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from 'solid-js'
 import { IrisBadge, IrisButton, IrisIcon, IrisInput, IrisSpinner } from '@iris-ui-kit/solid'
 import type { DirectoryEntry, Room } from '../../api'
+import { isUlid } from '../../core/api/validation'
 import type { NavigationDrawer } from '../../core/ui/createNavigationDrawer'
+import { ChannelDiscoveryPanel } from './ChannelDiscoveryPanel'
 import { WorkspacePanel } from './WorkspacePanel'
 import { matchesRoom, roomGroup, roomGroups, roomTitle } from './room_navigation'
 import './navigation.css'
@@ -110,6 +112,14 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps): JSX.Element {
             onClick={() => { if (showNewRoom()) setShowNewRoom(false); else openCreate() }}><IrisIcon name="plus" size={16} /></IrisButton>
         </div>
       </div>
+      <Show when={isUlid(props.workspaceId()) && props.workspaceId()} keyed>{(workspaceId) =>
+        <div class="channel-discovery-entry"><ChannelDiscoveryPanel workspaceId={workspaceId}
+          rooms={props.rooms} currentRoom={props.currentRoom} roomsLoading={props.loading} onRefreshRooms={props.onRefresh} onSelectRoom={(roomId) => {
+            const selected = props.onSelectRoom(roomId)
+            if (selected) props.navigation.close()
+            return selected
+          }} /></div>
+      }</Show>
       <Show when={showNewRoom()}>
         <form class="new-room-form" onSubmit={(event) => void createRoom(event)}>
           <Show when={props.creationError}><p class="feature-error" role="alert">{props.creationError}</p></Show>

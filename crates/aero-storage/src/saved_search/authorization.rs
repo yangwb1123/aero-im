@@ -203,6 +203,87 @@ mod db_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn saved_search_authorized_page_keeps_legacy_shape_and_serializes_revocation() {
+        let pool = pool();
+        let (workspace, owner, member, search) = fixture(&pool, "list-revocation").await;
+        let repo = SavedSearchRepo::new(pool.clone());
+        let owner_search = repo
+            .create(owner, workspace, "other owner", "hidden")
+            .await
+            .unwrap();
+        repo.set_notify_new_capped_authorized(search, member, true, 50)
+            .await
+            .unwrap();
+
+        let page = repo
+            .list_for_authorized(member, workspace, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].saved.id, search);
+        assert!(page[0].notify_new);
+        let legacy = serde_json::to_value(&page[0].saved).unwrap();
+        let mut projected = serde_json::to_value(&page[0]).unwrap();
+        assert_eq!(
+            projected.as_object_mut().unwrap().remove("notify_new"),
+            Some(true.into())
+        );
+        assert_eq!(projected, legacy);
+        assert!(repo
+            .list_for_authorized(member, workspace, Some(owner_search), 50)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut revoke = pool.begin().await.unwrap();
+        sqlx::query("SELECT aero_lock_all_membership_governance()")
+            .execute(&mut *revoke)
+            .await
+            .unwrap();
+        let revoker = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&mut *revoke)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM workspace_members WHERE workspace_id = $1 AND participant_id = $2",
+        )
+        .bind(workspace.to_uuid())
+        .bind(member.to_uuid())
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+
+        let reader =
+            tokio::spawn(
+                async move { repo.list_for_authorized(member, workspace, None, 50).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                      WHERE query = 'SELECT aero_effective_workspace_access($1, $2)'
+                        AND $1 = ANY(pg_blocking_pids(pid))
+                 )",
+            )
+            .bind(revoker)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the page read waits behind the uncommitted membership removal");
+        revoke.commit().await.unwrap();
+        assert!(matches!(
+            reader.await.unwrap(),
+            Err(aero_common::Error::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
     #[ignore = "requires DATABASE_URL with migrations through 0220"]
     async fn monitor_enable_requires_effective_access_and_dispatch_list_filters_revoked_rows() {
         let pool = pool();

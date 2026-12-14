@@ -9,12 +9,21 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
-use aero_live_whip::{MediaRelay, WhipError, WhipRegistry, WhipResource};
+use aero_common::Error as AeroError;
+use aero_live_whip::{
+    MediaRelay, NalSource, SessionError, WhepSession, WhipError, WhipRegistry, WhipResource,
+};
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
+
+const MAX_PENDING_WHEP_SETUPS: usize = 64;
+const WHEP_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A stable view of the current local publisher used while accepting a viewer.
 #[derive(Clone)]
@@ -36,6 +45,46 @@ pub struct ViewerRegistration {
     pub cancel: CancellationToken,
 }
 
+/// One pending setup in a publisher generation's admission budget.
+pub struct ViewerSetup {
+    permit: OwnedSemaphorePermit,
+    deadline: Instant,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ViewerRunError {
+    #[error("WHEP DTLS setup timed out")]
+    SetupTimeout,
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
+impl ViewerSetup {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub async fn run(
+        self,
+        session: WhepSession,
+        socket: UdpSocket,
+        source: impl NalSource,
+    ) -> Result<(), ViewerRunError> {
+        let (notify, connected) = oneshot::channel();
+        let playback = session.run_with_connection_notification(socket, source, notify);
+        tokio::pin!(playback);
+
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(self.deadline) => return Err(ViewerRunError::SetupTimeout),
+            result = &mut playback => return Ok(result?),
+            _ = connected => {}
+        }
+        drop(self.permit);
+        Ok(playback.await?)
+    }
+}
+
 struct ViewerRuntime {
     cancel: CancellationToken,
     local_addr: SocketAddr,
@@ -47,6 +96,7 @@ struct PublisherRuntime {
     cancel: CancellationToken,
     local_addr: SocketAddr,
     viewers: HashMap<Ulid, ViewerRuntime>,
+    pending_viewer_setups: Arc<Semaphore>,
 }
 
 /// Publisher + viewer runtime registry for one server process.
@@ -90,6 +140,7 @@ impl WhipMediaRegistry {
                 cancel,
                 local_addr,
                 viewers: HashMap::new(),
+                pending_viewer_setups: Arc::new(Semaphore::new(MAX_PENDING_WHEP_SETUPS)),
             },
         );
         Ok(registration)
@@ -131,6 +182,31 @@ impl WhipMediaRegistry {
         true
     }
 
+    /// Reserve setup capacity for the current publisher before allocating media resources.
+    pub fn reserve_viewer_setup(
+        &self,
+        stream_id: Ulid,
+        publisher_resource_id: Ulid,
+    ) -> Result<ViewerSetup, AeroError> {
+        let inner = self.inner.lock();
+        let publisher = inner
+            .get(&stream_id)
+            .filter(|publisher| {
+                publisher.resource.resource_id == publisher_resource_id
+                    && !publisher.cancel.is_cancelled()
+            })
+            .ok_or_else(|| AeroError::NotFound("no live publisher".into()))?;
+        let permit = publisher
+            .pending_viewer_setups
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AeroError::RateLimited)?;
+        Ok(ViewerSetup {
+            permit,
+            deadline: Instant::now() + WHEP_SETUP_TIMEOUT,
+        })
+    }
+
     /// Register a viewer only if the publisher generation observed during SDP
     /// negotiation is still current.
     pub fn register_viewer(
@@ -142,7 +218,9 @@ impl WhipMediaRegistry {
     ) -> Option<ViewerRegistration> {
         let mut inner = self.inner.lock();
         let publisher = inner.get_mut(&stream_id)?;
-        if publisher.resource.resource_id != publisher_resource_id {
+        if publisher.resource.resource_id != publisher_resource_id
+            || publisher.cancel.is_cancelled()
+        {
             return None;
         }
         if publisher.viewers.contains_key(&viewer_id) {
@@ -363,6 +441,63 @@ mod tests {
         assert_ne!(first_candidate.port(), second_candidate.port());
         assert_eq!(first.local_addr().unwrap().port(), first_candidate.port());
         assert_eq!(second.local_addr().unwrap().port(), second_candidate.port());
+    }
+
+    #[test]
+    fn whep_setup_budget_is_bounded_to_the_current_publisher_generation() {
+        let registry = WhipMediaRegistry::new();
+        let shutdown = CancellationToken::new();
+        let stream_id = Ulid::new();
+        let register = |stream_id| {
+            registry
+                .register_publisher(
+                    resource(stream_id),
+                    Arc::new(MediaRelay::new()),
+                    "127.0.0.1:41000".parse().unwrap(),
+                    &shutdown,
+                )
+                .unwrap()
+                .resource_id
+        };
+        let other_stream_id = Ulid::new();
+        let publisher = register(stream_id);
+        let other_publisher = register(other_stream_id);
+        let mut pending: Vec<_> = (0..MAX_PENDING_WHEP_SETUPS)
+            .map(|_| registry.reserve_viewer_setup(stream_id, publisher).unwrap())
+            .collect();
+
+        assert!(matches!(
+            registry.reserve_viewer_setup(stream_id, publisher),
+            Err(AeroError::RateLimited)
+        ));
+        assert!(registry
+            .reserve_viewer_setup(other_stream_id, other_publisher)
+            .is_ok());
+        drop(pending.pop());
+        pending.push(registry.reserve_viewer_setup(stream_id, publisher).unwrap());
+
+        assert!(registry.cancel_publisher(stream_id, publisher));
+        assert!(matches!(
+            registry.reserve_viewer_setup(stream_id, publisher),
+            Err(AeroError::NotFound(_))
+        ));
+        assert!(registry
+            .register_viewer(
+                stream_id,
+                publisher,
+                Ulid::new(),
+                "127.0.0.1:41001".parse().unwrap()
+            )
+            .is_none());
+        assert!(registry.finish_publisher(stream_id, publisher));
+        let replacement = register(stream_id);
+        assert!(registry
+            .reserve_viewer_setup(stream_id, replacement)
+            .is_ok());
+        assert!(matches!(
+            registry.reserve_viewer_setup(stream_id, publisher),
+            Err(AeroError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

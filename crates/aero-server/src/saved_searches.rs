@@ -10,9 +10,7 @@
 //! scopes results to one tenant.
 //!
 //! Thin handlers over [`SavedSearchRepo`](aero_storage::SavedSearchRepo): create
-//! and list assert the caller is a member of the workspace (via the shared
-//! [`WorkspaceRepo`](aero_storage::WorkspaceRepo), mirroring
-//! [`crate::scheduled_streams`]); delete and run are owner-scoped at the SQL
+//! and list require effective workspace membership; delete and run are owner-scoped at the SQL
 //! layer (a non-owner's id resolves to `None`/`false` ⇒ `404`). Mounted via
 //! [`routes`] and `.merge`d into the main router.
 
@@ -20,11 +18,13 @@ use std::str::FromStr;
 
 use aero_auth::AuthUser;
 use aero_common::{Error as AeroError, ParticipantId, SavedSearchId, WorkspaceId};
-use aero_storage::saved_search::MAX_SAVED_SEARCH_LIST_PAGE;
+use aero_storage::saved_search::{SavedSearch, SavedSearchWithMonitor, MAX_SAVED_SEARCH_LIST_PAGE};
 use aero_storage::{SavedSearchMonitorUpdate, SavedSearchRepo};
 use axum::{
     extract::{Path, Query, State},
-    routing::{delete, post},
+    http::header,
+    response::IntoResponse,
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -38,6 +38,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/workspaces/:id/saved-searches",
             post(create_saved_search).get(list_saved_searches),
+        )
+        .route(
+            "/api/workspaces/:id/saved-searches/page",
+            get(list_saved_searches_with_monitor),
         )
         .route("/api/saved-searches/:sid", delete(delete_saved_search))
         .route("/api/saved-searches/:sid/run", post(run_saved_search))
@@ -218,24 +222,42 @@ async fn list_saved_searches(
     auth: AuthUser,
     Path(ws_str): Path<String>,
     Query(query): Query<ListSavedSearchesQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let ws = parse_workspace(&ws_str)?;
-    assert_member(&s, ws, auth.participant_id).await?;
+) -> ApiResult<Json<Vec<SavedSearch>>> {
+    let rows = saved_search_page(&s, auth.participant_id, &ws_str, query).await?;
+    Ok(Json(rows.into_iter().map(|row| row.saved).collect()))
+}
+
+/// Same current workspace/owner page as the legacy list, with monitor state.
+async fn list_saved_searches_with_monitor(
+    State(s): State<AppState>,
+    auth: AuthUser,
+    Path(ws_str): Path<String>,
+    Query(query): Query<ListSavedSearchesQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let rows = saved_search_page(&s, auth.participant_id, &ws_str, query).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(rows)))
+}
+
+async fn saved_search_page(
+    s: &AppState,
+    actor: ParticipantId,
+    ws_str: &str,
+    query: ListSavedSearchesQuery,
+) -> ApiResult<Vec<SavedSearchWithMonitor>> {
+    let workspace = parse_workspace(ws_str)?;
     let before = query
         .before
         .as_deref()
         .map(parse_saved_search)
         .transpose()?;
-    let saved = repo(&s)
-        .list_for(
-            auth.participant_id,
-            ws,
+    Ok(repo(s)
+        .list_for_authorized(
+            actor,
+            workspace,
             before,
             saved_search_list_limit(query.limit),
         )
-        .await
-        .map_err(AeroError::from)?;
-    Ok(Json(serde_json::to_value(saved).map_err(AeroError::from)?))
+        .await?)
 }
 
 /// `DELETE /api/saved-searches/:sid` — delete one of the caller's own saved

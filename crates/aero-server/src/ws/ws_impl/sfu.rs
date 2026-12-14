@@ -11,13 +11,54 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::ServerFrame;
-use crate::sfu_media::{SfuMediaError, SfuSessionEnded, SfuTopologySnapshot};
+use crate::sfu_media::{SfuMediaError, SfuSessionEnded, SfuSocketOwner, SfuTopologySnapshot};
 use crate::state::AppState;
 
 fn send_error(tx: &mpsc::Sender<Message>, code: &'static str, msg: String) {
     let _ = tx.try_send(Message::Text(
         serde_json::to_string(&ServerFrame::Error { code, msg }).unwrap_or_default(),
     ));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SocketLeg {
+    pub(super) call_id: CallId,
+    pub(super) room_id: RoomId,
+    pub(super) generation: i64,
+}
+
+pub(super) fn missing_socket_leg(tx: &mpsc::Sender<Message>) {
+    send_error(
+        tx,
+        "stale_call_leg",
+        "join the call again from this connection".into(),
+    );
+}
+
+async fn matches_socket_media(
+    state: &AppState,
+    actor: ParticipantId,
+    leg: SocketLeg,
+    session: u64,
+    tx: &mpsc::Sender<Message>,
+) -> anyhow::Result<bool> {
+    if !assert_active_call(state, actor, leg.call_id, leg.room_id, tx).await? {
+        return Ok(false);
+    }
+    if !state.call_supervisor.matches_sfu_session_generation(
+        leg.call_id,
+        actor,
+        leg.generation,
+        session,
+    ) || !state
+        .calls
+        .sfu_media_leg_is_current(leg.call_id, actor, leg.generation)
+        .await?
+    {
+        missing_socket_leg(tx);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 async fn assert_active_call(
@@ -27,17 +68,14 @@ async fn assert_active_call(
     room_id: RoomId,
     tx: &mpsc::Sender<Message>,
 ) -> anyhow::Result<bool> {
-    if super::active_call_for_frame(
-        state,
-        participant,
-        call_id,
-        room_id,
-        Some(CallMode::Sfu),
-        tx,
-    )
-    .await
-    .is_none()
+    // Callers have already resolved this connection's exact leg. SFU media is
+    // shared by both group protocols; only the legacy peer relay rejects managed calls.
+    if let Err(error) = state
+        .im
+        .assert_active_call_access(participant, call_id, room_id, Some(CallMode::Sfu))
+        .await
     {
+        send_error(tx, error.code(), error.to_string());
         return Ok(false);
     }
     if !state
@@ -83,12 +121,16 @@ pub(super) fn fan_out_topology(
 pub(super) async fn handle_offer(
     state: &AppState,
     participant: ParticipantId,
-    call_id: CallId,
-    room_id: RoomId,
-    leg_generation: i64,
+    leg: SocketLeg,
+    owner: Option<uuid::Uuid>,
     sdp: String,
     tx: &mpsc::Sender<Message>,
 ) -> anyhow::Result<()> {
+    let SocketLeg {
+        call_id,
+        room_id,
+        generation: leg_generation,
+    } = leg;
     if let Err(error) = aero_signaling::validate_sdp(&sdp) {
         send_error(tx, "invalid_call", error.to_string());
         return Ok(());
@@ -99,7 +141,7 @@ pub(super) async fn handle_offer(
     if leg_generation <= 0
         || !state
             .calls
-            .participant_generation_matches(call_id, participant, leg_generation, true)
+            .sfu_media_leg_is_current(call_id, participant, leg_generation)
             .await?
     {
         send_error(
@@ -111,7 +153,16 @@ pub(super) async fn handle_offer(
     }
     match state
         .call_supervisor
-        .accept_sfu_offer(call_id, participant, leg_generation, &sdp)
+        .accept_sfu_offer_owned(
+            call_id,
+            participant,
+            leg_generation,
+            &sdp,
+            owner.map(|socket| SfuSocketOwner {
+                room: room_id,
+                socket,
+            }),
+        )
         .await
     {
         Ok(answer) => {
@@ -120,7 +171,7 @@ pub(super) async fn handle_offer(
             // before any answer/topology/publisher event becomes observable.
             let generation_current = state
                 .calls
-                .participant_generation_matches(call_id, participant, leg_generation, true)
+                .sfu_media_leg_is_current(call_id, participant, leg_generation)
                 .await?;
             if !generation_current
                 || !assert_active_call(state, participant, call_id, room_id, tx).await?
@@ -178,8 +229,7 @@ pub(super) async fn handle_offer(
 pub(super) async fn handle_ice(
     state: &AppState,
     participant: ParticipantId,
-    call_id: CallId,
-    room_id: RoomId,
+    leg: SocketLeg,
     session_generation: u64,
     candidate: serde_json::Value,
     tx: &mpsc::Sender<Message>,
@@ -188,9 +238,10 @@ pub(super) async fn handle_ice(
         send_error(tx, "invalid_call", error.to_string());
         return Ok(());
     }
-    if !assert_active_call(state, participant, call_id, room_id, tx).await? {
+    if !matches_socket_media(state, participant, leg, session_generation, tx).await? {
         return Ok(());
     }
+    let call_id = leg.call_id;
     let candidate_sdp = candidate
         .get("candidate")
         .and_then(serde_json::Value::as_str)
@@ -219,8 +270,7 @@ pub(super) async fn handle_ice(
 }
 
 pub(super) struct SubscribeRequest {
-    pub(super) call_id: CallId,
-    pub(super) room_id: RoomId,
+    pub(super) leg: SocketLeg,
     pub(super) session_generation: u64,
     pub(super) revision: u64,
     pub(super) tracks: Vec<SfuSubscription>,
@@ -232,11 +282,20 @@ pub(super) async fn handle_subscribe(
     request: SubscribeRequest,
     tx: &mpsc::Sender<Message>,
 ) -> anyhow::Result<()> {
-    if !assert_active_call(state, participant, request.call_id, request.room_id, tx).await? {
+    if !matches_socket_media(
+        state,
+        participant,
+        request.leg,
+        request.session_generation,
+        tx,
+    )
+    .await?
+    {
         return Ok(());
     }
+    let call_id = request.leg.call_id;
     match state.call_supervisor.replace_sfu_subscriptions(
-        request.call_id,
+        call_id,
         participant,
         request.session_generation,
         request.revision,
@@ -244,7 +303,7 @@ pub(super) async fn handle_subscribe(
     ) {
         Ok(queued_keyframes) => {
             debug!(
-                call_id = %request.call_id,
+                %call_id,
                 %participant,
                 revision = request.revision,
                 queued_keyframes,
@@ -252,7 +311,7 @@ pub(super) async fn handle_subscribe(
             );
             let _ = tx.try_send(Message::Text(
                 serde_json::to_string(&ServerFrame::CallSfuSubscribed {
-                    call_id: request.call_id,
+                    call_id,
                     session_generation: request.session_generation,
                     revision: request.revision,
                 })
@@ -260,7 +319,7 @@ pub(super) async fn handle_subscribe(
             ));
         }
         Err(SfuMediaError::StaleTopology { .. }) => {
-            let topology = state.call_supervisor.sfu_topology(request.call_id);
+            let topology = state.call_supervisor.sfu_topology(call_id);
             let _ = tx.try_send(Message::Text(topology_json(&topology, participant)));
             send_error(
                 tx,
@@ -348,6 +407,24 @@ pub(super) async fn run_lifecycle_events(
             continue;
         }
 
+        if let Some(owner) = event.owner {
+            let frame = ServerFrame::GroupCallRevoked {
+                room_id: owner.room,
+                call_id: event.call_id,
+                leg_generation: event.leg_generation,
+                reason: if event.access_lost {
+                    "access_lost"
+                } else {
+                    "media_ended"
+                },
+            };
+            if let Ok(value) = serde_json::to_string(&frame) {
+                state
+                    .hub
+                    .fan_out_group_owner(event.participant, owner.socket, value);
+            }
+        }
+
         // The owner task has already stopped forwarding media, but every
         // externally visible roster/topology cleanup waits for the durable
         // active→left transition. Keep retrying transient DB failures so a
@@ -386,7 +463,10 @@ pub(super) async fn run_lifecycle_events(
         if owned_local_generation {
             state.hub.call_leave(event.call_id, event.participant);
         }
-        if leave.transitioned {
+        // A room-membership trigger can already have marked an ineligible leg
+        // left. The exact media task still owned local forwarding and publisher
+        // state, so retire those generation-fenced surfaces as well.
+        if leave.transitioned || event.access_lost {
             fan_out_topology(&state, &event.topology, None);
             if let Err(error) = state
                 .call_roster
@@ -401,16 +481,20 @@ pub(super) async fn run_lifecycle_events(
                 );
             }
 
-            let call = match state.calls.get(event.call_id).await {
-                Ok(call) => call,
-                Err(error) => {
-                    warn!(
-                        call_id = %event.call_id,
-                        participant = %event.participant,
-                        ?error,
-                        "SFU session ended but canonical call lookup failed"
-                    );
-                    None
+            let call = if event.owner.is_some() || leave.managed {
+                None
+            } else {
+                match state.calls.get(event.call_id).await {
+                    Ok(call) => call,
+                    Err(error) => {
+                        warn!(
+                            call_id = %event.call_id,
+                            participant = %event.participant,
+                            ?error,
+                            "SFU session ended but canonical call lookup failed"
+                        );
+                        None
+                    }
                 }
             };
             if let Some(call) = &call {

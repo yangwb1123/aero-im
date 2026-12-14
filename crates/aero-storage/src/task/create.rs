@@ -2,9 +2,7 @@
 
 use aero_common::{MessageId, ParticipantId, RoomId, TaskId};
 
-use super::{
-    is_effective_room_member, source_message_is_visible_in_room, TaskRepo, TaskWriteError,
-};
+use super::{lock_task_access, source_message_is_visible_in_room, TaskRepo, TaskWriteError};
 use crate::collaboration_create_receipt::{fingerprint, CreationReceipt};
 
 /// Validated input for a new task. The server trims / bounds the title.
@@ -26,9 +24,8 @@ impl TaskRepo {
         client_create_id: Option<uuid::Uuid>,
     ) -> Result<(TaskId, bool), TaskWriteError> {
         let mut tx = self.pool.begin().await?;
-        if !is_effective_room_member(&mut tx, task.room, task.creator).await? {
-            return Err(TaskWriteError::ActorNotMember);
-        }
+        let assignee_allowed =
+            lock_task_access(&mut tx, task.room, task.creator, task.assignee).await?;
         let receipt = client_create_id
             .map(|key| {
                 fingerprint(&(
@@ -55,10 +52,8 @@ impl TaskRepo {
                 return Ok((TaskId::from_uuid(id), false));
             }
         }
-        if let Some(assignee) = task.assignee {
-            if !is_effective_room_member(&mut tx, task.room, assignee).await? {
-                return Err(TaskWriteError::AssigneeNotMember);
-            }
+        if !assignee_allowed {
+            return Err(TaskWriteError::AssigneeNotMember);
         }
         if let Some(source) = task.source_message {
             if !source_message_is_visible_in_room(&mut tx, task.room, source).await? {

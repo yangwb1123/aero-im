@@ -287,9 +287,11 @@ test('controller buffers ICE and restarts it only when receive pool expands', as
     ],
   );
 
-  pc.emit('icecandidate', {
-    candidate: { toJSON: () => ({ candidate: 'candidate:first' }) },
-  });
+  for (let mid = 0; mid < 80; mid += 1) {
+    pc.emit('icecandidate', {
+      candidate: { toJSON: () => ({ candidate: 'candidate:first', sdpMid: String(mid) }) },
+    });
+  }
   assert.equal(sent.filter((row) => row.type === 'ice').length, 0);
 
   const topology = {
@@ -308,6 +310,7 @@ test('controller buffers ICE and restarts it only when receive pool expands', as
     session_generation: 9,
   });
   assert.equal(sent.find((row) => row.type === 'ice').generation, 9);
+  assert.equal(sent.filter((row) => row.type === 'ice').length, 1);
   assert.equal(pc.transceivers[3].direction, 'recvonly');
   assert.equal(sent.filter((row) => row.type === 'offer').length, 2);
   assert.deepEqual(
@@ -317,7 +320,7 @@ test('controller buffers ICE and restarts it only when receive pool expands', as
   );
 
   pc.emit('icecandidate', {
-    candidate: { toJSON: () => ({ candidate: 'candidate:second' }) },
+    candidate: { toJSON: () => ({ candidate: 'candidate:first' }) },
   });
   await controller.handleAnswer({
     ...topology,
@@ -326,6 +329,7 @@ test('controller buffers ICE and restarts it only when receive pool expands', as
   });
   const secondIce = sent.filter((row) => row.type === 'ice').at(-1);
   assert.equal(secondIce.generation, 10);
+  assert.equal(sent.filter((row) => row.type === 'ice').length, 2);
   const subscribe = sent.find((row) => row.type === 'subscribe');
   assert.deepEqual(subscribe, {
     type: 'subscribe',

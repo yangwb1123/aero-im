@@ -29,9 +29,12 @@ use serde::Deserialize;
 use crate::error::ApiResult;
 use crate::state::AppState;
 
+mod applicant;
+
 /// All channel join-request routes, ready to `.merge` into the gateway router.
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(applicant::routes())
         .route("/api/rooms/:id/join-request", post(request_join))
         .route(
             "/api/rooms/:id/join-requests",
@@ -76,6 +79,9 @@ fn map_write_error(error: JoinRequestWriteError) -> AeroError {
         JoinRequestWriteError::NotFound => AeroError::NotFound("join request or channel".into()),
         JoinRequestWriteError::RequesterNotMember => {
             AeroError::Forbidden("requester is not an active workspace member".into())
+        }
+        JoinRequestWriteError::GuestRestricted => {
+            AeroError::Forbidden("guest access is limited to the assigned channel".into())
         }
         JoinRequestWriteError::AlreadyMember => {
             AeroError::Conflict("already a member of this channel".into())

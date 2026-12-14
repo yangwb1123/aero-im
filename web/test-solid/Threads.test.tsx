@@ -91,6 +91,17 @@ describe('authorized direct-reply threads', () => {
     view.state.newest(); await flush()
     expect(view.state.live()).toBe(false)
   })
+  it('removes the loaded thread controls when history revalidation marks its root unavailable', async () => {
+    const view = setup(); await flush()
+    expect(view.state.live()).toBe(true)
+    expect(view.state.replies()).toHaveLength(1)
+    view.setMessages([{ ...root, blocks: [], cache_unavailable: true }, reply(20)])
+    expect(view.state.live()).toBe(false)
+    expect(view.state.replies()).toEqual([])
+    expect(view.state.error()).toContain('原消息已不可用')
+    await view.state.mutate({ kind: 'read' })
+    expect(api.readWholeThread).not.toHaveBeenCalled()
+  })
   it('reads only caller-private mute state and retries an original fixed mute without changing follow or level', async () => {
     const view = setup(); await flush(); expect(api.threadMuted).toHaveBeenCalledWith(root.id, expect.any(AbortSignal))
     api.setThreadMuted.mockRejectedValueOnce(new ApiError(0, null, 'lost'))

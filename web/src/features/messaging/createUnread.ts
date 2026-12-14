@@ -120,11 +120,11 @@ export function createUnread(context: UnreadContext) {
     debounce = setTimeout(() => { debounce = undefined; void refresh() }, 500)
   }
   const latestServerMessage = (): Message | undefined => context.messages().filter((message) => !message.delivery_status
-    && message.room_id === context.currentRoomId() && !message.deleted_at && !message.recalled_at)
+    && message.room_id === context.currentRoomId() && !message.deleted_at && !message.recalled_at && !message.cache_unavailable)
     .reduce<Message | undefined>((latest, message) => !latest || message.id > latest.id ? message : latest, undefined)
   /** Only a live server row with a natural message id may anchor a rollback. */
   const eligibleTarget = (message: Message, roomId: string): boolean => message.room_id === roomId
-    && !message.delivery_status && !message.deleted_at && !message.recalled_at && isUlid(message.id)
+    && !message.delivery_status && !message.deleted_at && !message.recalled_at && !message.cache_unavailable && isUlid(message.id)
   const scopeOf = (): ActionScope => ({
     owner: currentOwner(),
     workspace: currentWorkspace(),

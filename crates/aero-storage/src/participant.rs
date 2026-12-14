@@ -409,6 +409,12 @@ impl ParticipantRepo {
             .await?;
         }
 
+        // Retire socket-owned calls before deleting the participant legs below.
+        // This erases both directions of transient socket and request IDs and
+        // preserves the canonical shared call history.
+        crate::call::direct::erase_participant_bindings(&mut tx, participant_id).await?;
+        crate::call::erase_group_socket_bindings(&mut tx, participant_id).await?;
+
         // Hard-delete the participant's satellite PII and unsent authored content —
         // nothing references these tables, so a plain delete fully removes them:
         //   identity PII: login email + hash (credentials), profile phone/status/

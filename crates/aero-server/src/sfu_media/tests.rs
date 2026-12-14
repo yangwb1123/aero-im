@@ -288,6 +288,44 @@ async fn removal_between_commit_and_finalize_returns_stale_without_router_ghost(
 }
 
 #[tokio::test]
+async fn group_call_access_exit_cannot_detach_a_replacement_media_generation() {
+    let router = SfuRouter::new();
+    let forwarder = Arc::new(SfuForwarder::new(router.clone()));
+    let registry = SfuMediaRegistry::new(router, forwarder.clone(), "127.0.0.1:0", "127.0.0.1");
+    let call = CallId::new();
+    let actor = ParticipantId::new();
+    let initial = registry
+        .start_session(call, actor, 1, SENDRECV_OFFER)
+        .await
+        .unwrap();
+    let replacement = registry
+        .start_session(call, actor, 2, SENDRECV_OFFER)
+        .await
+        .unwrap();
+    let mut ended = registry.take_lifecycle_events().unwrap();
+
+    registry
+        .finished(call, actor, initial.answer.session_generation, true, None)
+        .await;
+    assert!(ended.try_recv().is_err());
+    assert!(registry.matches_session_generation(
+        call,
+        actor,
+        2,
+        replacement.answer.session_generation
+    ));
+    assert!(!registry.matches_session_generation(
+        call,
+        actor,
+        1,
+        replacement.answer.session_generation
+    ));
+    assert_eq!(forwarder.peer_count(), 1);
+
+    registry.remove_call(call);
+}
+
+#[tokio::test]
 async fn logical_rejoin_invalidates_only_the_matching_queued_exit() {
     let router = SfuRouter::new();
     let forwarder: Arc<dyn MediaForwarder> = Arc::new(SfuForwarder::new(router.clone()));

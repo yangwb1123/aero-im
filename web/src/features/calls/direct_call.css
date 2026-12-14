@@ -1,0 +1,20 @@
+.direct-call-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.direct-call-panel { display: grid; gap: .75rem; min-width: 0; padding: 1rem; border: 1px solid var(--iris-border); border-radius: var(--iris-radius-lg, .75rem); background: var(--iris-surface); }
+.direct-call-heading { display: flex; flex-wrap: wrap; gap: .35rem .75rem; align-items: baseline; }
+.direct-call-heading h2, .direct-call-heading p, .direct-call-reason, .direct-call-media figure { margin: 0; }
+.direct-call-heading h2 { font-size: 1rem; }
+.direct-call-heading p, .direct-call-reason { color: var(--iris-muted); overflow-wrap: anywhere; }
+.direct-call-panel[data-direct-call-state='incoming'] { border-color: var(--iris-primary); }
+.direct-call-panel[data-direct-call-state='failed'] { border-color: var(--iris-danger, #b91c1c); }
+.direct-call-media { display: flex; flex-wrap: wrap; gap: .75rem; align-items: start; }
+.direct-call-remote { flex: 2 1 18rem; min-width: 0; }
+.direct-call-local { flex: 1 1 9rem; min-width: 0; max-width: 14rem; }
+.direct-call-media video { display: block; width: 100%; max-height: 40vh; aspect-ratio: 16 / 9; object-fit: contain; border-radius: var(--iris-radius-md, .5rem); background: #17191d; }
+.direct-call-media video[hidden] { display: none; }
+.direct-call-local figcaption { margin-top: .25rem; color: var(--iris-muted); font-size: .85rem; }
+.direct-call-remote button { margin-top: .4rem; }
+
+@media (max-width: 620px) {
+  .direct-call-panel { padding: .75rem; }
+  .direct-call-actions button, .direct-call-remote button { min-height: 44px; }
+}

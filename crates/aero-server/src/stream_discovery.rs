@@ -9,23 +9,25 @@
 //!
 //! Discovery resolves a category by slug, asks the repo for the ids of the
 //! currently-live streams under it (the repo applies the `status = 'live'`
-//! predicate), then re-hydrates each via [`StreamRepo`](aero_storage::StreamRepo)
-//! so the response carries full stream rows. Mounted via [`routes`] and `.merge`d
-//! into the main router.
+//! predicate), then projects each stream into viewer metadata. Mounted via
+//! [`routes`] in the main router.
 
 use std::str::FromStr;
 
 use aero_auth::AuthUser;
-use aero_common::{Error as AeroError, ParticipantId, Result as AeroResult, WorkspaceId};
-use aero_storage::StreamCategoryRepo;
+use aero_common::{
+    Error as AeroError, ParticipantId, Result as AeroResult, RoomId, Stream, StreamProtocol,
+    StreamStatus, WorkspaceId,
+};
+use aero_storage::{stream_category::StreamCategory, StreamCategoryRepo};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     routing::{delete, get, post},
     Json, Router,
 };
-#[allow(unused_imports)]
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use ulid::Ulid;
 
 use crate::error::ApiResult;
@@ -136,13 +138,58 @@ async fn admin_create_category(
     ))
 }
 
-/// `GET /api/live/categories/:slug/streams` — the live streams filed under the
-/// category, fully hydrated. `404` if the slug is unknown.
+#[derive(Serialize)]
+struct CategoryStreams {
+    category: StreamCategory,
+    streams: Vec<CategoryStream>,
+}
+
+/// Category browsing has an established wire format with RFC 3339 timestamps
+/// and omitted optional location fields. Project viewer metadata explicitly so
+/// the ingest credential never enters this response.
+#[derive(Serialize)]
+struct CategoryStream {
+    id: Ulid,
+    owner_id: ParticipantId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_id: Option<RoomId>,
+    title: String,
+    status: StreamStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hls_path: Option<String>,
+    protocol: StreamProtocol,
+    #[serde(with = "time::serde::rfc3339::option")]
+    started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    ended_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+impl From<Stream> for CategoryStream {
+    fn from(stream: Stream) -> Self {
+        Self {
+            id: stream.id,
+            owner_id: stream.owner_id,
+            room_id: stream.room_id,
+            title: stream.title,
+            status: stream.status,
+            hls_path: stream.hls_path,
+            protocol: stream.protocol,
+            started_at: stream.started_at,
+            ended_at: stream.ended_at,
+            created_at: stream.created_at,
+        }
+    }
+}
+
+/// `GET /api/live/categories/:slug/streams` — viewer metadata for the live
+/// streams filed under the category. `404` if the slug is unknown.
 async fn category_streams(
     State(s): State<AppState>,
     _auth: AuthUser,
     Path(slug): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CategoryStreams>> {
     let cat = repo(&s)
         .category_by_slug(slug.trim())
         .await
@@ -152,8 +199,6 @@ async fn category_streams(
         .streams_in_category(cat.id, CATEGORY_STREAM_LIMIT)
         .await
         .map_err(AeroError::from)?;
-    // Re-read each via StreamRepo so the response carries the canonical stream
-    // rows (title/owner/status/…), not just ids.
     let mut streams = Vec::with_capacity(ids.len());
     for raw in ids {
         if let Some(stream) = s
@@ -162,13 +207,13 @@ async fn category_streams(
             .await
             .map_err(AeroError::from)?
         {
-            streams.push(stream);
+            streams.push(CategoryStream::from(stream));
         }
     }
-    Ok(Json(serde_json::json!({
-        "category": cat,
-        "streams": streams,
-    })))
+    Ok(Json(CategoryStreams {
+        category: cat,
+        streams,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -279,4 +324,63 @@ async fn remove_tag(
         return Err(AeroError::NotFound(format!("tag {tag}")).into());
     }
     Ok(Json(serde_json::json!({ "removed": true, "tag": tag })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aero_common::StreamCategoryId;
+
+    #[test]
+    fn category_browse_serializes_viewer_metadata_without_ingest_credentials() {
+        let marker = "sentinel-ingest-credential";
+        let category = StreamCategory {
+            id: StreamCategoryId::new(),
+            name: "Music".into(),
+            slug: "music".into(),
+            sort: 1,
+        };
+        let room = RoomId::new();
+        let owner = ParticipantId::new();
+        let stream = Stream {
+            id: Ulid::new(),
+            owner_id: owner,
+            room_id: Some(room),
+            title: "Concert".into(),
+            stream_key: marker.to_owned(),
+            status: StreamStatus::Live,
+            hls_path: Some("/hls/concert/index.m3u8".into()),
+            protocol: StreamProtocol::Whip,
+            started_at: Some(OffsetDateTime::UNIX_EPOCH),
+            ended_at: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let no_room = Stream {
+            room_id: None,
+            hls_path: None,
+            ..stream.clone()
+        };
+        let response = CategoryStreams {
+            category,
+            streams: vec![stream.into(), no_room.into()],
+        };
+        let body = serde_json::to_string(&response).unwrap();
+        assert!(!body.contains(marker));
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["category"]["slug"], "music");
+        let streams = body["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert!(streams.iter().all(|item| item.get("stream_key").is_none()));
+        assert_eq!(streams[0]["title"], "Concert");
+        assert_eq!(streams[0]["room_id"], room.to_string());
+        assert_eq!(streams[0]["owner_id"], owner.to_string());
+        assert_eq!(streams[0]["hls_path"], "/hls/concert/index.m3u8");
+        assert_eq!(streams[0]["protocol"], "whip");
+        assert_eq!(streams[0]["status"], "live");
+        assert_eq!(streams[0]["started_at"], "1970-01-01T00:00:00Z");
+        assert_eq!(streams[0]["created_at"], "1970-01-01T00:00:00Z");
+        assert!(streams[0]["ended_at"].is_null());
+        assert!(streams[1].get("room_id").is_none());
+        assert!(streams[1].get("hls_path").is_none());
+    }
 }

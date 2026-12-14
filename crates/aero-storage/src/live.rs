@@ -10,6 +10,8 @@ use time::OffsetDateTime;
 use ulid::Ulid;
 use uuid::Uuid;
 
+pub mod public_chat;
+
 #[derive(Clone)]
 pub struct LiveRepo {
     pool: PgPool,
@@ -34,20 +36,27 @@ impl LiveRepo {
         body: &str,
         is_subscriber: bool,
     ) -> Result<(Ulid, OffsetDateTime), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        // Public posting checks this sender's latest committed chat rows
+        // under the same stream lock, including posts made by legacy clients.
+        sqlx::query("SELECT id FROM streams WHERE id = $1 FOR UPDATE")
+            .bind(Uuid::from_u128(stream_id.0))
+            .execute(&mut *tx)
+            .await?;
         let id = Ulid::new();
-        let created_at = OffsetDateTime::now_utc();
-        sqlx::query(
+        let created_at: OffsetDateTime = sqlx::query_scalar(
             r"INSERT INTO stream_chat (id, stream_id, sender_id, body, is_subscriber, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6)",
+               VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+               RETURNING created_at",
         )
         .bind(Uuid::from_u128(id.0))
         .bind(Uuid::from_u128(stream_id.0))
         .bind(sender_id.to_uuid())
         .bind(body)
         .bind(is_subscriber)
-        .bind(created_at)
-        .execute(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok((id, created_at))
     }
 
@@ -80,9 +89,9 @@ impl LiveRepo {
     /// catch-up so a viewer who joins mid-stream isn't capped at the last
     /// [`recent_chat`](Self::recent_chat) tail and silently misses the lines in
     /// between (ROADMAP 第三版 方向一). When `since` is `None` this is exactly
-    /// `recent_chat` (the newest bounded tail). Chat ids are monotonic ULIDs, so
-    /// `id > since` is a correct forward keyset window; pass the last id the client
-    /// has rendered to page forward.
+    /// `recent_chat` (the newest bounded tail). This legacy cursor compares
+    /// ULIDs by value. The random suffix within a millisecond does not encode
+    /// commit order. Public chat uses a separate ordered database cursor.
     pub async fn recent_chat_since(
         &self,
         stream_id: Ulid,
@@ -375,20 +384,24 @@ mod db_tests {
             .await
             .expect("l3");
 
-        // since = l1 → only l2, l3, oldest-first.
+        // The legacy cursor orders by ULID value. When timestamps share a
+        // millisecond, the random suffix can differ from insertion order.
+        let mut ordered = [l1, l2, l3];
+        ordered.sort_unstable();
         let after = repo
-            .recent_chat_since(stream, Some(l1), 50)
+            .recent_chat_since(stream, Some(ordered[0]), 50)
             .await
-            .expect("since l1");
-        assert_eq!(after.len(), 2);
-        assert_eq!(after[0].id, l2);
-        assert_eq!(after[1].id, l3);
+            .expect("since first ID");
+        assert_eq!(
+            after.iter().map(|line| line.id).collect::<Vec<_>>(),
+            ordered[1..]
+        );
 
         // since = newest → nothing newer.
         let none_newer = repo
-            .recent_chat_since(stream, Some(l3), 50)
+            .recent_chat_since(stream, Some(ordered[2]), 50)
             .await
-            .expect("since l3");
+            .expect("since last ID");
         assert!(none_newer.is_empty(), "no lines after the newest cursor");
 
         // since = None → the bounded tail (all three, oldest-first).

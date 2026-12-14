@@ -26,7 +26,7 @@
 //! implies a partial-index predicate and loses them under a generic plan). The
 //! single source of truth is [`crate::retry_cap::MAX_ATTEMPTS`].
 
-use aero_common::{MessageId, RoomEvent, RoomId};
+use aero_common::{CallEvent, MessageId, RoomEvent, RoomId};
 
 use crate::retry_cap;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -53,6 +53,7 @@ pub enum EventOutboxKind {
     Reaction,
     CanvasOp,
     Recalled,
+    CallControl,
 }
 
 impl EventOutboxKind {
@@ -66,6 +67,7 @@ impl EventOutboxKind {
             Self::Reaction => "reaction",
             Self::CanvasOp => "canvas_op",
             Self::Recalled => "recalled",
+            Self::CallControl => "call_control",
         }
     }
 }
@@ -82,6 +84,7 @@ impl TryFrom<&str> for EventOutboxKind {
             "reaction" => Ok(Self::Reaction),
             "canvas_op" => Ok(Self::CanvasOp),
             "recalled" => Ok(Self::Recalled),
+            "call_control" => Ok(Self::CallControl),
             other => Err(sqlx::Error::Decode(
                 format!("unknown event_outbox event_kind {other:?}").into(),
             )),
@@ -266,6 +269,32 @@ impl EventOutboxRepo {
             Some(event_id) => Self::insert_idempotent_in_tx(tx, new, event_id).await,
             None => Self::insert_in_tx(tx, new).await,
         }
+    }
+
+    /// The group aggregate holds the durable version counter under its call
+    /// row lock. Its namespace is independent of message delivery ordinals.
+    pub(crate) async fn insert_call_control_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        aggregate: Uuid,
+        version: i64,
+        room: RoomId,
+        event: CallEvent,
+    ) -> Result<(), sqlx::Error> {
+        let payload = serde_json::to_value(RoomEvent::Call(event))
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        sqlx::query(
+            "INSERT INTO event_outbox (id, event_id, message_id, aggregate_version, event_kind, subject, payload)
+             VALUES ($1, $2, $3, $4, 'call_control', $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(aggregate)
+        .bind(version)
+        .bind(format!("im.room.{room}"))
+        .bind(payload)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     /// Return the retained outbox row for a canonical message, regardless of

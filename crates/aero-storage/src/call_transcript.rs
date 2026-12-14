@@ -25,6 +25,8 @@ use aero_common::{CallId, ParticipantId, RoomId};
 use serde::Serialize;
 use sqlx::PgPool;
 
+pub mod report;
+
 /// One persisted transcript line — a single final caption spoken during a call.
 ///
 /// A storage-layer projection of a `call_transcripts` row. `Serialize` so a
@@ -88,7 +90,7 @@ impl CallTranscriptRepo {
         text: &str,
     ) -> aero_common::Result<()> {
         let mut tx = self.pool.begin().await?;
-        crate::call::lock_authorized_active_call(&mut tx, call, speaker, expected_room, None, None)
+        crate::call::lock_authorized_legacy_call(&mut tx, call, speaker, expected_room, None, None)
             .await?;
         let id = uuid::Uuid::from_u128(ulid::Ulid::new().0);
         sqlx::query(
@@ -401,5 +403,98 @@ mod db_tests {
                 .await
                 .expect("count transcript lines");
         assert_eq!(persisted, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires owned fresh PostgreSQL"]
+    async fn ended_report_is_scoped_chronological_and_bounded() {
+        let p = pool();
+        let owner = participant(&p, "report-owner").await;
+        let reader = participant(&p, "report-reader").await;
+        let (workspace, target_room) = room(&p, owner).await;
+        let (other_workspace, other_room) = room(&p, owner).await;
+        grant_access(&p, workspace, target_room, &[owner, reader]).await;
+        grant_access(&p, other_workspace, other_room, &[owner, reader]).await;
+        let calls = crate::CallRepo::new(p.clone());
+        let transcripts = CallTranscriptRepo::new(p.clone());
+        let id = CallId::new();
+        calls
+            .start(id, target_room, owner, CallKind::Audio, CallMode::Sfu, &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            transcripts
+                .report_authorized(reader, target_room, id, None)
+                .await,
+            Err(aero_common::Error::Conflict(_))
+        ));
+
+        let mut ids: Vec<_> = (0..42)
+            .map(|_| uuid::Uuid::from_u128(ulid::Ulid::new().0))
+            .collect();
+        ids.sort_unstable();
+        sqlx::query(
+            "INSERT INTO call_transcripts (id, call_id, speaker_id, text, created_at)
+             SELECT line.id, $1, $2, CASE WHEN line.n = 1 THEN repeat('界', 1026) ELSE line.n::text END,
+                    '2026-04-01T00:00:00.123456Z'::timestamptz
+               FROM unnest($3::uuid[]) WITH ORDINALITY AS line(id, n)",
+        )
+        .bind(id.to_uuid()).bind(owner.to_uuid()).bind(&ids).execute(&p).await.unwrap();
+        calls.end(id, "hangup").await.unwrap();
+        transcripts.set_recap(id, &"界".repeat(8200)).await.unwrap();
+        assert!(matches!(
+            transcripts
+                .report_authorized(reader, other_room, id, None)
+                .await,
+            Err(aero_common::Error::NotFound(_))
+        ));
+
+        let first = transcripts
+            .report_authorized(reader, target_room, id, None)
+            .await
+            .unwrap();
+        assert_eq!(first.lines.len(), 40);
+        assert_eq!(first.lines[0].text.chars().count(), 1024);
+        assert!(first.lines[0].text_truncated);
+        assert_eq!(first.lines[39].text, "40");
+        assert_eq!(first.recap.as_deref().unwrap().chars().count(), 8192);
+        assert!(first.recap_truncated);
+        let cursor = first
+            .next_cursor
+            .as_deref()
+            .expect("first page has a continuation");
+        assert!(cursor.contains(".123456Z|"));
+        let next = transcripts
+            .report_authorized(reader, target_room, id, Some(cursor))
+            .await
+            .unwrap();
+        assert_eq!(
+            next.lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>(),
+            ["41", "42"]
+        );
+        assert!(next.next_cursor.is_none());
+
+        let mut revoke = p.begin().await.unwrap();
+        sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND participant_id = $2")
+            .bind(target_room.to_uuid())
+            .bind(reader.to_uuid())
+            .execute(&mut *revoke)
+            .await
+            .unwrap();
+        let pending = transcripts.report_authorized(reader, target_room, id, Some(cursor));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut pending)
+                .await
+                .is_err()
+        );
+        revoke.commit().await.unwrap();
+        let rejected = tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+            .await
+            .unwrap();
+        assert!(matches!(rejected, Err(aero_common::Error::Forbidden(_))));
     }
 }

@@ -59,6 +59,7 @@ fn event_type(event: &RoomEvent) -> &'static str {
         RoomEvent::Notify { .. } | RoomEvent::NotifyBatch { .. } => "notify",
         RoomEvent::Pin { .. } => "pin",
         RoomEvent::Membership { .. } => "membership",
+        RoomEvent::ChannelTopicChanged { .. } => "channel_topic_changed",
         RoomEvent::Poll { .. } => "poll",
         RoomEvent::CanvasOp { .. } => "canvas_op",
         RoomEvent::MessageSeen { .. } => "message_seen",
@@ -265,6 +266,10 @@ async fn materialize_deliveries(
         return Ok(0);
     };
     let kind = event_type(event);
+    if matches!(event, RoomEvent::ChannelTopicChanged { .. }) {
+        complete_receipt_only(pool, event_id, receipt_attempts).await?;
+        return Ok(0);
+    }
 
     // Resolve scope before querying so PostgreSQL can use the indexed generated
     // room/workspace projections instead of fetching every tenant's event-type

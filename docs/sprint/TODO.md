@@ -21,7 +21,8 @@ cycle-003 仅续补台账存储失败后的同 cache 显式单次重连：先冻
 新增真实 Chrome 存储故障及原回归已实跑。cycle-005 按独立审查 finding 修复非法客户端
 1011/1012关闭：先冻结整条原连接，再合法4002关闭；原真实close/自动续接保同cache，
 新屏障及完整跨页应用/持久化后才ACK/释放原UUID。真实Chrome red→green及原PG/WS/
-前端/Rust回归已本机通过；随后整体独立审查为 **FAIL**。后续产品化已修两项本地恢复缺陷的源码，真实故障分支验收仍待完成，见下方清单；源码落库不覆盖该结论。
+前端/Rust 回归已本机通过，随后历史独立审查结论为 **FAIL**。两项本地恢复缺陷均已修复，
+后续本机独立复审通过，并修复了连续失败时退避未增加的问题。
 仍不是硬件设备认证、持久正文或完整修改流；session-only 兼容客户端仍共享 floor。
 混合旧 gateway 不保证这些边界；真实部署仍需授权维护窗/drain，见
 [会话游标](../runbooks/session-delivery-cursors.md) / [资格代际](../runbooks/delivery-eligibility-epochs.md) /
@@ -55,12 +56,12 @@ REST vector/hybrid query role 已由共用 query API 接通；
 
 若这些事实发生变化，应修改对应源码、测试和权威文档，不要在这里复制计数。
 
-## 当前本地恢复验收阻塞
+## 本机恢复故障验收
 
-- [ ] 初始/重连回放查询失败：源码已在未成功排入完整屏障时有界关闭 1011，并走统一清理；新增 Rust 回归及 `im_cache_cursor_browser.py --initial-replay-only`。仍须完成精确取消初始 resume 页查询的 fresh PG/真实 Chrome 验收，证明同 cache 完整回放后才 ACK/发送原 UUID。未执行的浏览器脚本不能当通过。
-- [ ] 显式单次存储恢复遇 `delivery_cache_rejected`：源码已在清理重试标志前保留禁止自动续接策略，Node 回归通过，原 red 保留。`im_cache_rejection_browser.py` 已准备真实存储失败与 PG 凭据拒绝场景；仍待执行并验证无额外连接、原 UUID/草稿/floor 保留。
+- [x] 初始/重连回放查询失败。全新 PG 与 Chrome 精确取消首个 resume 页查询，确认 1011 关闭、同 cache 多页补齐后才 ACK 与发送原 UUID。
+- [x] 显式单次存储恢复遇 `delivery_cache_rejected`。全新 PG 与双 Chrome profile 验证真实存储失败叠加凭据拒绝，无额外连接，原 UUID、草稿、进度保留。
 
-范围、失败证据与当前工作树集成检查见 [BATCH_INTEGRATION.md](BATCH_INTEGRATION.md)。不通过跳过门禁、改弱断言或把源码 finding 写成已实跑来关闭这两项。
+执行范围、历史失败与本机通过证据见 [BATCH_INTEGRATION.md](BATCH_INTEGRATION.md)。
 
 ## 仍需真实环境验收
 

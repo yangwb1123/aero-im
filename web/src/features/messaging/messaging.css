@@ -1,7 +1,7 @@
 .message-text-block { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-code { min-width: 0; padding: .5rem; background: var(--iris-background); border-radius: var(--iris-radius-sm, .4rem); }
 .message-code pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .4rem 0 0; }
-.message-mention { color: var(--iris-primary); font-weight: 600; }
+.message-mention { color: var(--iris-primary); font-weight: 600; margin-inline-end: .3em; }
 .message-link-preview p { margin: .4rem 0 0; }
 .message-link-preview a { color: var(--iris-primary); overflow-wrap: anywhere; }
 .attachment-block { display: grid; gap: .4rem; margin: .3rem 0; white-space: normal; }
@@ -21,6 +21,13 @@
 .connection-pending-summary { font-weight: 600; }
 .message-history-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-bottom: .5rem; }
 .composer-queue-hint { flex-basis: 100%; margin: 0; font-size: .75rem; color: var(--iris-muted); }
+.composer-mentions { flex: 1 0 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.composer-mention-selection, .composer-member-options { display: flex; flex-wrap: wrap; gap: .25rem; margin: 0; padding: 0; list-style: none; }
+.composer-mention-selection { max-height: 6rem; overflow: auto; }
+.composer-member-picker { flex-basis: 100%; min-width: 0; display: grid; gap: .4rem; padding: .45rem; border: 1px solid var(--iris-border); border-radius: .4rem; }
+.composer-member-picker p { margin: 0; font-size: .8rem; }
+.composer-member-options { max-height: 8rem; overflow: auto; }
+.composer-mention-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
 .message-log { display: flex; min-height: 0; flex-direction: column; gap: 15px; }
 .message-history-status { margin: 0; font-size: .8rem; color: var(--iris-muted); }
 .message-history-controls [aria-disabled="true"] { opacity: .55; cursor: default; }

@@ -395,6 +395,24 @@ fn canvas_op_payload_is_delivered_without_a_message_aggregate() {
 }
 
 #[test]
+fn managed_call_control_needs_no_message_row_or_delivery_ordinal() {
+    let call_id = aero_common::CallId::new();
+    let payload = serde_json::to_value(RoomEvent::Call(aero_common::CallEvent::End {
+        call_id,
+        room_id: RoomId::new(),
+        by: ParticipantId::new(),
+        reason: "disconnected".into(),
+    }))
+    .unwrap();
+    let mut control = row(EventOutboxKind::CallControl, payload.clone());
+    control.delivery_ordinal = None;
+    assert_eq!(
+        materialize_outbox_payload(&control, None, OffsetDateTime::UNIX_EPOCH).unwrap(),
+        Some(payload)
+    );
+}
+
+#[test]
 fn notify_materialization_removes_departed_recipients() {
     let room_id = RoomId::new();
     let message_id = MessageId::new();

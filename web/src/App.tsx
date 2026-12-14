@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js'
+import { createSignal, ErrorBoundary, lazy, onCleanup, onMount, Show, Suspense, type JSX } from 'solid-js'
 import {
   IrisAlert,
   IrisAvatar,
@@ -25,8 +25,9 @@ import {
   type Participant,
   type SessionResponse,
 } from './api'
-import { ChatShell } from './ChatShell'
 import './style.css'
+
+const ChatShell = lazy(() => import('./ChatShell').then(({ ChatShell }) => ({ default: ChatShell })))
 
 const skinEngine = createSkinEngine({
   skins: [lightSkin, darkSkin],
@@ -200,11 +201,22 @@ function AuthScreen(props: { onSuccess: (session: SessionResponse) => void; onSn
   )
 }
 
-function BootScreen(): JSX.Element {
+function BootScreen(props: { label?: string }): JSX.Element {
+  return (
+    <main class="boot-page" role="status">
+      <IrisSpinner size="lg" />
+      <span>{props.label ?? '正在恢复会话…'}</span>
+    </main>
+  )
+}
+
+function WorkspaceLoadError(): JSX.Element {
   return (
     <main class="boot-page">
-      <IrisSpinner size="lg" />
-      <span>正在恢复会话…</span>
+      <IrisCard padding="lg">
+        <IrisAlert tone="danger">工作区页面加载失败。</IrisAlert>
+        <IrisButton variant="outline" onClick={() => window.location.reload()}>重新加载页面</IrisButton>
+      </IrisCard>
     </main>
   )
 }
@@ -398,9 +410,13 @@ export function App(): JSX.Element {
             }
           >
             <Show when={participant()} fallback={authSurface()}>
-              {(current) => <ChatShell participant={current()} onLogout={logout}
-                onIdentityChanged={(updated) => setParticipant((previous) => previous?.id === updated.id ? updated : previous)}
-                onToggleTheme={() => skinEngine.setSkin(skinEngine.current().id === 'dark' ? 'light' : 'dark')} />}
+              {(current) => <ErrorBoundary fallback={<WorkspaceLoadError />}>
+                <Suspense fallback={<BootScreen label="正在加载工作区…" />}>
+                  <ChatShell participant={current()} onLogout={logout}
+                    onIdentityChanged={(updated) => setParticipant((previous) => previous?.id === updated.id ? updated : previous)}
+                    onToggleTheme={() => skinEngine.setSkin(skinEngine.current().id === 'dark' ? 'light' : 'dark')} />
+                </Suspense>
+              </ErrorBoundary>}
             </Show>
           </Show>
         </Show>

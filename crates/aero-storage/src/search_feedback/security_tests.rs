@@ -42,6 +42,61 @@ struct Fixture {
     second: MessageId,
 }
 
+#[tokio::test]
+#[ignore = "requires live Postgres"]
+async fn page_impression_retries_only_authorized_stale_messages_and_rejects_recall_clicks() {
+    let fixture = Fixture::new("search-page-stale").await;
+    let outside = Fixture::new("search-page-foreign").await;
+    let repo = SearchFeedbackRepo::new(fixture.pool.clone());
+    let candidate = [(fixture.first, fixture.room)];
+    let issued = repo
+        .create_page_impression(fixture.actor, fixture.workspace, "candidate", &candidate)
+        .await
+        .unwrap()
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE messages SET recalled_at = clock_timestamp(), recalled_by = sender_id, blocks = '[]', searchable_text = ''
+          WHERE id = $1",
+    )
+    .bind(fixture.first.to_uuid())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(repo
+        .create_page_impression(fixture.actor, fixture.workspace, "candidate", &candidate)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        repo.record_impression_click(fixture.actor, issued.id, fixture.first)
+            .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        repo.create_page_impression(
+            fixture.actor,
+            fixture.workspace,
+            "candidate",
+            &[(outside.first, fixture.room)]
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    RoomRepo::new(fixture.pool.clone())
+        .remove_member(fixture.room, fixture.actor)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.create_page_impression(fixture.actor, fixture.workspace, "candidate", &candidate).await,
+        Err(Error::Forbidden(_))
+    ), "lack of access to the original room remains an authorization error even for a stale message");
+
+    outside.cleanup().await;
+    fixture.cleanup().await;
+}
+
 impl Fixture {
     async fn new(label: &str) -> Self {
         let pool = pool();

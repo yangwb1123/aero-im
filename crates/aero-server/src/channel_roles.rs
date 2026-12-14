@@ -111,6 +111,9 @@ fn map_channel_write_error(error: RoomMembershipWriteError) -> AeroError {
             AeroError::Invalid("cannot transfer ownership to yourself".into())
         }
         RoomMembershipWriteError::InvalidInput(message) => AeroError::Invalid(message),
+        RoomMembershipWriteError::VisibilityChanged | RoomMembershipWriteError::TopicChanged => {
+            AeroError::Conflict(error.to_string())
+        }
         RoomMembershipWriteError::Storage(error) => AeroError::from(error),
     }
 }

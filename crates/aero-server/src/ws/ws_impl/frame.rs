@@ -4,10 +4,9 @@ use super::{
     debug, mpsc, stream_viewer_count, truncation_cursor, warn, AppState, Block, CallId,
     ClientFrame, Message, MessageId, ParticipantId, RoomId, ServerFrame, StreamEvent, Ulid,
 };
-use std::collections::HashMap;
-
 mod call_lifecycle;
 mod calls;
+pub(super) use calls::GroupSocket;
 mod message_policy;
 #[cfg(test)]
 use message_policy::postgres_code_retryable;
@@ -18,15 +17,23 @@ pub(super) async fn handle_text(
     state: &AppState,
     pid: ParticipantId,
     tx: &mpsc::Sender<Message>,
-    call_generations: &mut HashMap<CallId, i64>,
+    controls: ConnectionControls<'_>,
     delivery: &mut super::delivery::ConnectionDelivery,
 ) -> anyhow::Result<()> {
+    let ConnectionControls {
+        group,
+        direct_call,
+        public_live,
+    } = controls;
     let frame: ClientFrame = serde_json::from_str(text)?;
     match frame {
         ClientFrame::Ping => {
             let _ = tx.try_send(Message::Text(
                 serde_json::to_string(&ServerFrame::Pong).unwrap_or_default(),
             ));
+            if let Err(error) = group.revalidate(state, pid, tx).await {
+                warn!(%pid, ?error, "group call heartbeat could not retire stale ownership");
+            }
             // Treat the client heartbeat as a presence keep-alive: re-stamp every
             // room this connection has joined so an idle-but-connected member does
             // not age out of the cluster-wide presence set. Best-effort.
@@ -35,7 +42,7 @@ pub(super) async fn handle_text(
                     warn!(error = ?e, %room, %pid, "redis room-presence heartbeat failed");
                 }
             }
-            for (&call_id, &leg_generation) in call_generations.iter() {
+            for (&call_id, &leg_generation) in &group.generations {
                 match state
                     .call_roster
                     .heartbeat_generation(call_id, pid, leg_generation)
@@ -199,6 +206,15 @@ pub(super) async fn handle_text(
         ClientFrame::Typing { room_id, on } => {
             state.im.typing(pid, room_id, on).await?;
         }
+        frame @ (ClientFrame::DirectCallStart { .. }
+        | ClientFrame::DirectCallAccept { .. }
+        | ClientFrame::DirectCallIce { .. }
+        | ClientFrame::DirectCallEnd { .. }) => {
+            direct_call.handle(frame, state, tx).await;
+        }
+        frame @ (ClientFrame::GroupCallJoin { .. } | ClientFrame::GroupCallLeave { .. }) => {
+            group.handle(frame, state, pid, tx).await;
+        }
         frame @ (ClientFrame::CallInvite { .. }
         | ClientFrame::CallAnswer { .. }
         | ClientFrame::CallIce { .. }
@@ -210,7 +226,10 @@ pub(super) async fn handle_text(
         | ClientFrame::CallSfuOffer { .. }
         | ClientFrame::CallSfuIce { .. }
         | ClientFrame::CallSfuSubscribe { .. }) => {
-            calls::handle_call(frame, state, pid, tx, call_generations).await?;
+            calls::handle_call(frame, state, pid, tx, group).await?;
+        }
+        frame @ (ClientFrame::WatchPublicLive { .. } | ClientFrame::UnwatchPublicLive { .. }) => {
+            public_live.handle(frame, state, tx).await;
         }
         ClientFrame::WatchStream { stream_id, since } => {
             // Local Hub still tracks watchers for per-process event fan-out...
@@ -311,6 +330,12 @@ pub(super) async fn handle_text(
         }
     }
     Ok(())
+}
+
+pub(super) struct ConnectionControls<'a> {
+    pub(super) group: &'a mut GroupSocket,
+    pub(super) direct_call: &'a mut super::direct_call::SocketCall,
+    pub(super) public_live: &'a mut super::public_live::SocketWatch,
 }
 
 #[allow(clippy::too_many_arguments)]

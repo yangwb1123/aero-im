@@ -9,7 +9,7 @@ import { RoomResearchPanel } from '../src/features/research/RoomResearchPanel'
 import {
   SAVED_SEARCH_PAGE_LIMIT, SAVED_SEARCH_RECEIPT_BYTES, SAVED_SEARCH_RESPONSE_BYTES,
   researchApi, savedSearchCreated, savedSearchDeleted, savedSearchMonitorReceipt, savedSearchPage,
-  savedSearchReceiptOverflow, type SavedSearch,
+  savedSearchReceiptOverflow, type SavedSearch, type SavedSearchPageRow,
 } from '../src/features/research/api'
 
 const api = vi.hoisted(() => ({
@@ -33,12 +33,15 @@ const cleanups: Array<() => void> = []
 function ulid(index: number): string {
   return `01ARZ3NDEKTSV4RRFFQ69G5F${String(index).padStart(2, '0')}`
 }
-function row(index: number, overrides: Partial<SavedSearch> = {}): SavedSearch {
+function createdRow(index: number, overrides: Partial<SavedSearch> = {}): SavedSearch {
   return {
     id: ulid(99 - index), participant_id: ACTOR, workspace_id: WORKSPACE,
     name: `保存搜索 ${index}`, query: `needle-${index}`,
     created_at: '2026-10-22T12:00:00Z', ...overrides,
   }
+}
+function row(index: number, overrides: Partial<SavedSearchPageRow> = {}): SavedSearchPageRow {
+  return { ...createdRow(index), notify_new: false, ...overrides }
 }
 function mount(options: {
   roomId?: string; workspaceId?: string; participantId?: string
@@ -88,6 +91,12 @@ function value(label: string, text: string): void {
   field.value = text
   field.dispatchEvent(new Event('input', { bubbles: true }))
 }
+function selectSummary(limit: number): HTMLSelectElement {
+  const field = document.querySelector<HTMLSelectElement>('select[aria-label="摘要范围"]')!
+  field.value = String(limit)
+  field.dispatchEvent(new Event('change', { bubbles: true }))
+  return field
+}
 async function flush() { for (let i = 0; i < 40; i += 1) await Promise.resolve() }
 async function openPanel() { button('搜索与 AI').click(); await flush() }
 function text(): string { return document.body.textContent ?? '' }
@@ -130,7 +139,7 @@ beforeEach(() => {
   vi.spyOn(window, 'confirm').mockReturnValue(true)
   http.request.mockResolvedValue([])
   api.listSavedSearches.mockResolvedValue([])
-  api.createSavedSearch.mockImplementation(async (_workspace: string, name: string, query: string) => row(0, { name, query }))
+  api.createSavedSearch.mockImplementation(async (_workspace: string, name: string, query: string) => createdRow(0, { name, query }))
   api.deleteSavedSearch.mockResolvedValue({ deleted: true })
   api.setSavedSearchMonitor.mockImplementation(async (id: string, enabled: boolean) => ({ id, notify_new: enabled }))
 })
@@ -182,6 +191,42 @@ describe('scoped research UI', () => {
     expect(text()).toContain('引用格式无效')
     expect(document.querySelector('.research-dialog a')).toBeNull()
   })
+  it('uses only an explicitly requested summary limit and acknowledges an empty result', async () => {
+    api.summarizeRoom.mockResolvedValueOnce({ summary: '' }).mockResolvedValueOnce({ summary: '<b>ordinary text</b>' })
+    mount(); await openPanel()
+    const selection = selectSummary(20)
+    expect([...selection.options].map((option) => option.value)).toEqual(['20', '50', '100'])
+    expect(api.summarizeRoom).not.toHaveBeenCalled()
+    button('摘要最近 20 条消息').click()
+    await flush()
+    expect(api.summarizeRoom).toHaveBeenCalledExactlyOnceWith(ROOM, expect.any(String), 20)
+    const result = document.querySelector('.room-summary-result')!
+    expect(result.textContent).toContain('请求范围：最近 20 条消息')
+    expect(result.querySelector('[role="status"]')?.textContent).toBe('本次没有生成摘要。')
+    selectSummary(100)
+    expect(api.summarizeRoom).toHaveBeenCalledTimes(1)
+    expect(result.textContent).toContain('请求范围：最近 20 条消息')
+    button('摘要最近 100 条消息').click()
+    await flush()
+    expect(api.summarizeRoom.mock.calls[1][2]).toBe(100)
+    expect(text()).toContain('请求范围：最近 100 条消息')
+    expect(document.querySelector('.room-summary-result pre')?.textContent).toBe('<b>ordinary text</b>')
+    expect(document.querySelector('.room-summary-result b')).toBeNull()
+  })
+  it('retries a summary with the first UUID and range after the selection changes', async () => {
+    api.summarizeRoom.mockRejectedValueOnce(new Error('connection lost')).mockResolvedValueOnce({ summary: 'summary after retry' })
+    mount(); await openPanel()
+    selectSummary(100)
+    button('摘要最近 100 条消息').click()
+    await flush()
+    selectSummary(20)
+    button('重试原 AI 请求').click()
+    await flush()
+    const [original, replay] = api.summarizeRoom.mock.calls
+    expect(original).toEqual([ROOM, expect.stringMatching(/^[a-f0-9-]{36}$/), 100])
+    expect(replay).toEqual(original)
+    expect(text()).toContain('请求范围：最近 100 条消息')
+  })
   it('ignores an AI response after the dialog closes', async () => {
     let finish!: (value: { summary: string }) => void
     api.summarizeRoom.mockReturnValue(new Promise((resolve) => { finish = resolve }))
@@ -194,10 +239,18 @@ describe('scoped research UI', () => {
     mount(); await openPanel()
     value('搜索当前房间', 'private query')
     value('向当前房间提问', 'private question')
+    selectSummary(100)
     button('关闭').click(); await flush()
     await openPanel()
     expect(input('搜索当前房间').value).toBe('')
     expect(input('向当前房间提问').value).toBe('')
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="摘要范围"]')?.value).toBe('50')
+  })
+  it('sends the selected summary range with its original operation ID', async () => {
+    await researchApi.summarizeRoom(ROOM, 'operation', 20)
+    expect(http.request).toHaveBeenCalledWith('POST', '/api/ai/summarize', {
+      body: { room_id: ROOM, last_n: 20 }, headers: { 'Idempotency-Key': 'operation' },
+    })
   })
 })
 
@@ -226,28 +279,52 @@ describe('saved search management', () => {
     expect(text()).not.toContain('保存搜索 0')
     expect(document.querySelector('li[data-saved-search-id]')).toBeNull()
   })
-  it('keeps monitor state UNKNOWN across reloads and retries the original boolean', async () => {
+  it('reads persisted monitor settings on reopen and retries only the original explicit setting', async () => {
     const target = row(0)
-    api.listSavedSearches.mockResolvedValue([target])
+    let enabled = false
+    api.listSavedSearches.mockImplementation(async () => [{ ...target, notify_new: enabled }])
+    api.setSavedSearchMonitor.mockImplementation(async (id: string, value: boolean) => {
+      enabled = value
+      return { id, notify_new: value }
+    })
     mount(); await openPanel()
-    expect(text()).not.toContain('本次设置已确认')
+    expect(text()).toContain('监控：已停用')
     rowButton(target.id, '启用监控').click(); await flush()
     expect(api.setSavedSearchMonitor.mock.calls[0][0]).toBe(target.id)
     expect(api.setSavedSearchMonitor.mock.calls[0][1]).toBe(true)
     expect(text()).toContain('本次设置已确认：已启用监控')
-    button('刷新当前保存页').click(); await flush()
-    expect(text()).not.toContain('本次设置已确认')
-    api.setSavedSearchMonitor.mockResolvedValueOnce({ id: target.id, notify_new: false })
-    rowButton(target.id, '启用监控').click(); await flush()
-    expect(text()).toContain('监控结果未确认')
-    expect(text()).toContain('当前状态未知')
-    expect(text()).not.toContain('本次设置已确认')
+    button('关闭').click(); await flush()
+    await openPanel()
+    expect(text()).toContain('监控：已启用')
     api.setSavedSearchMonitor.mockResolvedValueOnce({ id: target.id, notify_new: true })
+    rowButton(target.id, '停用监控').click(); await flush()
+    expect(text()).toContain('监控操作结果未确认')
+    expect(text()).not.toContain('本次设置已确认')
+    button('刷新当前保存页').click(); await flush()
+    expect(text()).toContain('监控：已启用')
+    expect(api.setSavedSearchMonitor).toHaveBeenCalledTimes(2)
     button('重试原监控设置').click(); await flush()
     const retried = api.setSavedSearchMonitor.mock.calls.at(-1)
     expect(retried?.[0]).toBe(target.id)
-    expect(retried?.[1]).toBe(true)
-    expect(text()).toContain('本次设置已确认：已启用监控')
+    expect(retried?.[1]).toBe(false)
+    expect(text()).toContain('本次设置已确认：已停用监控')
+    expect(text()).toContain('监控：已停用')
+  })
+  it('runs saved text only when explicitly requested in the current room and mode', async () => {
+    const target = row(0)
+    api.listSavedSearches.mockResolvedValue([target])
+    api.searchRoom.mockResolvedValue({ results: [] })
+    mount(); await openPanel()
+    value('搜索当前房间', 'unrelated editor text')
+    const mode = document.querySelector<HTMLSelectElement>('select[aria-label="搜索方式"]')!
+    mode.value = 'hybrid'
+    mode.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(api.searchRoom).not.toHaveBeenCalled()
+    rowButton(target.id, '在当前房间搜索').click(); await flush()
+    expect(input('搜索当前房间').value).toBe(target.query)
+    expect(api.searchRoom).toHaveBeenCalledExactlyOnceWith(ROOM, target.query, 'hybrid', expect.any(String))
+    expect(text()).toContain('没有匹配消息')
+    expect(api.setSavedSearchMonitor).not.toHaveBeenCalled()
   })
   it('freezes the original saved-search id for an uncertain delete', async () => {
     const first = row(0); const second = row(1)
@@ -334,8 +411,8 @@ describe('saved search management', () => {
     rowButton(target.id, '启用监控').click(); await flush()
     expect(calls.filter((call) => call.method === 'POST' && call.path.endsWith('/monitor'))).toHaveLength(1)
     expect(text()).toContain('监控成功回执超过客户端读取上限')
-    expect(text()).toContain('监控结果未确认')
-    expect(text()).toContain('当前状态未知')
+    expect(text()).toContain('监控操作结果未确认')
+    expect(text()).toContain('监控：已停用')
     await flush()
     expect(calls.filter((call) => call.method === 'POST' && call.path.endsWith('/monitor'))).toHaveLength(1)
     button('重试原监控设置').click(); await flush()
@@ -438,7 +515,7 @@ describe('saved search management', () => {
     expect(document.querySelector('[role=dialog]')).toBeNull()
     await openPanel()
     expect(input('搜索当前房间').value).toBe('')
-    resolveCreate(row(0, { name: 'private saved', query: 'private query' })); await flush()
+    resolveCreate(createdRow(0, { name: 'private saved', query: 'private query' })); await flush()
     expect(text()).not.toContain('private saved')
     expect(text()).not.toContain('服务器已确认保存搜索')
   })
@@ -495,7 +572,7 @@ describe('saved search transport contracts', () => {
     const controller = new AbortController()
     await researchApi.listSavedSearches(WORKSPACE, 'cursor', controller.signal)
     expect(http.request).toHaveBeenLastCalledWith(
-      'GET', `/api/workspaces/${WORKSPACE}/saved-searches?limit=${SAVED_SEARCH_PAGE_LIMIT}&before=cursor`,
+      'GET', `/api/workspaces/${WORKSPACE}/saved-searches/page?limit=${SAVED_SEARCH_PAGE_LIMIT}&before=cursor`,
       { signal: controller.signal, maxResponseBytes: SAVED_SEARCH_RESPONSE_BYTES },
     )
     await researchApi.createSavedSearch(WORKSPACE, ' name ', ' query ', controller.signal)
@@ -517,26 +594,27 @@ describe('saved search transport contracts', () => {
     const maximumFields = Array.from({ length: SAVED_SEARCH_PAGE_LIMIT }, (_, index) =>
       row(index, { name: '名'.repeat(256), query: 'q'.repeat(2000) }))
     expect(savedSearchPage(maximumFields, WORKSPACE, ACTOR)).toHaveLength(SAVED_SEARCH_PAGE_LIMIT)
-    expect(savedSearchCreated(row(0, { name: '名'.repeat(256), query: 'q'.repeat(2000) }),
+    expect(savedSearchCreated(createdRow(0, { name: '名'.repeat(256), query: 'q'.repeat(2000) }),
       WORKSPACE, ACTOR, '名'.repeat(256), 'q'.repeat(2000)).id).toBe(row(0).id)
     expect(() => savedSearchPage([...maximum, row(50)], WORKSPACE, ACTOR)).toThrow(`超过 ${SAVED_SEARCH_PAGE_LIMIT} 条`)
     expect(() => savedSearchPage([row(0, { workspace_id: OTHER })], WORKSPACE, ACTOR)).toThrow('其他工作区或账户')
     expect(() => savedSearchPage([row(1), row(0)], WORKSPACE, ACTOR)).toThrow('游标顺序无效')
-    expect(savedSearchCreated(row(0, { name: 'n', query: 'q' }), WORKSPACE, ACTOR, 'n', 'q').id).toBe(row(0).id)
-    expect(() => savedSearchCreated(row(0, { name: 'n', query: 'q' }), WORKSPACE, ACTOR, 'other', 'q')).toThrow('与原输入不符')
+    expect(() => savedSearchPage([createdRow(0)], WORKSPACE, ACTOR)).toThrow('监控状态无效')
+    expect(savedSearchCreated(createdRow(0, { name: 'n', query: 'q' }), WORKSPACE, ACTOR, 'n', 'q').id).toBe(row(0).id)
+    expect(() => savedSearchCreated(createdRow(0, { name: 'n', query: 'q' }), WORKSPACE, ACTOR, 'other', 'q')).toThrow('与原输入不符')
     expect(() => savedSearchMonitorReceipt({ id: row(0).id, notify_new: false }, row(0).id, true)).toThrow('监控回执无效')
     expect(() => savedSearchDeleted({ deleted: true, extra: true })).toThrow('删除回执无效')
   })
   it('accepts a valid successful receipt exactly at the read budget', async () => {
     await useRealSavedTransport()
     const name = 'boundary create'; const query = 'boundary query'
-    const created = row(0, { name, query })
+    const created = createdRow(0, { name, query })
     const json = JSON.stringify(created)
     const exact = json + ' '.repeat(SAVED_SEARCH_RECEIPT_BYTES - new TextEncoder().encode(json).length)
     expect(new TextEncoder().encode(exact)).toHaveLength(SAVED_SEARCH_RECEIPT_BYTES)
     const calls = installFetch((call) => call.method === 'POST' && call.path.endsWith('/saved-searches')
       ? new Response(exact, { status: 200, headers: { 'content-type': 'application/json' } })
-      : jsonResponse([created]))
+      : jsonResponse([{ ...created, notify_new: false }]))
     mount(); await openPanel()
     value('搜索当前房间', query); value('保存搜索名称', name)
     button('保存当前查询').click(); await flush()

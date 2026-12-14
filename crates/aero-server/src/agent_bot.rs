@@ -9,10 +9,10 @@
 //! request/response loop is interactive (sub-second target) and routing it
 //! through `ai_jobs` adds latency without buying durability we need.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use aero_ai::AiService;
-use aero_common::{Block, MessageEnvelope, ParticipantId, ParticipantKind, RoomEvent};
+use aero_common::{Block, Error, MessageEnvelope, ParticipantId, ParticipantKind, RoomEvent};
 use aero_im_core::ImService;
 use aero_storage::{ConsumerEventReceiptRepo, ParticipantRepo};
 use tokio_util::sync::CancellationToken;
@@ -89,6 +89,7 @@ pub async fn run_until_cancelled(
 }
 
 async fn handle(state: &AppState, ai: &Arc<AiService>, env: MessageEnvelope) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
     let mentions: Vec<ParticipantId> = env
         .message
         .blocks
@@ -97,8 +98,13 @@ async fn handle(state: &AppState, ai: &Arc<AiService>, env: MessageEnvelope) -> 
             Block::Mention { participant } => Some(*participant),
             _ => None,
         })
+        .filter(|participant| seen.insert(*participant))
         .collect();
     if mentions.is_empty() {
+        return Ok(());
+    }
+    let question = env.message.searchable_text();
+    if question.trim().is_empty() {
         return Ok(());
     }
 
@@ -122,14 +128,15 @@ async fn handle(state: &AppState, ai: &Arc<AiService>, env: MessageEnvelope) -> 
         if bot.id == sender {
             continue; // bot shouldn't reply to itself
         }
-        if !state.rooms.is_member(room, bot.id).await.unwrap_or(false) {
-            debug!(bot = %bot.id, %room, "bot not a member; skipping");
-            continue;
-        }
-
-        let question = env.message.searchable_text();
-        if question.trim().is_empty() {
-            continue;
+        // A room edge alone can survive workspace deactivation. Recheck the
+        // bot's effective access before reading context or calling a provider.
+        match im.assert_room_access(bot.id, room).await {
+            Ok(()) => {}
+            Err(error @ (Error::Forbidden(_) | Error::NotFound(_))) => {
+                debug!(?error, bot = %bot.id, %room, "bot room access unavailable; skipping");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         }
 
         let usage_context = aero_ai::usage::UsageContext::for_request(

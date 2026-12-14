@@ -177,7 +177,7 @@ CLAIM_ALLOWLIST=(
     'crates/aero-storage/src/audit_governance/db_tests/auth.rs:572:"scopes"'
     # live.rs — chat-line label "sub" in #[tokio::test] (pure vocabulary
     # false positive: a subscriber/non-subscriber chat line, not a claim).
-    'crates/aero-storage/src/live.rs:584:"sub"'
+    'crates/aero-storage/src/live.rs:597:"sub"'
 )
 
 # Whole-file exemptions (skip rules 1).

@@ -127,6 +127,33 @@ pub(crate) enum ClientFrame {
         #[serde(default)]
         reason: Option<String>,
     },
+    DirectCallStart {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        kind: CallKind,
+        sdp: String,
+    },
+    DirectCallAccept {
+        request_id: uuid::Uuid,
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        sdp: String,
+    },
+    DirectCallIce {
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        candidate: serde_json::Value,
+    },
+    DirectCallEnd {
+        request_id: uuid::Uuid,
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        reason: String,
+    },
     /// Live caption line during a call. When `target_lang` is set and differs
     /// from `lang`, the server translates *final* lines via the AI backend.
     CallCaption {
@@ -151,6 +178,19 @@ pub(crate) enum ClientFrame {
     CallLeave {
         call_id: CallId,
         room_id: RoomId,
+    },
+    GroupCallJoin {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        kind: CallKind,
+        #[serde(default)]
+        call_id: Option<CallId>,
+    },
+    GroupCallLeave {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        call_id: CallId,
+        leg_generation: i64,
     },
     /// A per-pair mesh offer to one peer in a group call.
     CallOffer {
@@ -196,6 +236,15 @@ pub(crate) enum ClientFrame {
     /// Stop watching a live stream.
     UnwatchStream {
         stream_id: Ulid,
+    },
+    WatchPublicLive {
+        request_id: uuid::Uuid,
+        stream_id: Ulid,
+    },
+    UnwatchPublicLive {
+        request_id: uuid::Uuid,
+        stream_id: Ulid,
+        watch_id: uuid::Uuid,
     },
     /// Post a danmaku line on a stream.
     StreamChat {
@@ -327,8 +376,95 @@ pub(crate) enum ServerFrame<'a> {
         participant: ParticipantId,
         op: MembershipOp,
     },
+    ChannelTopicChanged {
+        room_id: RoomId,
+    },
     Call {
         event: CallEvent,
+    },
+    DirectCallStarted {
+        request_id: uuid::Uuid,
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        call_kind: CallKind,
+    },
+    DirectCallInvite {
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        call_kind: CallKind,
+        sdp: String,
+    },
+    DirectCallAccepted {
+        request_id: uuid::Uuid,
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+    },
+    DirectCallAnswer {
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        sdp: String,
+    },
+    DirectCallTaken {
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+    },
+    DirectCallIce {
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        candidate: serde_json::Value,
+    },
+    DirectCallEnded {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<uuid::Uuid>,
+        call_id: CallId,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        reason: String,
+    },
+    DirectCallError {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<uuid::Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<CallId>,
+        room_id: RoomId,
+        peer_id: ParticipantId,
+        phase: &'static str,
+        code: &'static str,
+        msg: &'static str,
+    },
+    GroupCallJoined {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        call_id: CallId,
+        call_kind: CallKind,
+        leg_generation: i64,
+    },
+    GroupCallLeft {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        call_id: CallId,
+        leg_generation: i64,
+    },
+    GroupCallError {
+        request_id: uuid::Uuid,
+        room_id: RoomId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<CallId>,
+        phase: &'static str,
+        code: &'static str,
+        msg: String,
+    },
+    GroupCallRevoked {
+        room_id: RoomId,
+        call_id: CallId,
+        leg_generation: i64,
+        reason: &'static str,
     },
     /// Server SDP answer for a `call_sfu_offer`.
     CallSfuAnswer {
@@ -402,6 +538,30 @@ pub(crate) enum ServerFrame<'a> {
     /// Per-stream interactivity event (danmaku/gift/viewers/status).
     StreamEvent {
         event: StreamEvent,
+    },
+    PublicLiveReady {
+        request_id: uuid::Uuid,
+        stream_id: Ulid,
+        watch_id: uuid::Uuid,
+        status: &'static str,
+    },
+    PublicLiveUnwatched {
+        request_id: uuid::Uuid,
+        stream_id: Ulid,
+        watch_id: uuid::Uuid,
+    },
+    PublicLiveViewError {
+        request_id: uuid::Uuid,
+        stream_id: Ulid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        watch_id: Option<uuid::Uuid>,
+        phase: &'static str,
+        code: &'static str,
+    },
+    PublicLiveWatchEnded {
+        stream_id: Ulid,
+        watch_id: uuid::Uuid,
+        reason: &'static str,
     },
     Error {
         code: &'a str,

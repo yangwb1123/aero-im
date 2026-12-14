@@ -51,6 +51,10 @@ AERO__SERVER__WEB_DIR=./web/dist cargo run --bin aero-server
 - `src/features/identity/` — 消息发送者/工作区目录统一只读身份卡，复用认证/刷新；最小 `GET /api/participants/:id/card` 保留已有登录后目录公开语义，primary 复检活 caller/target，不取登录邮箱/头像。两端成功 JSON 8 KiB，文本转义、不跟踪/自动联系人链接/存浏览器；打开可见时 30 秒有界复检，scope/关闭/卸载清 PII，过期状态不冒充 presence。目录不叠两个 dialog，native Enter/Tab/Escape/焦点返回首批本机通过，完整可访问性仍待。
 - `src/core/cache/scope_preference.ts` — 账户绑定、有界 ID 选择偏好；恢复必须复检当前有效工作区/房间，不保存资料 PII。
 - `src/features/messaging/ConversationHeader.tsx`、`MessageComposer.tsx` — 房间研究/Webhook/协作/已读入口与 IME 安全消息输入，不另建 WebSocket。
+- `src/features/calls/` — 当前 Solid 私聊的浏览器语音/视频与房间通话记录。仅原连接具备 `direct_call_v1` 时显示呼叫；接听前不读取被叫设备。原连接丢失后释放媒体，发起新通话需要用户操作。房间记录读取最近 50 条。`AERO_DIRECT_CALLS=1` 默认关闭，启用前先迁移并完成全部 gateway 更新。
+- `GroupCallPanel.tsx` 与 `createGroupCall.ts` — 当前频道和群聊使用原 WS 加入、退出及显式重入 SFU 通话。与一对一共享设备占用，群呼初次和重入均静音。`AERO_GROUP_CALLS=1` 默认关闭。群专项已验证本机两 gateway 的双向 RTP 和撤权后媒体停止。
+- `CallReportPanel.tsx` — 在已结束通话内读取现存复盘和每页 40 条字幕。分页、关闭和撤权会清除相应当前内容。
+- `src/features/live/` — 当前公开直播目录、创作者和观看。目录显示当前未绑定房间的在播流，创作者取得外部推流地址及显式轮换。RTMP/SRT 用同源 HLS，WHIP 默认 HLS，支持切换 WHEP 视频。hls.js 按需加载自托管构建，CSP 用 `media-src 'self' blob:` 允许 MSE 播放。[hls.js 浏览器集成](https://github.com/video-dev/hls.js)
 - `MessageTimeline.tsx`、`createMessageActions.ts` — 独立消息记录/操作控制器，保留版本、冲突草稿、锚点、身份/线程入口；账户/租户 epoch 隔离反馈/迟到结果，未知删除/反应先 fresh 核对，不盲目再写。删除对账保留服务端终态版本与时间。
 - `src/core/realtime/createConnectionState.ts`、`ConnectionBanner.tsx` — 原连接只读投影、浏览器网络提示、当前房间队列/存储警告、显式登录恢复。原 `WsClient.retryConnection()` 加速既有退避/共享轮换且不并发建连，不重置游标/seq；入队或 socket 写入不算发送确认。恢复及“刷新当前消息”复用历史读取器的有界最新页/失权清理，不叠加并发、不丢草稿/已翻页游标；不是全历史/修改流同步。首次读失败不冒充空房，有缓存时标明未同步；断线时保留但标明陈旧的 presence 名单，不伪造当前在线。
 - `ws_delivery_scope.js` / `ws_delivery_cache.js` — 当前 `ChatShell` 显式请求 cache 模式：原唯一 `WsClient` 先接已验证 `delivery_scope`，用仅应用内存的凭据 register/resume，再应用服务器 `delivery_cache_scope`/accept 后回放。正常重连/共享 refresh 保留，重载不从磁盘恢复旧 cache floor，不双写旧 session 表；缺 capability/坏 scope/回调失败不降级。session 默认值仅保留兼容调用者。[部署/恢复与仍待边界](../docs/runbooks/cache-delivery-cursors.md)。
@@ -110,6 +114,15 @@ bash ../scripts/web-check.sh
 cargo build -p aero-server --bin aero-server --bin aero-cli --locked
 pnpm --dir web build
 python3 scripts/im_browser_smoke.py --isolated
+```
+
+当前 Web 的独立真实浏览器场景复用相同的隔离服务和构建产物。
+
+```bash
+python3 scripts/im_browser_smoke.py --isolated --channel-discovery-only
+python3 scripts/im_browser_smoke.py --isolated --loaded-history-only
+python3 scripts/im_browser_smoke.py --isolated --collaboration-history-only
+python3 scripts/im_browser_smoke.py --isolated --agent-mention-only
 ```
 
 需要 Docker、Google Chrome、Python `websockets`。仅使用已缓存镜像；可通过 `--pg-image`/`--redis-image` 显式选择其他真实依赖版本（PG 必须含真实 pgvector，不用 stub），报告注明实测版本。本批本机使用 PostgreSQL 16/pgvector 0.8.7、Redis 8.0.2 与 NATS 2.10；Rust 使用已安装的 `RUSTUP_TOOLCHAIN=1.93.0`，不等于重跑 MSRV。脚本隔离 PG/Redis/NATS、数据目录、

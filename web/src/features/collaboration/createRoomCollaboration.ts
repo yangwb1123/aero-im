@@ -1,7 +1,8 @@
 import { createEffect, createSignal, onCleanup, onMount, untrack, type Accessor } from 'solid-js'
 import { api, ApiError } from '../../api'
-import type { ActionItemsPreview, Poll, PollDetail, Task } from './api'
-import { isId, previewTitles, validPoll, validPreview, validTally, validTask } from './contracts'
+import type { ActionItemsPreview, PollDetail } from './api'
+import { isId, previewTitles, taskMatchesPatch, validPoll, validPreview, validTally, validTask } from './contracts'
+import { createCollaborationHistory, readCollaborationHistory, type CollaborationList } from './history'
 import { clearWriteIntent, loadWriteIntent, stageWriteIntent, type WriteIntent } from './write_intent'
 
 interface Context {
@@ -10,8 +11,7 @@ interface Context {
   onConfirmed?: (kind: WriteIntent['kind']) => void
 }
 export function createRoomCollaboration(context: Context) {
-  const [tasks, setTasks] = createSignal<Task[]>([])
-  const [polls, setPolls] = createSignal<Poll[]>([])
+  const history = createCollaborationHistory()
   const [detail, setDetail] = createSignal<PollDetail | null>(null)
   const [selectedPoll, setSelectedPoll] = createSignal('')
   const [loading, setLoading] = createSignal(false)
@@ -28,9 +28,11 @@ export function createRoomCollaboration(context: Context) {
   const [listStamp, setListStamp] = createSignal(0)
   const [editRecheckAt, setEditRecheckAt] = createSignal(-1)
   const [editRecheckId, setEditRecheckId] = createSignal('')
+  const [editRejectedId, setEditRejectedId] = createSignal('')
   let generation = 0
   let detailGeneration = 0
   let listGeneration = 0
+  let listAbort: AbortController | undefined
   let disposed = false
   let timer: ReturnType<typeof setInterval> | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
@@ -48,8 +50,8 @@ export function createRoomCollaboration(context: Context) {
   const fail = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : '请求失败，请重试')
     if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) {
-      listGeneration += 1; detailGeneration += 1
-      setTasks([]); setPolls([]); setDetail(null); setPreview(null); setTitles(''); setForbidden(true)
+      listGeneration += 1; detailGeneration += 1; listAbort?.abort()
+      history.reset(); setDetail(null); setPreview(null); setTitles(''); setForbidden(true)
       setLoading(false)
     }
   }
@@ -64,30 +66,33 @@ export function createRoomCollaboration(context: Context) {
       setDetail(value)
     } catch (e) { if (current(attempt, room, actor) && revision === detailGeneration) fail(e) }
   }
-  const refresh = async (force = false): Promise<void> => {
+  const refresh = async (force = false, cursors = history.cursors()): Promise<void> => {
     if (!context.open() || disposed || (loading() && !force)) return
     const room = context.roomId(); const actor = context.participantId(); const attempt = generation; const revision = ++listGeneration
+    listAbort?.abort()
+    const controller = new AbortController(); listAbort = controller
     setLoading(true)
     try {
-      const [taskRows, pollRows] = await Promise.all([api.listTasks(room), api.listPolls(room)])
+      const pages = await readCollaborationHistory(room, cursors, controller.signal)
       if (!current(attempt, room, actor) || revision !== listGeneration) return
-      if (!Array.isArray(taskRows) || taskRows.length > 100 || !taskRows.every((row) => validTask(row, room))
-        || new Set(taskRows.map((row) => row.id)).size !== taskRows.length
-        || !Array.isArray(pollRows) || pollRows.length > 100 || !pollRows.every((row) => validPoll(row, room))
-        || new Set(pollRows.map((row) => row.id)).size !== pollRows.length) throw new Error('协作列表无效或来自其他房间')
-      setTasks(taskRows); setPolls(pollRows); setForbidden(false); setListStamp(revision)
-      if (selectedPoll() && pollRows.some((p) => p.id === selectedPoll())) await showPoll(selectedPoll())
+      history.install(cursors, pages); setForbidden(false); setListStamp(revision)
+      if (selectedPoll() && pages.polls.items.some((p) => p.id === selectedPoll())) await showPoll(selectedPoll())
       else { setSelectedPoll(''); setDetail(null); detailGeneration += 1 }
     } catch (e) { if (current(attempt, room, actor) && revision === listGeneration) fail(e) }
     finally { if (current(attempt, room, actor) && revision === listGeneration) setLoading(false) }
   }
+  const navigatePage = (kind: CollaborationList, direction: 'older' | 'latest'): void => {
+    if (loading() || writing() || forbidden()) return
+    const cursors = history.destination(kind, direction)
+    if (cursors) { setError(''); void refresh(false, cursors) }
+  }
   createEffect(() => {
     const room = context.roomId(); const visible = context.open()
     void context.participantId()
-    generation += 1; detailGeneration += 1; listGeneration += 1
-    setTasks([]); setPolls([]); setDetail(null); setSelectedPoll(''); setPreview(null); setTitles('')
+    generation += 1; detailGeneration += 1; listGeneration += 1; listAbort?.abort()
+    history.reset(); setDetail(null); setSelectedPoll(''); setPreview(null); setTitles('')
     setLoading(false); setWriting(false); setExtracting(false); setExtractRetry(null); setError(''); setNotice(''); setForbidden(false)
-    setPending(null); setStorageError(false); setListStamp(0); setEditRecheckAt(-1); setEditRecheckId('')
+    setPending(null); setStorageError(false); setListStamp(0); setEditRecheckAt(-1); setEditRecheckId(''); setEditRejectedId('')
     if (visible && room) untrack(() => { readPending(); void refresh() })
   })
   const extract = async (originalId?: string): Promise<void> => {
@@ -115,6 +120,7 @@ export function createRoomCollaboration(context: Context) {
       setError(''); setNotice('请先刷新协作列表核对当前授权与状态；核对完成前不会重试编辑。')
       return
     }
+    if (intent.kind === 'edit' && editBlocked()) return
     const attempt = generation; const room = intent.roomId; const actor = intent.participantId
     let serverConfirmed = false
     setWriting(true); setError(''); setNotice('')
@@ -122,7 +128,11 @@ export function createRoomCollaboration(context: Context) {
       switch (intent.kind) {
         case 'task': {
           const task = await api.createTask(room, intent.body, intent.id)
-          if (!validTask(task, room) || task.creator_id !== intent.participantId) throw new Error('任务创建响应无效')
+          if (!validTask(task, room) || task.creator_id !== intent.participantId
+            || (intent.body.source_message_id !== undefined && task.source_message_id != null
+              && task.source_message_id !== intent.body.source_message_id)) {
+            throw new Error('任务创建响应无效')
+          }
           break
         }
         case 'batch': {
@@ -142,13 +152,16 @@ export function createRoomCollaboration(context: Context) {
           break
         }
         case 'edit': {
-          const body: { title?: string; due_at?: string } = {}
-          if (intent.title !== undefined) body.title = intent.title
-          if (intent.due_at !== undefined) body.due_at = intent.due_at
+          const body = {
+            expected_updated_at: intent.expected_updated_at,
+            ...(intent.title !== undefined ? { title: intent.title } : {}),
+            ...(intent.assignee_id !== undefined ? { assignee_id: intent.assignee_id } : {}),
+            ...(intent.clear_assignee === true ? { clear_assignee: intent.clear_assignee } : {}),
+            ...(intent.due_at !== undefined ? { due_at: intent.due_at } : {}),
+            ...(intent.clear_due_at === true ? { clear_due_at: intent.clear_due_at } : {}),
+          }
           const task = await api.updateTask(intent.taskId, body)
-          if (!validTask(task, room) || task.id !== intent.taskId
-            || (intent.title !== undefined && task.title !== intent.title)
-            || (intent.due_at !== undefined && (task.due_at === undefined || Date.parse(task.due_at) !== Date.parse(intent.due_at)))) {
+          if (!validTask(task, room) || task.id !== intent.taskId || task.updated_at === body.expected_updated_at || !taskMatchesPatch(task, body)) {
             throw new Error('任务编辑响应无效')
           }
           break
@@ -184,6 +197,14 @@ export function createRoomCollaboration(context: Context) {
       }
     } catch (e) {
       if (current(attempt, room, actor)) {
+        if (!serverConfirmed && intent.kind === 'edit' && e instanceof ApiError && [400, 404, 409, 422].includes(e.status)) {
+          setEditRejectedId(intent.id)
+          setNotice(e.status === 409 ? '任务已更新，未应用本次请求。'
+            : e.status === 404 ? '服务器找不到这项任务，未应用本次请求。' : '服务器拒绝了本次修改，请核对输入。')
+          if (e.status === 400 || e.status === 422) setError(e.message)
+          await refresh(true)
+          return
+        }
         fail(e)
         if (!serverConfirmed && intent.kind === 'edit') { setEditRecheckId(intent.id); setEditRecheckAt(listGeneration) }
         setNotice(serverConfirmed ? '服务器已确认，但本地记录清理失败；重试仍使用原输入和键。'
@@ -200,6 +221,18 @@ export function createRoomCollaboration(context: Context) {
     const intent = pending()
     return intent?.kind === 'edit' && intent.id === editRecheckId() && listStamp() <= editRecheckAt()
   }
+  const editBlocked = (): string => {
+    const intent = pending()
+    if (intent?.kind !== 'edit') return ''
+    if (intent.version !== 2 || !intent.expected_updated_at) return '旧的本地编辑记录缺少版本。请先刷新核对，再从当前任务重新编辑。'
+    if (editNeedsRecheck()) return ''
+    const task = history.tasks().find((row) => row.id === intent.taskId)
+    if (!task) return '当前列表中找不到这项任务。请核对后处理本地记录。'
+    if (intent.id !== editRejectedId() && task.updated_at === intent.expected_updated_at) return ''
+    if (task.updated_at === intent.expected_updated_at) return '请核对服务器的拒绝原因，放弃原重试后重新编辑。'
+    if (taskMatchesPatch(task, intent)) return '服务器当前字段与本地修改一致，无法确认是否由原请求写入。请核对后处理本地记录。'
+    return '服务器当前版本已有变化。请核对任务和下方保留的修改，放弃原重试后，可从当前版本重新编辑。'
+  }
   const abandon = (): void => {
     if (writing() || !window.confirm('放弃本地重试不会撤销服务器上的操作。请先刷新列表核对；重新创建可能重复。仍要放弃？')) return
     try { clearWriteIntent(context.participantId(), context.roomId()); setPending(null); setStorageError(false); setError(''); setNotice('已放弃本地记录，未撤销服务器写入。') }
@@ -214,11 +247,12 @@ export function createRoomCollaboration(context: Context) {
     timer = setInterval(() => { if (context.open() && document.visibilityState !== 'hidden') void refresh() }, 15000)
   })
   onCleanup(() => {
-    disposed = true; generation += 1; detailGeneration += 1
+    disposed = true; generation += 1; detailGeneration += 1; listAbort?.abort()
     if (timer !== undefined) clearInterval(timer)
     if (debounce !== undefined) clearTimeout(debounce)
     for (const off of unsubscribe) off()
   })
-  return { tasks, polls, detail, selectedPoll, loading, writing, error, notice, forbidden, pending, storageError,
-    preview, titles, setTitles, extracting, extractRetry, extract, refresh, showPoll, write, replayWrite, abandon, editNeedsRecheck }
+  return { tasks: history.tasks, polls: history.polls, hasOlder: history.hasOlder, atLatest: history.atLatest, navigatePage,
+    detail, selectedPoll, loading, writing, error, notice, forbidden, pending, storageError,
+    preview, titles, setTitles, extracting, extractRetry, extract, refresh, showPoll, write, replayWrite, abandon, editNeedsRecheck, editBlocked }
 }

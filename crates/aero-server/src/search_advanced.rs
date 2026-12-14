@@ -10,16 +10,18 @@
 //! room/workspace/account/deactivation/2FA joins are the security boundary) —
 //! so a stale room edge can never surface content.
 //!
-//! Purely additive: a thin handler over [`AdvancedSearchRepo`]; no existing repo
-//! or handler is touched. Mounted via [`routes`] and `.merge`d into the main
-//! router, mirroring [`crate::search`].
+//! Each returned page carries a proof for its ordered results. The selected
+//! result can consume that proof through [`search_click`].
 
 use std::str::FromStr;
 
 use aero_auth::AuthUser;
-use aero_common::{Error as AeroError, MessageId, WorkspaceId};
-use aero_storage::search_feedback::normalize_search_query;
-use aero_storage::{parse_search_query, AdvancedSearchRepo, SearchCursor, SearchFeedbackRepo};
+use aero_common::{Error as AeroError, MessageId, ParticipantId, WorkspaceId};
+use aero_storage::search_feedback::{normalize_search_query, SearchImpression};
+use aero_storage::{
+    parse_search_query, AdvancedSearchRepo, ParsedQuery, SearchCursor, SearchFeedbackRepo,
+    SearchHit,
+};
 use axum::{extract::State, routing::post, Json, Router};
 use serde::Deserialize;
 
@@ -91,11 +93,6 @@ async fn search_advanced(
         .count(auth.participant_id, workspace, &parsed)
         .await
         .map_err(AeroError::from)?;
-    let (hits, next) = repo
-        .search_page(auth.participant_id, workspace, &parsed, limit, after)
-        .await
-        .map_err(AeroError::from)?;
-
     // "Did you mean…" — only worth surfacing on the first page of an under-
     // performing single-token query (multi-word typo correction is noisy and
     // word_similarity works per-word). Best-effort: a suggestion lookup failure
@@ -121,20 +118,19 @@ async fn search_advanced(
         None
     };
 
-    let result_ids = hits.iter().map(|hit| hit.message.id).collect::<Vec<_>>();
-    let impression = SearchFeedbackRepo::new(s.pg.clone())
-        // Persist the complete normalized request, not only its free-text terms.
-        // Structured operators materially change which ranked set was shown and
-        // therefore belong to the feedback proof.
-        .create_impression(
-            auth.participant_id,
-            workspace,
-            &normalized_query,
-            &result_ids,
-        )
-        .await?;
+    let (hits, next, impression) = proved_page(
+        &repo,
+        &SearchFeedbackRepo::new(s.pg.clone()),
+        (auth.participant_id, workspace),
+        (&normalized_query, &parsed),
+        limit,
+        after,
+    )
+    .await?;
 
     Ok(Json(serde_json::json!({
+        "workspace_id": workspace,
+        "participant_id": auth.participant_id,
         "query": normalized_query,
         "impression_id": impression.id,
         "parsed": {
@@ -155,6 +151,36 @@ async fn search_advanced(
             })
         }).collect::<Vec<_>>(),
     })))
+}
+
+/// A candidate may expire, be removed or be recalled between reading the page
+/// and proving it. Refresh that exact page once. Workspace and room errors
+/// propagate without a second search and no result leaves without a proof.
+async fn proved_page(
+    repo: &AdvancedSearchRepo,
+    feedback: &SearchFeedbackRepo,
+    (actor, workspace): (ParticipantId, WorkspaceId),
+    (normalized_query, parsed): (&str, &ParsedQuery),
+    limit: i64,
+    after: Option<SearchCursor>,
+) -> ApiResult<(Vec<SearchHit>, Option<SearchCursor>, SearchImpression)> {
+    for _ in 0..2 {
+        let (hits, next) = repo
+            .search_page(actor, workspace, parsed, limit, after)
+            .await
+            .map_err(AeroError::from)?;
+        let scope = hits
+            .iter()
+            .map(|hit| (hit.message.id, hit.message.room_id))
+            .collect::<Vec<_>>();
+        if let Some(proof) = feedback
+            .create_page_impression(actor, workspace, normalized_query, &scope)
+            .await?
+        {
+            return Ok((hits, next, proof));
+        }
+    }
+    Err(AeroError::Conflict("search results changed; search again".into()).into())
 }
 
 #[derive(Deserialize)]
@@ -226,3 +252,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod db_tests;

@@ -211,7 +211,10 @@ impl BookmarkCollectionRepo {
 #[cfg(test)]
 mod db_tests {
     use super::*;
-    use crate::BookmarkRepo;
+    use crate::{
+        bookmark::db_tests::{accessible_fixture, source},
+        BookmarkRepo,
+    };
     use aero_common::RoomId;
 
     fn pool() -> PgPool {
@@ -223,37 +226,9 @@ mod db_tests {
             .expect("connect_lazy never fails on a well-formed URL")
     }
 
-    /// A self-contained (room, message, participant) fixture.
     async fn fixture(p: &PgPool) -> (RoomId, MessageId, ParticipantId) {
-        let actor = ParticipantId::new();
-        sqlx::query("INSERT INTO participants (id, kind, display_name) VALUES ($1,'human',$2)")
-            .bind(actor.to_uuid())
-            .bind(format!("bc-actor-{actor}"))
-            .execute(p)
-            .await
-            .expect("insert participant");
-        let room = RoomId::new();
-        sqlx::query(
-            "INSERT INTO rooms (id, kind, name, created_by, created_at, workspace_id)
-             VALUES ($1,'group',$2,$3, now(), '00000000-0000-0000-0000-000000000000')",
-        )
-        .bind(room.to_uuid())
-        .bind("bc-room")
-        .bind(actor.to_uuid())
-        .execute(p)
-        .await
-        .expect("insert room");
-        let message = MessageId::new();
-        sqlx::query(
-            "INSERT INTO messages (id, room_id, sender_id, blocks, searchable_text, created_at)
-             VALUES ($1,$2,$3,'[{\"type\":\"text\",\"content\":\"hi\"}]'::jsonb,'hi', now())",
-        )
-        .bind(message.to_uuid())
-        .bind(room.to_uuid())
-        .bind(actor.to_uuid())
-        .execute(p)
-        .await
-        .expect("insert message");
+        let (room, actor, owner) = accessible_fixture(p).await;
+        let message = source(p, room, owner).await;
         (room, message, actor)
     }
 

@@ -126,6 +126,54 @@ mod migration_tests {
 
     #[tokio::test]
     #[ignore = "requires a brand-new, disposable Postgres database"]
+    async fn public_live_catalog_preserves_preexisting_streams_after_upgrade() {
+        let database_url = std::env::var("DATABASE_URL").expect("owned DATABASE_URL required");
+        let pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
+        let empty: bool =
+            sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations') IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            empty,
+            "upgrade regression requires an empty migration ledger"
+        );
+        let previous = migrations_through(259);
+        Migrator::new(previous.0.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        assert_eq!(applied_version(&pool).await, 259);
+
+        let owner = ParticipantId::new();
+        let stream = ulid::Ulid::new();
+        sqlx::query("INSERT INTO participants(id, kind, display_name) VALUES ($1, 'human', 'catalog upgrade fixture')")
+            .bind(owner.to_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO streams(id, owner_id, title, stream_key, protocol, status, started_at)
+                     VALUES ($1, $2, 'legacy standalone stream', 'catalog-upgrade-fixture-only', 'rtmp', 'live', now())")
+            .bind(Uuid::from_u128(stream.0)).bind(owner.to_uuid()).execute(&pool).await.unwrap();
+
+        super::migrate(&pool).await.unwrap();
+        assert!(applied_version(&pool).await >= 260);
+        let indexed: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.streams_public_live_catalog_idx') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(indexed);
+        let page = crate::StreamRepo::new(pool)
+            .list_public_live()
+            .await
+            .unwrap();
+        assert_eq!(page.iter().map(|row| row.id).collect::<Vec<_>>(), [stream]);
+        assert_eq!(page[0].owner_id, owner);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a brand-new, disposable Postgres database"]
     async fn rolling_upgrade_fences_are_atomic_before_0176_reasserts_them() {
         let database_url =
             std::env::var("DATABASE_URL").expect("DATABASE_URL must select a disposable database");

@@ -26,6 +26,7 @@
     "@iris-ui-kit/solid": "link:../../iris-ui/packages/solid",
     "@iris-ui-kit/theme": "link:../../iris-ui/packages/theme",
     "@iris-ui-kit/tokens": "link:../../iris-ui/packages/tokens",
+    "hls.js": "1.7.5",
     "solid-js": "^1.9.13"
   },
   "devDependencies": {
